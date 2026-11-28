@@ -239,7 +239,8 @@ pub struct RunArgs {
     /// Fixed price in msat per PiH (2^50 hashes = 1,024 TiH; ≈ 625 msat is
     /// ≈ 2 sats per THH). Required with `--price fixed`; with a live source
     /// it is used until the first sample arrives and whenever the source
-    /// goes stale.
+    /// goes stale. The operator GUI can change it and switch between the
+    /// market and this fixed price; its choice is saved and wins.
     #[arg(long, env = "HASHU_MSAT_PER_PIH")]
     pub msat_per_pih: Option<f64>,
     /// Operator markup in basis points, applied to every rail's price.
