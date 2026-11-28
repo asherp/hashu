@@ -49,11 +49,22 @@ impl ProxyMetrics {
         if !difficulty.is_finite() || difficulty <= 0.0 {
             return;
         }
-        let _ = self.accepted_difficulty_bits.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |bits| Some((f64::from_bits(bits) + difficulty).to_bits()),
-        );
+        // A compare-exchange loop rather than `fetch_update`, which newer
+        // Rust deprecates (renamed `try_update`) while older Rust lacks the
+        // new name.
+        let mut bits = self.accepted_difficulty_bits.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(bits) + difficulty).to_bits();
+            match self.accepted_difficulty_bits.compare_exchange_weak(
+                bits,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => bits = current,
+            }
+        }
     }
 
     /// Total work of accepted shares, in hashes (difficulty × 2^32).
