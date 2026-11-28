@@ -13,6 +13,8 @@ They cover:
 - **Supplier mints** at names like alice.hashu.io (older links like alice.mint.hashu.io still work), which sell hashrate from independent miners (section 5).
 - **The stratum proxy** that miners and redemptions connect to.
 
+**Mine and mint.** Our apps and pages may call a mint a "mine". In these terms the two words mean the same thing: "mine" and "mint" both refer to the service that sells, issues, and redeems hashrate vouchers, such as the Hashu mint or a supplier mint.
+
 **Who the seller is.** Each mint is the seller and issuer of its own vouchers: Pembroke Creative, LLC for the Hashu mint, and the supplier for a supplier mint (section 5). The checkout page names the seller of the mint you are buying from, and these terms apply to that sale. The hashu.me wallet is software, not a seller, and has its own terms of use.
 
 The Hashu software is open source. Running your own copy is governed by its license, not by these terms. Anyone who runs their own mint is the operator of that mint, and we have no role in it.
