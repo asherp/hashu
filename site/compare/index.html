@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hashu compared</title>
-<meta name="description" content="How Hashu compares with other Cashu projects, hashrate rental marketplaces and cloud mining.">
+<meta name="description" content="How Hashu compares with other Cashu projects, hashrate markets such as Braiins Hashpower, NiceHash, MiningRigRentals and Luxor, and cloud mining.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23f7931a'/%3E%3Cpath d='M10.5 6V20A5.5 5.5 0 0 0 21.5 20V6' stroke='%23111' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3Cpath d='M5 11.5H27M5 18H27' stroke='%23111' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
 :root {
@@ -96,6 +96,11 @@ td { color: var(--ink-2); }
 tr.us th, tr.us td { background: var(--brand-fill); color: var(--ink); }
 tr.us th { color: var(--brand); }
 .note { color: var(--ink-2); font-size: 15px; max-width: 70ch; margin: 16px 0 0; }
+table.wide { min-width: 900px; }
+table.wide td.hl { background: var(--brand-fill); color: var(--ink); }
+table.wide tbody th, table.wide thead th:first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); }
+@media (max-width: 600px) { table.wide tbody th { white-space: normal; min-width: 96px; max-width: 110px; } }
+table.wide td .pill { margin-right: 4px; }
 .sources { font-size: 13px; color: var(--ink-3); }
 .sources li { margin: 4px 0; overflow-wrap: anywhere; }
 </style>
@@ -120,7 +125,7 @@ tr.us th { color: var(--brand); }
   <header class="hero">
     <p class="kicker">Compare</p>
     <h1>Where Hashu <span>fits</span></h1>
-    <p class="lede">Hashu sells hashes as Chaumian hashrate vouchers: Cashu tokens that can only be redeemed as work delivered to the holder's pool. Here is how that compares with other Cashu projects, with hashrate rental marketplaces, and with cloud mining.</p>
+    <p class="lede">Hashu sells hashes as Chaumian hashrate vouchers: Cashu tokens that can only be redeemed as work delivered to the holder's pool. Here is how that compares with other Cashu projects, with hashrate markets such as Braiins Hashpower, NiceHash, MiningRigRentals and Luxor, and with cloud mining.</p>
   </header>
 
   <section id="at-a-glance">
@@ -128,7 +133,7 @@ tr.us th { color: var(--brand); }
     <div class="tbl"><table>
       <thead><tr><th></th><th>What you get</th><th>Account</th><th>Pay with</th><th>Pays out bitcoin?</th></tr></thead>
       <tbody>
-        <tr class="us"><th>Hashu</th><td>Bearer vouchers for a quantity of hashes (TiH), held in any Cashu wallet and redeemed as hashrate at any Stratum pool you choose</td><td>None</td><td>Lightning, USDT or USDC, per order</td><td>No. Your pool pays you for the work, under its own rules</td></tr>
+        <tr class="us"><th>Hashu</th><td>Bearer vouchers for a quantity of hashes (TiH), held in any Cashu wallet and redeemed as hashrate at any Stratum pool you choose</td><td>None</td><td>Lightning, per order (USDT and USDC offered, not yet tested live)</td><td>No. Your pool pays you for the work, under its own rules</td></tr>
         <tr><th>Cashu mint</th><td>Bearer tokens for sats</td><td>None</td><td>Lightning</td><td>Yes, the mint holds bitcoin and pays it back out</td></tr>
         <tr><th>Hashrate rental</th><td>A rig or a hashrate order pointed at your pool for a period of time</td><td>Yes</td><td>A deposited crypto balance</td><td>No. Your pool pays you</td></tr>
         <tr><th>Cloud mining</th><td>A contract for a share of a provider's mining output</td><td>Yes</td><td>Fiat or crypto, up front</td><td>Yes, the provider pays what it says you mined, minus its fees</td></tr>
@@ -150,17 +155,24 @@ tr.us th { color: var(--brand); }
   </section>
 
   <section id="rental">
-    <h2>Hashrate rental marketplaces</h2>
-    <div class="tbl"><table>
-      <thead><tr><th>Service</th><th>How you buy</th><th>Account and payment</th><th>Smallest order</th><th>Fees</th></tr></thead>
+    <h2>Hashrate markets</h2>
+    <p class="lede">Braiins Hashpower, NiceHash, MiningRigRentals and Luxor are where most people buy SHA-256 hashrate today. All of them, like Hashu, send work to a pool where the buyer collects the reward. They differ in what the buyer holds while waiting, who has to know who the buyer is, and how big they are.</p>
+    <div class="tbl"><table class="wide">
+      <thead><tr><th></th><th>Hashu</th><th>Braiins Hashpower</th><th>NiceHash</th><th>MiningRigRentals</th><th>Luxor forwards</th></tr></thead>
       <tbody>
-        <tr class="us"><th>Hashu</th><td>Buy a quantity of hashes now, redeem them later at any Stratum pool and worker. Vouchers can be held, split or handed on</td><td>No account. Pay each order over Lightning or in USDT or USDC</td><td>1 PiH (2<sup>50</sup> hashes, about 0.3 TH/s for one hour)</td><td>Set by each mine operator as a markup on the market price</td></tr>
-        <tr><th>MiningRigRentals</th><td>Rent a specific rig by the hour, pointed at your pool</td><td>Account with a deposited balance</td><td>Set by each rig owner</td><td>3% on transactions</td></tr>
-        <tr><th>NiceHash</th><td>Place a hashpower order with a price and speed, pointed at your pool</td><td>Account with a deposited BTC balance</td><td>Set by NiceHash per algorithm</td><td>Set by NiceHash</td></tr>
-        <tr><th>Braiins Hashpower</th><td>Bid a price, budget and destination pool; hashrate is delivered and settled hourly</td><td>Braiins ID account with a BTC deposit, screened for compliance</td><td>1 PH/s, with a budget of 10,000 sats or more</td><td>0% on spot bids during the beta</td></tr>
+        <tr><th>What you hold</th><td class="hl">Bearer vouchers for a fixed quantity of hashes, in your own Cashu wallet</td><td>A BTC balance and bids in a Braiins ID account</td><td>A BTC balance and orders in a NiceHash account</td><td>A balance and rentals in an MRR account</td><td>A forward contract with Luxor's derivatives desk</td></tr>
+        <tr><th>Account</th><td class="hl"><span class="pill ok">None</span></td><td><span class="pill no">Required</span> Braiins ID with 2FA or passkey</td><td><span class="pill no">Required</span></td><td><span class="pill no">Required</span></td><td><span class="pill no">Required</span> Luxor pool account</td></tr>
+        <tr><th>Identity checks</th><td class="hl">None. Blind signatures mean the mine can't link who bought to who redeems</td><td>Incoming deposits screened for compliance; flagged ones held up to 48 hours</td><td>Identity verification (KYC) "if required"</td><td>None stated in its FAQ</td><td>Margin, credit profiling and due diligence with the desk</td></tr>
+        <tr><th>Pay with</th><td class="hl">Lightning, per order. USDT and USDC are offered but not yet tested live</td><td>On-chain BTC deposit, 3 confirmations</td><td>BTC deposit</td><td>A deposited crypto balance</td><td>BTC or USD, upfront or daily</td></tr>
+        <tr><th>Where the work goes</th><td class="hl">Any Stratum pool and worker, named when you redeem, not when you buy</td><td>Any compatible Stratum V1 or V2 pool</td><td>Your pool, if NiceHash supports it</td><td>Your pools, with failover</td><td>Your Luxor pool account</td></tr>
+        <tr><th>What you buy</th><td class="hl">A quantity of hashes (TiH). Rewards per hash float with difficulty</td><td>Hashrate (PH/s) at a bid price, settled hourly</td><td>Hashrate at a price and speed</td><td>A specific rig, by the hour</td><td>PH/s per day, for monthly tenors up to 6 months or custom</td></tr>
+        <tr><th>Smallest order</th><td class="hl">1 PiH (2<sup>50</sup> hashes, about 0.3 TH/s for one hour)</td><td>1 PH/s, with a budget of 10,000 sats or more</td><td>No stated minimum</td><td>Set by each rig owner</td><td>1 PH/s per day</td></tr>
+        <tr><th>Fees</th><td class="hl">Each mine operator's markup on the market price</td><td>0% on spot bids during the beta; a premium on contracts</td><td>3% of BTC spent on delivered hashrate, plus 0.00001 BTC per new order</td><td>3% on transactions, charged to rig owners</td><td>Priced against Luxor's Hashprice Index; margin posted as collateral</td></tr>
+        <tr><th>Money left over</th><td class="hl">Unredeemed hashes stay vouchers you can keep, split or hand on. The mine never pays out sats</td><td>No withdrawals; contact support</td><td>Unspent BTC goes back to your NiceHash wallet; withdrawals carry a fee</td><td>Refund if a rig is offline early in a rental, or by ticket</td><td>Margin returned as the contract runs</td></tr>
+        <tr><th>Scale</th><td class="hl">Open source, so anyone with hashing power can run a mine and sell what it produces. Live today: the demo mine at mint.hashu.io</td><td>A marketplace of many sellers, in beta</td><td>A marketplace of many sellers, many algorithms</td><td>A marketplace of many rig owners, many algorithms</td><td>Nearly $200M notional traded by August 2025</td></tr>
       </tbody>
     </table></div>
-    <p class="note">Rental marketplaces deliver hashrate to your pool, the same thing a Hashu redemption does. The difference is in how you hold it. On a marketplace your money sits in an account and buys time on rigs. With Hashu you hold bearer vouchers for a fixed quantity of work, and blind signatures mean the mine can't link who bought to who redeems. Rental marketplaces are much larger: Hashu's demo mine sells only what its own miners can produce.</p>
+    <p class="note">Where these services win: they have far more hashrate on sale today, they let you pick a speed and run it now, and NiceHash returns unspent balance while MRR refunds rigs that fail. Where Hashu differs: you hold the hashes yourself rather than a balance someone else keeps, nobody needs to know who you are, and you choose the pool only when you redeem. Because Hashu is open source, its supply can grow with every miner who runs a mine. The trade-off is that Hashu is closed loop: a voucher buys work and nothing else. Today each mine accepts only its own vouchers. Mines run as a federation, as Fedimint does for sats, could make hashes interchangeable between them; that isn't built yet.</p>
   </section>
 
   <section id="cloud">
@@ -189,7 +201,7 @@ tr.us th { color: var(--brand); }
     <div class="tbl" style="margin-top:12px"><table>
       <thead><tr><th></th><th>What you buy</th><th>Account and payment</th><th>Where the work goes</th><th>Fees</th></tr></thead>
       <tbody>
-        <tr class="us"><th>Hashu</th><td>A fixed quantity of hashes as bearer vouchers, redeemed whenever you choose</td><td>No account. Lightning, USDT or USDC per order</td><td>Any Stratum pool and worker you name at redemption</td><td>Mine operator's markup on the market price</td></tr>
+        <tr class="us"><th>Hashu</th><td>A fixed quantity of hashes as bearer vouchers, redeemed whenever you choose</td><td>No account. Lightning per order (USDT and USDC offered, not yet tested live)</td><td>Any Stratum pool and worker you name at redemption</td><td>Mine operator's markup on the market price</td></tr>
         <tr><th>NiceHash VM Mining</th><td>A package of "virtual miners": fixed price, speed and duration, or a flexible amount and speed</td><td>Verified account with 2FA, paid in USDT from your NiceHash wallet</td><td>The NiceHash pool, which pays BTC to your NiceHash wallet every 4 hours, or your own pool, set at purchase</td><td>6% infrastructure fee, a fixed fee of up to 1 USDT, and a 3% buy fee on each purchase or refill; hashrate priced 1% above the index</td></tr>
       </tbody>
     </table></div>
@@ -199,9 +211,10 @@ tr.us th { color: var(--brand); }
     <h2>Sources</h2>
     <ul class="sources">
       <li>Hashpool: <a href="https://blog.cashu.space/what-is-hashpool/">blog.cashu.space/what-is-hashpool</a>, <a href="https://github.com/vnprc/hashpool">github.com/vnprc/hashpool</a></li>
-      <li>Braiins Hashpower: <a href="https://academy.braiins.com/braiins-hashpower/about">academy.braiins.com/braiins-hashpower/about</a>, <a href="https://academy.braiins.com/braiins-hashpower/faqs/basics">FAQ</a></li>
+      <li>Braiins Hashpower: <a href="https://academy.braiins.com/braiins-hashpower/about">about</a>, <a href="https://academy.braiins.com/braiins-hashpower/faqs/basics">basics FAQ</a>, <a href="https://academy.braiins.com/braiins-hashpower/faqs/account">account FAQ</a>, <a href="https://academy.braiins.com/braiins-hashpower/quick-start">quick start</a></li>
       <li>MiningRigRentals: <a href="https://www.miningrigrentals.com/faq">miningrigrentals.com/faq</a></li>
-      <li>NiceHash: <a href="https://www.nicehash.com/">nicehash.com</a>, <a href="https://www.nicehash.com/support/virtual-machine-mining/getting-started/what-is-virtual-machine-mining">Virtual Machine Mining</a>, <a href="https://www.nicehash.com/support/virtual-machine-mining/packages-and-pricing/what-does-the-package-price-include">package fees</a></li>
+      <li>NiceHash: <a href="https://www.nicehash.com/support/hash-power-marketplace/general-help/what-is-the-service-fee-for-buyers">buyer fees</a>, <a href="https://www.nicehash.com/support/hash-power-marketplace/general-help/how-to-start-as-a-buyer-of-hash-power">how to start as a buyer</a>, <a href="https://www.nicehash.com/support/virtual-machine-mining/getting-started/what-is-virtual-machine-mining">Virtual Machine Mining</a>, <a href="https://www.nicehash.com/support/virtual-machine-mining/packages-and-pricing/what-does-the-package-price-include">package fees</a></li>
+      <li>Luxor: <a href="https://docs.luxor.tech/derivatives/glossary">derivatives glossary</a>, <a href="https://hashrateindex.com/blog/luxor-now-offers-deliverable-forward-contracts-with-upfront-and-fixed-payment-options/">deliverable forwards</a>, <a href="https://hashrateindex.com/blog/luxors-hashrate-forward-market-on-track-for-several-hundred-million-traded-in-2025/">2025 market update</a></li>
     </ul>
     <p class="sources">Checked November 2026. Services change their terms; check each one before you rely on it.</p>
   </section>
