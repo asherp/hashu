@@ -418,26 +418,6 @@ impl HashpriceOracle for FixedHashprice {
     }
 }
 
-/// A live oracle, falling back to a fixed price while it has no fresh
-/// sample.
-struct WithFallback<O> {
-    live: O,
-    fallback: Option<FixedHashprice>,
-}
-
-impl<O: HashpriceOracle> HashpriceOracle for WithFallback<O> {
-    fn sample_at(&self, t: SystemTime) -> Option<f64> {
-        self.live
-            .sample_at(t)
-            .or_else(|| self.fallback.and_then(|f| f.sample_at(t)))
-    }
-    fn latest(&self) -> Option<HashpriceSample> {
-        self.live
-            .latest()
-            .or_else(|| self.fallback.and_then(|f| f.latest()))
-    }
-}
-
 fn fixed_from_msat_per_pih(msat_per_pih: f64) -> Result<FixedHashprice> {
     if !msat_per_pih.is_finite() || msat_per_pih <= 0.0 {
         bail!("--msat-per-pih must be a positive number (got {msat_per_pih})");
@@ -447,18 +427,19 @@ fn fixed_from_msat_per_pih(msat_per_pih: f64) -> Result<FixedHashprice> {
     })
 }
 
-/// Build the hashprice oracle and start its poller, if any.
-async fn build_oracle(args: &RunArgs) -> Result<Arc<dyn HashpriceOracle + Send + Sync>> {
-    let fallback = args.msat_per_pih.map(fixed_from_msat_per_pih).transpose()?;
+/// Build the live hashprice source and start its poller, if the price
+/// follows one (not `--price fixed`). The fixed price is the operator
+/// controls' business (see [`operator::ControlledOracle`]).
+async fn build_market(args: &RunArgs) -> Result<Option<operator::MarketSource>> {
+    if let Some(m) = args.msat_per_pih {
+        fixed_from_msat_per_pih(m)?;
+    }
     let every = Duration::from_secs(args.price_refresh_secs.max(10));
     // A sample stays usable for three refreshes, so one failed fetch
     // doesn't stop quoting.
     let stale = every * 3;
     match args.price {
-        PriceSource::Fixed => {
-            let f = fallback.context("--price fixed needs --msat-per-pih")?;
-            Ok(Arc::new(f))
-        }
+        PriceSource::Fixed => Ok(None),
         PriceSource::Mrr => {
             let oracle = mrr::MrrOracle::new(64, stale);
             let client = mrr::MrrClient::new();
@@ -475,9 +456,9 @@ async fn build_oracle(args: &RunArgs) -> Result<Arc<dyn HashpriceOracle + Send +
                 Err(e) => tracing::warn!(error = %e, "mrr fetch failed; will retry"),
             }
             oracle.spawn_poller(client, every);
-            Ok(Arc::new(WithFallback {
-                live: oracle,
-                fallback,
+            Ok(Some(operator::MarketSource {
+                name: "mrr",
+                oracle: Arc::new(oracle),
             }))
         }
         PriceSource::Esplora => {
@@ -491,9 +472,9 @@ async fn build_oracle(args: &RunArgs) -> Result<Arc<dyn HashpriceOracle + Send +
                 esplora::DEFAULT_WINDOW_BLOCKS,
                 every,
             );
-            Ok(Arc::new(WithFallback {
-                live: oracle,
-                fallback,
+            Ok(Some(operator::MarketSource {
+                name: "esplora",
+                oracle: Arc::new(oracle),
             }))
         }
     }
@@ -745,7 +726,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         })
         .with_context(|| format!("open share audit {audit_path:?}"))?,
     );
-    let oracle = build_oracle(&args).await?;
+    let market = build_market(&args).await?;
     let limits = MintMeltLimits::new(MIN_PURCHASE_TIH, args.max_tih);
     let started_ms = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -765,8 +746,24 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     if let Err(e) = controls.set_heat_j_per_th(args.heat_j_per_th) {
         bail!("--heat-j-per-th: {e}");
     }
+    if let Err(e) = controls.set_price_defaults(args.price == PriceSource::Fixed, args.msat_per_pih)
+    {
+        bail!("--msat-per-pih: {e}");
+    }
+    if let Some(m) = market {
+        controls.set_market(m);
+    }
     // Settings changed in the operator GUI survive a restart.
     controls.persist_to(args.data_dir.join("operator-settings.json"))?;
+    if controls.price_mode() == operator::PriceMode::Fixed
+        && controls.fixed_msat_per_pih().is_none()
+    {
+        bail!("--price fixed needs --msat-per-pih (HASHU_MSAT_PER_PIH)");
+    }
+    // Market price (or the operator's fixed price) every hashprice rail
+    // follows; the GUI can switch between them while the mint runs.
+    let oracle: Arc<dyn HashpriceOracle + Send + Sync> =
+        Arc::new(operator::ControlledOracle(controls.clone()));
     let sats_controlled = Arc::new(ControlledPricer::new(
         Arc::new(sats_pricer(&oracle, None)),
         controls.clone(),
@@ -902,10 +899,14 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         let pricer = match &usdt_controlled {
             Some(p) => p.clone(),
             None => {
-                let p = Arc::new(ControlledPricer::new(
-                    usdt_pricer(&args, &oracle)?,
-                    controls.clone(),
-                ));
+                let inner = usdt_pricer(&args, &oracle)?;
+                // A fixed dollar price keeps the markup; one converted from
+                // the sats price follows it (no markup at a fixed price).
+                let p = Arc::new(if args.usdt_per_pih.is_some() {
+                    ControlledPricer::own_price(inner, controls.clone())
+                } else {
+                    ControlledPricer::new(inner, controls.clone())
+                });
                 usdt_controlled = Some(p.clone());
                 p
             }
@@ -1578,11 +1579,15 @@ mod tests {
     }
 
     #[test]
-    fn fallback_covers_an_empty_live_oracle() {
-        let o = WithFallback {
-            live: mrr::MrrOracle::new(4, Duration::from_secs(60)),
-            fallback: Some(fixed_from_msat_per_pih(36.0).unwrap()),
-        };
+    fn fixed_price_covers_an_empty_market() {
+        let c = Arc::new(MintControls::new(0));
+        c.set_price_defaults(false, Some(36.0)).unwrap();
+        c.set_market(operator::MarketSource {
+            name: "mrr",
+            oracle: Arc::new(mrr::MrrOracle::new(4, Duration::from_secs(60))),
+        });
+        assert_eq!(c.price_mode(), operator::PriceMode::Market);
+        let o = operator::ControlledOracle(c);
         let per_ths = o.sample_at(SystemTime::now()).unwrap();
         assert!((msat_per_pih_from_sats_per_ths(per_ths) - 36.0).abs() < 1e-9);
     }
