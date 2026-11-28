@@ -1,0 +1,5 @@
+# axum handlers return `Result<_, Response>` on purpose (an error is a ready
+# HTTP response), and `Response` is ~128 bytes, over clippy's default
+# `result_large_err` threshold. Raise the threshold rather than box every
+# error response.
+large-error-threshold = 256

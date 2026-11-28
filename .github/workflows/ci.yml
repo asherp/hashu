@@ -1,0 +1,117 @@
+# Runs the Rust test suite, clippy and a format check on every pull request
+# and on pushes to main, and measures line coverage with cargo-llvm-cov.
+#
+# Badges (README.md), with no external account:
+#   tests     GitHub's own status badge for this workflow on main.
+#   coverage  shields.io "endpoint" badge reading coverage.json from the
+#             `badges` branch. Only pushes to main update it; the coverage
+#             job creates the branch on its first run on main.
+#
+# Pull requests get the per-crate coverage table in the job summary.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    name: test + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc (cdk-signatory build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --all-targets --locked
+
+  coverage:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # pushes coverage.json to the badges branch (main only)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc (cdk-signatory build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+
+      - name: Measure coverage
+        run: |
+          cargo llvm-cov --workspace --all-targets --locked \
+            --json --summary-only --output-path coverage-summary.json
+          cargo llvm-cov report --summary-only | tee coverage.txt
+
+      - name: Job summary
+        run: |
+          pct=$(jq -r '.data[0].totals.lines.percent' coverage-summary.json)
+          printf '%.1f' "$pct" > coverage-pct.txt
+          {
+            echo "### Line coverage: $(cat coverage-pct.txt)%"
+            echo
+            echo '```'
+            cat coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish coverage badge
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          pct=$(cat coverage-pct.txt)
+          color=$(awk -v p="$pct" 'BEGIN {
+            if (p >= 80) print "brightgreen"; else if (p >= 60) print "green";
+            else if (p >= 40) print "yellow"; else if (p >= 20) print "orange";
+            else print "red" }')
+          dir=$(mktemp -d)
+          printf '{"schemaVersion":1,"label":"coverage","message":"%s%%","color":"%s"}\n' \
+            "$pct" "$color" > "$dir/coverage.json"
+          cd "$dir"
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q -b badges
+          git add coverage.json
+          git commit -q -m "coverage ${pct}% at ${GITHUB_SHA::7}"
+          # One-commit branch, replaced on every run so it never grows.
+          git push -q --force \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" \
+            badges
