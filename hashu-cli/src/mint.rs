@@ -161,7 +161,7 @@ pub struct RunArgs {
     #[arg(
         long,
         env = "HASHU_MINT_DESCRIPTION",
-        default_value = "Hashrate vouchers in tebihashes (TiH, 2^40 hashes). Pay with Lightning or USDT; redeem by pointing hashrate at your pool."
+        default_value = "Hash vouchers in tebihashes (TiH, 2^40 hashes). Pay with Lightning or USDT; redeem by pointing hashrate at your pool."
     )]
     pub description: String,
     /// Mint logo (NUT-06 `icon_url`), shown by wallets beside the mint's

@@ -1,7 +1,7 @@
 # Hashu — Architecture (Draft v0.1)
 
 A hashrate proxy fused with a Cashu mint. Buyers pay Lightning, receive
-Chaumian hashrate vouchers (blind-signed, denominated in hashes, as `TiH`), and redeem them to
+Chaumian hash vouchers (blind-signed, denominated in hashes, as `TiH`), and redeem them to
 direct real hashrate at a pool of their choice.
 
 Domain: **hashu.io**

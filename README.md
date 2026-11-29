@@ -4,7 +4,7 @@
 [![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fasherp%2Fhashu%2Fbadges%2Fcoverage.json)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
 
 A hashrate proxy fused with a Cashu mint. Buyers pay Lightning, receive
-Chaumian hashrate vouchers: blind-signed tokens denominated in hashes
+Chaumian hash vouchers: blind-signed tokens denominated in hashes
 (`TiH`, tebihash: 2^40 hashes, exactly 256 difficulty-1 shares), and
 redeem them to direct real hashrate at a pool of their choice. Prices are
 quoted in msat per PiH (2^50 hashes = 1,024 TiH). 1 TH/s for an hour is

@@ -4,7 +4,7 @@
 
 ## 1. Who we are and what these terms cover
 
-These terms are an agreement between you and {{SELLER_NAME}}, {{SELLER_ENTITY}} ("Hashu", "we", "us"). By buying, holding, redeeming, or supplying hashrate vouchers, or by using our sites, you agree to them. If you do not agree, do not use the service.
+These terms are an agreement between you and {{SELLER_NAME}}, {{SELLER_ENTITY}} ("Hashu", "we", "us"). By buying, holding, redeeming, or supplying hash vouchers, or by using our sites, you agree to them. If you do not agree, do not use the service.
 
 They cover:
 
@@ -13,15 +13,15 @@ They cover:
 - **Supplier mints** at names like alice.hashu.io (older links like alice.mint.hashu.io still work), which sell hashrate from independent miners (section 5).
 - **The stratum proxy** that miners and redemptions connect to.
 
-**Mine and mint.** Our apps and pages may call a mint a "mine". In these terms the two words mean the same thing: "mine" and "mint" both refer to the service that sells, issues, and redeems hashrate vouchers, such as the Hashu mint or a supplier mint. We use "mint" only as a technical term from the Cashu protocol. It does not mean that vouchers are money, or that they are backed by or redeemable for any monetary unit (section 2).
+**Mine and mint.** Our apps and pages may call a mint a "mine". In these terms the two words mean the same thing: "mine" and "mint" both refer to the service that sells, issues, and redeems hash vouchers, such as the Hashu mint or a supplier mint. We use "mint" only as a technical term from the Cashu protocol. It does not mean that vouchers are money, or that they are backed by or redeemable for any monetary unit (section 2).
 
 **Who the seller is.** Each mint is the seller and issuer of its own vouchers: {{SELLER_NAME}} for the Hashu mint, and the supplier for a supplier mint (section 5). The checkout page names the seller of the mint you are buying from, and these terms apply to that sale. The hashu.me wallet is software, not a seller, and has its own terms of use.
 
 The Hashu software is open source. Running your own copy is governed by its license, not by these terms. Anyone who runs their own mint is the operator of that mint, and we have no role in it.
 
-## 2. What a hashrate voucher is, and what it is not
+## 2. What a hash voucher is, and what it is not
 
-A Chaumian hashrate voucher ("voucher") is a prepaid claim on computation: SHA-256 hashing work pointed at a mining pool you choose. Vouchers are counted in TiH (tebihash, 2^40 hashes), a unit of work, never in dollars, sats, or any currency, and come in power-of-two pieces from 1 TiH to 2^40 TiH. Wallets may show the same amount as TH-hours, PH-days, or similar, but the voucher itself always counts TiH. They are Cashu tokens issued with blind signatures, so the mint cannot link a voucher to its buyer.
+A Chaumian hash voucher ("voucher") is a prepaid claim on computation: SHA-256 hashing work pointed at a mining pool you choose. Vouchers are counted in TiH (tebihash, 2^40 hashes), a unit of work, never in dollars, sats, or any currency, and come in power-of-two pieces from 1 TiH to 2^40 TiH. Wallets may show the same amount as TH-hours, PH-days, or similar, but the voucher itself always counts TiH. They are Cashu tokens issued with blind signatures, so the mint cannot link a voucher to its buyer.
 
 A voucher is only redeemable for hashing work from the mint that issued it. It is **not**:
 

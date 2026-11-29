@@ -38,6 +38,11 @@ nav .links a.nav-redeem { color: var(--ink); font-weight: 600; }
 .btn { display: inline-block; text-decoration: none; border: 1px solid var(--line); border-radius: 10px; padding: 12px 20px; font-weight: 600; font-size: 15px; }
 .btn.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); }
 .btn:hover { filter: brightness(1.05); }
+.hero p.cta-links { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 18px 0 0; font-size: 15px; }
+.cta-links a { color: var(--ink-2); font-weight: 600; text-decoration: none; }
+.cta-links a:hover { color: var(--ink); }
+.cta-links a::after { content: " \2192"; color: var(--ink-3, #888); }
+@media (max-width: 520px) { .cta { display: grid; grid-template-columns: 1fr 1fr; } .btn { text-align: center; padding: 12px 10px; } }
 .btn.soldout { background: transparent; border-color: var(--line); color: var(--ink-3, #888); cursor: not-allowed; pointer-events: none; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 40px 0 8px; }
 .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
@@ -132,15 +137,13 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
   <header class="hero">
     <p class="kicker">Open source · Cashu · Stratum</p>
     <h1>Sell <span>hashes</span>, earn sats.</h1>
-    <p>Hashu turns hashrate into Chaumian hashrate vouchers. A Hashu mine (a Cashu mint that sells hashrate) issues hashes, counted in <a href="/units/">TiH</a> (tebihash, 2<sup>40</sup> hashes), as Cashu tokens backed only by the hashrate of its miners, and the only way to redeem them is as real work delivered to the holder's pool. No bitcoin is held for users and none is paid out.</p>
-    <p class="live" id="live-status">Demo mine on mainnet at mint.hashu.io. Run your own to sell your hashrate.</p>
+    <p>Miners sell hashrate as Chaumian hash vouchers: Cashu tokens counted in <a href="/units/">TiH</a>, redeemable only as work delivered to the holder's pool. No bitcoin is held or paid out.</p>
+    <p class="live" id="live-status">Demo mine live on mainnet at mint.hashu.io</p>
     <div class="cta">
       <a class="btn primary mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/">Buy hashrate</a>
-      <a class="btn" href="https://app.hashu.io/">Open wallet</a>
       <a class="btn mint-link" data-path="checkout/#redeem" href="https://mint.hashu.io/checkout/#redeem">Redeem vouchers</a>
-      <a class="btn mint-link" data-path="slides/" href="https://mint.hashu.io/slides/">Slides</a>
-      <a class="btn" href="https://github.com/asherp/hashu">Source on GitHub</a>
     </div>
+    <p class="cta-links"><a href="https://app.hashu.io/">Open wallet</a><a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/">Slides</a><a href="https://github.com/asherp/hashu">GitHub</a></p>
   </header>
 
   <section id="why">
@@ -287,7 +290,7 @@ fetch('/checkout/api/info', { cache: 'no-store' })
     markSoldOut(i.available_tih === 0 || !!i.issuance_paused);
     const live = document.getElementById('live-status');
     if (live && (i.issuance_paused || i.available_tih === 0)) {
-      live.textContent = 'Demo mine on mainnet (' + (i.issuance_paused ? 'sales paused' : 'sold out') + '). Run your own to sell your hashrate.';
+      live.textContent = 'Demo mine on mainnet · ' + (i.issuance_paused ? 'sales paused' : 'sold out');
     }
     if (!/^https?:\/\//.test(i.mint_url || '')) return;
     const base = i.mint_url.replace(/\/+$/, '') + '/';
