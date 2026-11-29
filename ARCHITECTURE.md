@@ -280,6 +280,11 @@ their dashboard, never on the waitlist).
   is asked only for the tip and that block's hash). Peers still
   see our IP and which blocks we fetch: pin peers and/or use a SOCKS5 proxy.
   `esplora` keeps the per-address Esplora lookups.
+- **Only payments after the order count.** Each quote records the chain
+  tip it opened at, and only outputs in later blocks pay it. An older
+  payment to the same address (a lost state file, the xpub used before)
+  can never settle a new order. No quote opens until the source knows the
+  tip (the light client has synced).
 - **Payment.** The source reports what each open address received. Outputs
   `confirmations` deep (default 1) and summing to at least the quote
   settle it for the quoted TiH. Several payments sum; overpayment issues

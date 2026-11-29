@@ -627,9 +627,11 @@ impl CbfHub {
         let src = CbfSource::new(network, Some(CbfSource::state_path(&self.dir, network)))
             .map_err(anyhow::Error::msg)?;
         let mut cfg = self.cfg.clone();
-        if !src.has_saved_tip() && network != bitcoin::Network::Regtest {
+        if !src.has_saved_tip() {
             cfg.checkpoint = match self.checkpoint {
                 Some((n, cp)) if n == network => Some(cp),
+                // Regtest has no public Esplora: start at genesis.
+                _ if network == bitcoin::Network::Regtest => None,
                 _ => {
                     // First run: start at the current difficulty epoch. The
                     // mine sells nothing older, so no order predates it.

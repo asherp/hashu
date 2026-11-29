@@ -406,12 +406,15 @@ impl Received {
 /// Source of what addresses have received.
 #[async_trait]
 pub trait AddressSource: Send + Sync + Debug {
-    /// Sats received by `address`, split by whether `confirmations` blocks
-    /// bury them, and the txid of the first paying transaction.
+    /// Sats received by `address` in blocks above height `after` (and in
+    /// the mempool), split by whether `confirmations` blocks bury them, and
+    /// the txid of the first paying transaction. Outputs at or below
+    /// `after` predate the order and never count toward it.
     async fn received(
         &self,
         address: &str,
         confirmations: u64,
+        after: u32,
     ) -> Result<(Received, Option<String>), Error>;
 
     /// Start watching `address` (whose output script is `script`). Called
@@ -512,12 +515,13 @@ struct EsploraVout {
     value: u64,
 }
 
-/// Sum what `txs` pay to `address`, given the chain tip.
+/// Sum what `txs` pay to `address` above height `after`, given the tip.
 fn sum_received(
     txs: &[EsploraTx],
     address: &str,
     tip: u64,
     confirmations: u64,
+    after: u64,
 ) -> (Received, Option<String>) {
     let mut r = Received::default();
     let mut first: Option<(u64, &str)> = None;
@@ -528,7 +532,7 @@ fn sum_received(
             .filter(|o| o.scriptpubkey_address.as_deref() == Some(address))
             .map(|o| o.value)
             .sum();
-        if value == 0 {
+        if value == 0 || tx.status.block_height.is_some_and(|h| h <= after) {
             continue;
         }
         let depth = match (tx.status.confirmed, tx.status.block_height) {
@@ -555,6 +559,7 @@ impl AddressSource for EsploraSource {
         &self,
         address: &str,
         confirmations: u64,
+        after: u32,
     ) -> Result<(Received, Option<String>), Error> {
         let tip = u64::from(self.tip_height().await?);
         // The first page holds the mempool and the 25 newest confirmed
@@ -565,7 +570,13 @@ impl AddressSource for EsploraSource {
             .json()
             .await
             .map_err(|e| Error::Custom(format!("esplora txs: {e}")))?;
-        Ok(sum_received(&txs, address, tip, confirmations))
+        Ok(sum_received(
+            &txs,
+            address,
+            tip,
+            confirmations,
+            u64::from(after),
+        ))
     }
 
     async fn tip_height(&self) -> Result<u32, Error> {
@@ -670,6 +681,11 @@ struct OpenQuote {
     /// Derivation branch: 0 (receive chain) or the epoch number.
     #[serde(default)]
     branch: u32,
+    /// Chain tip when the quote opened. Only outputs in later blocks pay
+    /// it, so an older payment to the same address (state lost, the xpub
+    /// used elsewhere) can never settle a new order.
+    #[serde(default)]
+    opened_at: u32,
     index: u32,
     address: String,
     amount_sats: u64,
@@ -947,19 +963,27 @@ impl OnchainPayments {
             })
     }
 
-    /// The branch a new quote derives on: 0, or with epoch branches the
-    /// difficulty epoch of the source's chain tip.
-    async fn branch(&self) -> Result<u32, Error> {
-        if !self.inner.cfg.epoch_branches {
-            return Ok(0);
-        }
-        let tip = self.inner.source.tip_height().await?;
-        epoch_branch(tip)
+    /// The chain tip a new quote opens at, and the branch it derives on:
+    /// 0, or with epoch branches the tip's difficulty epoch. No quote
+    /// opens without a tip, so every quote knows which blocks can pay it.
+    async fn tip_and_branch(&self) -> Result<(u32, u32), Error> {
+        let tip = self.inner.source.tip_height().await.map_err(|e| {
+            Error::Custom(format!(
+                "on-chain payments are not ready yet ({e}); try again shortly or pay over Lightning"
+            ))
+        })?;
+        let branch = if self.inner.cfg.epoch_branches {
+            epoch_branch(tip)?
+        } else {
+            0
+        };
+        Ok((tip, branch))
     }
 
     fn open_quote(
         &self,
         amount_tih: u64,
+        tip: u32,
         branch: u32,
     ) -> Result<(String, OnchainPaymentRequest), Error> {
         if amount_tih == 0 {
@@ -1009,6 +1033,7 @@ impl OnchainPayments {
             OpenQuote {
                 id: id.clone(),
                 branch,
+                opened_at: tip,
                 index,
                 address: address.clone(),
                 amount_sats: sats,
@@ -1038,21 +1063,21 @@ impl OnchainPayments {
     /// Check every open quote's address once. Returns newly settled
     /// payments. A failed lookup leaves that quote for the next poll.
     pub async fn poll_once(&self) -> Result<Vec<WaitPaymentResponse>, Error> {
-        let open: Vec<(String, String)> = {
+        let open: Vec<(String, String, u32)> = {
             let state = self.inner.state.lock().expect("onchain state poisoned");
             state
                 .open
                 .values()
-                .map(|q| (q.id.clone(), q.address.clone()))
+                .map(|q| (q.id.clone(), q.address.clone(), q.opened_at))
                 .collect()
         };
         let mut seen = Vec::with_capacity(open.len());
         let mut last_err = None;
-        for (id, address) in open {
+        for (id, address, after) in open {
             match self
                 .inner
                 .source
-                .received(&address, self.inner.cfg.confirmations)
+                .received(&address, self.inner.cfg.confirmations, after)
                 .await
             {
                 Ok(r) => seen.push((id, r)),
@@ -1170,8 +1195,8 @@ impl MintPayment for OnchainPayments {
         if *custom.amount.unit() != tih_unit() {
             return Err(Error::UnsupportedUnit);
         }
-        let branch = self.branch().await?;
-        let (id, req) = self.open_quote(custom.amount.value(), branch)?;
+        let (tip, branch) = self.tip_and_branch().await?;
+        let (id, req) = self.open_quote(custom.amount.value(), tip, branch)?;
         Ok(CreateIncomingPaymentResponse {
             request_lookup_id: PaymentIdentifier::CustomId(id),
             request: Self::payment_uri(&req.address, req.amount_sats),
@@ -1330,6 +1355,12 @@ mod tests {
     }
 
     impl FakeSource {
+        fn with_tip() -> Self {
+            let s = Self::default();
+            *s.tip.lock().unwrap() = Some(100_000);
+            s
+        }
+
         fn set(&self, addr: &str, confirmed: u64, pending: u64) {
             self.by_address
                 .lock()
@@ -1344,6 +1375,7 @@ mod tests {
             &self,
             address: &str,
             _confirmations: u64,
+            _after: u32,
         ) -> Result<(Received, Option<String>), Error> {
             self.asked.lock().unwrap().push(address.into());
             let r = self
@@ -1392,6 +1424,7 @@ mod tests {
 
     fn backend(cfg: OnchainConfig) -> (OnchainPayments, Arc<FakeSource>) {
         let src = Arc::new(FakeSource::default());
+        *src.tip.lock().unwrap() = Some(100_000);
         let p = OnchainPayments::new(account(), Arc::new(TenSats), src.clone(), cfg);
         (p, src)
     }
@@ -1492,11 +1525,15 @@ mod tests {
         ]))
         .unwrap();
         // Tip 100: c2 has 1 confirmation, c1 has 11.
-        let (r, first) = sum_received(&txs, "a", 100, 1);
+        let (r, first) = sum_received(&txs, "a", 100, 1, 0);
         assert_eq!((r.confirmed, r.pending), (300, 300));
         assert_eq!(first.as_deref(), Some("c1"));
-        let (r, _) = sum_received(&txs, "a", 100, 2);
+        let (r, _) = sum_received(&txs, "a", 100, 2, 0);
         assert_eq!((r.confirmed, r.pending), (100, 500));
+        // An order opened at height 90 ignores c1, which predates it.
+        let (r, first) = sum_received(&txs, "a", 100, 1, 90);
+        assert_eq!((r.confirmed, r.pending), (200, 300));
+        assert_eq!(first.as_deref(), Some("c2"));
     }
 
     #[tokio::test]
@@ -1714,7 +1751,7 @@ mod tests {
 
         // After a restart the open quote is watched again on its branch,
         // and branch 486 carries on from index 1.
-        let src2 = Arc::new(FakeSource::default());
+        let src2 = Arc::new(FakeSource::with_tip());
         *src2.tip.lock().unwrap() = Some(979_800);
         let p = OnchainPayments::new(account(), Arc::new(TenSats), src2.clone(), cfg)
             .with_persistence(&path)
@@ -1751,14 +1788,14 @@ mod tests {
                 .with_persistence(&path)
                 .unwrap()
         };
-        let p = open(Arc::new(FakeSource::default()));
+        let p = open(Arc::new(FakeSource::with_tip()));
         let r = p
             .create_incoming_payment_request(mint_opts(150))
             .await
             .unwrap();
         drop(p);
 
-        let src = Arc::new(FakeSource::default());
+        let src = Arc::new(FakeSource::with_tip());
         let p = open(src.clone());
         // The reloaded open quote's address is watched again, as existing.
         assert_eq!(
@@ -1775,7 +1812,7 @@ mod tests {
         assert_eq!(p.poll_once().await.unwrap().len(), 1);
         drop(p);
 
-        let p = open(Arc::new(FakeSource::default()));
+        let p = open(Arc::new(FakeSource::with_tip()));
         assert_eq!(
             p.check_incoming_payment_status(&r.request_lookup_id)
                 .await
@@ -1789,7 +1826,7 @@ mod tests {
         assert!(OnchainPayments::new(
             other,
             Arc::new(TenSats),
-            Arc::new(FakeSource::default()),
+            Arc::new(FakeSource::with_tip()),
             small()
         )
         .with_persistence(&path)
@@ -1837,7 +1874,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_payment_event_streams_settlements() {
-        let src = Arc::new(FakeSource::default());
+        let src = Arc::new(FakeSource::with_tip());
         let p = OnchainPayments::new(
             account(),
             Arc::new(TenSats),

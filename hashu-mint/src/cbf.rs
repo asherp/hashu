@@ -113,16 +113,22 @@ impl State {
         }
     }
 
-    /// What `address` received at least `confirmations` deep, and the
-    /// first paying txid. Nothing counts before the first sync.
-    fn received(&self, address: &str, confirmations: u64) -> (Received, Option<String>) {
+    /// What `address` received above height `after`, split by whether
+    /// `confirmations` blocks bury it, and the first paying txid. Nothing
+    /// counts before the first sync.
+    fn received(
+        &self,
+        address: &str,
+        confirmations: u64,
+        after: u32,
+    ) -> (Received, Option<String>) {
         let (Some(tip), Some(hits)) = (self.synced, self.hits.get(address)) else {
             return (Received::default(), None);
         };
         let mut r = Received::default();
         let mut first: Option<&Hit> = None;
         for h in hits {
-            if h.height > tip {
+            if h.height > tip || h.height <= after {
                 continue;
             }
             let depth = u64::from(tip - h.height + 1);
@@ -386,12 +392,13 @@ impl AddressSource for CbfSource {
         &self,
         address: &str,
         confirmations: u64,
+        after: u32,
     ) -> Result<(Received, Option<String>), Error> {
         let st = self.lock();
         if st.synced.is_none() {
             return Err(Error::Custom("light client still syncing".into()));
         }
-        Ok(st.received(address, confirmations))
+        Ok(st.received(address, confirmations, after))
     }
 
     async fn tip_height(&self) -> Result<u32, Error> {
@@ -516,15 +523,18 @@ mod tests {
         // A rescanned block adds nothing twice.
         assert_eq!(st.apply_block(100, &b), 0);
         // Not synced yet: nothing counts.
-        assert_eq!(st.received(&addr(), 1).0, Received::default());
+        assert_eq!(st.received(&addr(), 1, 0).0, Received::default());
         st.synced = Some(100);
-        let (r, txid) = st.received(&addr(), 1);
+        let (r, txid) = st.received(&addr(), 1, 0);
         assert_eq!((r.confirmed, r.pending), (1_000, 0));
         assert_eq!(txid, Some(b.txdata[0].compute_txid().to_string()));
         // Two confirmations asked: one block deep is not enough yet.
-        assert_eq!(st.received(&addr(), 2).0.confirmed, 0);
+        assert_eq!(st.received(&addr(), 2, 0).0.confirmed, 0);
         st.synced = Some(101);
-        assert_eq!(st.received(&addr(), 2).0.confirmed, 1_000);
+        assert_eq!(st.received(&addr(), 2, 0).0.confirmed, 1_000);
+        // An order opened at height 100 or later: block 100 predates it.
+        assert_eq!(st.received(&addr(), 1, 100), (Received::default(), None));
+        assert_eq!(st.received(&addr(), 1, 99).0.confirmed, 1_000);
     }
 
     #[test]
@@ -538,7 +548,7 @@ mod tests {
         let removed = HashSet::from([b2.block_hash().to_string()]);
         st.unwind(&removed, 101);
         assert_eq!(st.synced, Some(100));
-        assert_eq!(st.received(&addr(), 1).0.confirmed, 500);
+        assert_eq!(st.received(&addr(), 1, 0).0.confirmed, 500);
     }
 
     #[test]
@@ -578,6 +588,6 @@ mod tests {
     #[tokio::test]
     async fn not_synced_is_an_error_not_zero() {
         let src = CbfSource::new(Network::Regtest, None).unwrap();
-        assert!(src.received(&addr(), 1).await.is_err());
+        assert!(src.received(&addr(), 1, 0).await.is_err());
     }
 }
