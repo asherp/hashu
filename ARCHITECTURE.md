@@ -284,11 +284,14 @@ their dashboard, never on the waitlist).
   `confirmations` deep (default 1) and summing to at least the quote
   settle it for the quoted TiH. Several payments sum; overpayment issues
   the quoted TiH and is logged for a manual refund; underpayment waits.
-- **Gap limit.** At most `HASHU_ONCHAIN_MAX_OPEN` (default 20, BIP-44's gap
-  limit) quotes wait with an unused address. An unpaid quote past expiry
-  plus a 24 h grace with nothing ever sent releases its index, and new
-  quotes take the lowest free index, so the unused run never exceeds the
-  cap and a wallet with default settings sees every payment.
+- **No address reuse, and the gap limit.** An address is never handed out
+  twice, even if its order was never paid: the first buyer could otherwise
+  watch it and see the next buyer's payment (amount, time, inputs). At
+  most `HASHU_ONCHAIN_MAX_OPEN` (default 20) quotes wait unpaid at once,
+  and an unpaid quote is dropped after expiry plus a 24 h grace. Abandoned
+  orders leave gaps; when the longest run of unused addresses reaches 20
+  (BIP-44's gap limit) the mine logs a warning to raise the operator
+  wallet's gap limit. The mine itself still credits every payment.
 - **Epoch branches** (opt-in, `HASHU_ONCHAIN_EPOCH_BRANCHES=true`). Orders
   opened in difficulty epoch N (tip height / 2016) derive `<xpub>/N/i`, so
   nothing on branch N predates height N × 2016: a wallet restoring it scans
@@ -301,7 +304,7 @@ their dashboard, never on the waitlist).
   speak and ignore it, as with `usdt`/`usdc`; the mine's checkout page
   pays it. Vouchers issued are ordinary `tih` proofs.
 - **State.** `<data-dir>/onchain-<key id>-quotes.json`, one file per xpub,
-  holds the next index, released indexes and open/settled quotes.
+  holds the next index, abandoned indexes and open/settled quotes.
 
 ### 4.6 Pool routing controller
 

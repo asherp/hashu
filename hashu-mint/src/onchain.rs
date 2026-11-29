@@ -23,13 +23,14 @@
 //! **Gap limit.** Wallets that import an xpub stop looking after 20 unused
 //! addresses in a row (BIP-44's gap limit). A quote that is never paid
 //! leaves its address unused, so this rail keeps at most
-//! [`DEFAULT_MAX_OPEN`] quotes waiting (unused addresses) at once, and once
-//! an unpaid quote is past its grace period with nothing ever sent to its
-//! address, that address index goes back in the pool for the next quote.
-//! New quotes take the lowest free index. So the unused run never grows past
-//! the number of open quotes, and an operator's wallet with the default gap
-//! limit finds every payment. Raise `max_open` and the wallet's gap limit
-//! together.
+//! [`DEFAULT_MAX_OPEN`] quotes waiting (unused addresses) at once. An
+//! address is **never handed out twice**, even one nobody paid: whoever got
+//! it first could otherwise watch the chain and see the next buyer's
+//! payment. So abandoned orders do leave gaps, and once the longest run of
+//! unused addresses reaches [`WALLET_GAP_LIMIT`] the rail warns the operator
+//! to raise their wallet's gap limit (the mine itself still sees and
+//! credits every payment). [`OnchainPayments::longest_unused_run`] reports
+//! the run.
 //!
 //! **Epoch branches** (opt-in, [`OnchainConfig::epoch_branches`]). Orders
 //! opened in difficulty epoch N (height / 2016) derive `<xpub>/N/i`
@@ -47,7 +48,7 @@
 //! fees make small orders uneconomic for buyer and operator alike, so the
 //! rail refuses quotes under `min_sats` (default [`DEFAULT_MIN_SATS`]).
 //!
-//! State (next index, free indexes, open and settled quotes) is saved to a
+//! State (next index, abandoned indexes, open and settled quotes) is saved to a
 //! JSON file after every change with [`OnchainPayments::with_persistence`],
 //! so a restart neither forgets a quote nor hands its address to another
 //! buyer. Remaining limit: [`EsploraSource`] trusts its Esplora server.
@@ -101,13 +102,17 @@ pub const DEFAULT_QUOTE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Default poll cadence. Each poll asks about every open quote's address.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
-/// How long an expired quote with nothing sent stays matchable before its
-/// address index is reused, so a late payment still settles its own quote.
+/// How long an expired quote with nothing sent stays matchable before it is
+/// dropped, so a late payment still settles it. Its address is never reused.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a quote that received too little is watched for the rest
 /// before it is dropped (its address is never reused).
 const UNDERPAID_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Gap limit most wallets use when scanning an xpub (BIP-44): this many
+/// unused addresses in a row and they stop looking.
+pub const WALLET_GAP_LIMIT: u32 = 20;
 
 /// Outputs below this are dust: no wallet sends them.
 const DUST_SATS: u64 = 546;
@@ -705,8 +710,10 @@ struct State {
     account: String,
     /// First index never handed out.
     next_index: u32,
-    /// Indexes handed out, never paid and released: reused lowest first.
-    free: BTreeSet<u32>,
+    /// Indexes handed out whose quotes were dropped with nothing ever
+    /// sent. Never handed out again; kept to measure the unused run.
+    #[serde(default, alias = "free")]
+    abandoned: BTreeSet<u32>,
     /// Index bookkeeping of each epoch branch (`<xpub>/N/i`). Kept for
     /// good, so a branch never hands out an index twice.
     #[serde(default)]
@@ -733,28 +740,56 @@ impl State {
         std::fs::rename(&tmp, path)
     }
 
-    /// The lowest free index on `branch`, or its next new one.
+    /// The next index on `branch` never handed out. Indexes are never
+    /// reused, so no buyer can learn another buyer's address.
     fn take_index(&mut self, branch: u32) -> u32 {
-        let (next, free) = self.indexes(branch);
-        if let Some(i) = free.pop_first() {
-            return i;
-        }
+        let (next, _) = self.indexes(branch);
         let i = *next;
         *next += 1;
         i
     }
 
-    /// Give an unused index on `branch` back for reuse.
-    fn release(&mut self, branch: u32, index: u32) {
+    /// Record that `index` on `branch` was dropped unused.
+    fn abandon(&mut self, branch: u32, index: u32) {
         self.indexes(branch).1.insert(index);
     }
 
     fn indexes(&mut self, branch: u32) -> (&mut u32, &mut BTreeSet<u32>) {
         if branch == 0 {
-            return (&mut self.next_index, &mut self.free);
+            return (&mut self.next_index, &mut self.abandoned);
         }
         let b = self.branches.entry(branch).or_default();
-        (&mut b.next_index, &mut b.free)
+        (&mut b.next_index, &mut b.abandoned)
+    }
+
+    /// Longest run of consecutive unused indexes (abandoned, or open with
+    /// nothing received) on any branch: what a wallet's gap limit must
+    /// cover to find every payment. Returns `(branch, run)`.
+    fn longest_unused_run(&self) -> (u32, u32) {
+        let mut unused: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        unused.entry(0).or_default().extend(&self.abandoned);
+        for (b, ix) in &self.branches {
+            unused.entry(*b).or_default().extend(&ix.abandoned);
+        }
+        for q in self.open.values().filter(|q| q.received == 0) {
+            unused.entry(q.branch).or_default().insert(q.index);
+        }
+        let mut best = (0, 0);
+        for (b, set) in unused {
+            let (mut run, mut prev) = (0u32, None::<u32>);
+            for i in set {
+                run = if prev.is_some_and(|p| p + 1 == i) {
+                    run + 1
+                } else {
+                    1
+                };
+                prev = Some(i);
+                if run > best.1 {
+                    best = (b, run);
+                }
+            }
+        }
+        best
     }
 }
 
@@ -762,7 +797,8 @@ impl State {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Indexes {
     next_index: u32,
-    free: BTreeSet<u32>,
+    #[serde(default, alias = "free")]
+    abandoned: BTreeSet<u32>,
 }
 
 #[derive(Debug)]
@@ -870,6 +906,16 @@ impl OnchainPayments {
         &self.inner.cfg
     }
 
+    /// Longest run of unused addresses in a row, `(branch, run)`. Keep the
+    /// operator wallet's gap limit above `run`.
+    pub fn longest_unused_run(&self) -> (u32, u32) {
+        self.inner
+            .state
+            .lock()
+            .expect("onchain state poisoned")
+            .longest_unused_run()
+    }
+
     /// The BIP-21 URI for paying `sats` to `address`.
     pub fn payment_uri(address: &str, sats: u64) -> String {
         format!("bitcoin:{address}?amount={}", format_btc(sats))
@@ -952,7 +998,7 @@ impl OnchainPayments {
                 a.to_string()
             }
             Err(e) => {
-                state.release(branch, index);
+                state.abandon(branch, index);
                 return Err(Error::Custom(format!(
                     "derive address {branch}/{index}: {e}"
                 )));
@@ -1057,8 +1103,8 @@ impl OnchainPayments {
             settled.push(paid.response(&id));
             state.paid.insert(id, paid);
         }
-        // Retire quotes past their grace: release untouched addresses for
-        // reuse; never reuse one that received anything.
+        // Retire quotes past their grace. Their addresses are never handed
+        // out again, paid or not.
         let grace = self.inner.cfg.grace.as_secs();
         let mut released = Vec::new();
         state.open.retain(|_, q| {
@@ -1075,8 +1121,13 @@ impl OnchainPayments {
             tracing::warn!(quote = %q.id, address = %q.address, received = q.received, quoted = q.amount_sats, "on-chain quote underpaid and abandoned; refund by hand");
             false
         });
+        let before = state.longest_unused_run().1;
         for (branch, index) in released {
-            state.release(branch, index);
+            state.abandon(branch, index);
+        }
+        let (branch, run) = state.longest_unused_run();
+        if run >= WALLET_GAP_LIMIT && run > before {
+            tracing::warn!(branch, unused_in_a_row = run, "abandoned on-chain orders left {run} unused addresses in a row: set your wallet's gap limit above {run} or it may miss later payments (the mine still credits them)");
         }
         self.save(&state);
         settled
@@ -1545,7 +1596,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_quotes_are_capped_at_the_gap_limit_and_unused_addresses_reused() {
+    async fn open_quotes_are_capped_and_addresses_are_never_reused() {
         let (p, src) = backend(OnchainConfig {
             max_open: 3,
             ..small()
@@ -1574,8 +1625,11 @@ mod tests {
             account().address(3).unwrap().to_string()
         );
 
-        // Everything expires past its grace: the untouched addresses (0, 2
-        // and 3) are released, the underpaid one (1) is kept and never reused.
+        // Unused so far: 0, 2, 3 open with nothing received; 1 has a payment.
+        assert_eq!(p.longest_unused_run(), (0, 2));
+        // Everything expires past its grace. No address is handed out
+        // again, not even the untouched ones (0, 2 and 3): whoever opened
+        // those could watch them for the next buyer's payment.
         let later = now_secs() + DEFAULT_QUOTE_TTL.as_secs() + DEFAULT_GRACE.as_secs() + 1;
         p.apply(Vec::new(), later);
         let next: Vec<String> = {
@@ -1589,14 +1643,16 @@ mod tests {
             }
             v
         };
+        let a = account();
         assert_eq!(
             next,
-            vec![
-                addrs[0].clone(),
-                addrs[2].clone(),
-                account().address(3).unwrap().to_string()
-            ]
+            (4..7)
+                .map(|i| a.address(i).unwrap().to_string())
+                .collect::<Vec<_>>()
         );
+        assert!(!next.contains(&addrs[0]) && !next.contains(&addrs[2]));
+        // 2, 3 (abandoned) and 4, 5, 6 (open) are unused in a row.
+        assert_eq!(p.longest_unused_run(), (0, 5));
         let r = p.create_incoming_payment_request(mint_opts(100)).await;
         assert!(r.is_err(), "cap counts the reissued quotes too");
     }
@@ -1641,8 +1697,7 @@ mod tests {
             .await
             .is_err());
 
-        // A new epoch starts its own branch at index 0; the old branch's
-        // released index goes back to that branch only.
+        // A new epoch starts its own branch at index 0.
         src.set(&addrs[1], 1_000, 0);
         p.poll_once().await.unwrap();
         let later = now_secs() + DEFAULT_QUOTE_TTL.as_secs() + DEFAULT_GRACE.as_secs() + 1;

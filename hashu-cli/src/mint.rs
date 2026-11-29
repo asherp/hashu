@@ -344,9 +344,9 @@ pub struct RunArgs {
     /// Smaller orders cost more in fees than they buy; use Lightning.
     #[arg(long, env = "HASHU_ONCHAIN_MIN_SATS", default_value_t = hashu_mint::onchain::DEFAULT_MIN_SATS)]
     pub onchain_min_sats: u64,
-    /// Most unpaid on-chain orders at once. Each holds an unused address;
-    /// keep this at or under your wallet's gap limit (20 by default) so
-    /// the wallet finds every payment.
+    /// Most unpaid on-chain orders at once. Addresses are never reused, so
+    /// abandoned orders leave gaps; the mine warns when 20+ unused
+    /// addresses sit in a row (raise your wallet's gap limit then).
     #[arg(long, env = "HASHU_ONCHAIN_MAX_OPEN", default_value_t = hashu_mint::onchain::DEFAULT_MAX_OPEN)]
     pub onchain_max_open: usize,
     /// Derive each order's address on the branch of the difficulty epoch
