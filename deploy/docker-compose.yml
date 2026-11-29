@@ -199,6 +199,13 @@ services:
       # A Markdown file under deploy/terms/ (mounted below) served at
       # /terms/, e.g. /etc/hashu/terms/service-terms.md.
       HASHU_TERMS_FILE: ${HASHU_TERMS_FILE:-}
+      # Fill the terms file's placeholders (see deploy/terms/README.md);
+      # the mint refuses to start if the file uses one left empty.
+      HASHU_SELLER_ENTITY: ${HASHU_SELLER_ENTITY:-}
+      HASHU_TERMS_GOVERNING_LAW: ${HASHU_TERMS_GOVERNING_LAW:-}
+      HASHU_TERMS_ARBITRATION_RULES: ${HASHU_TERMS_ARBITRATION_RULES:-}
+      HASHU_TERMS_ARBITRATION_VENUE: ${HASHU_TERMS_ARBITRATION_VENUE:-}
+      HASHU_TERMS_CONTACT: ${HASHU_TERMS_CONTACT:-}
     command:
       - mint
       - run
