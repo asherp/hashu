@@ -30,7 +30,7 @@ A voucher is only redeemable for hashing work from the mint that issued it. It i
 - **An investment, security, or lottery.** Vouchers earn no interest or yield, and we make no promise about what anyone else will pay for one.
 - **Stable in value.** The bitcoin a TiH can earn changes with every difficulty adjustment and with fees. The price we sell at also changes.
 
-**What is owed is firm; when is best effort.** The amount of work a voucher stands for is a firm obligation of the mint that issued it. When that work is delivered is best effort: it depends on how many miners are online and can be slow. Late delivery is still delivery, and a delay never cancels or shrinks what is owed.
+**What is owed is firm; when is best effort.** The amount of work a voucher stands for is a firm obligation of the mint that issued it. When that work is delivered is best effort: it depends on how much hashrate is available at the time of redemption and can be slow. Late delivery is still delivery, and a delay never cancels or shrinks what is owed.
 
 **Vouchers do not expire.** They stay redeemable while the issuing mint operates. Running out of hashrate can delay a redemption, but never cancels a voucher. If a mint closes, section 9 applies.
 
@@ -59,7 +59,7 @@ To redeem, you give the mint vouchers and the pool address, username (worker), a
 - **Your pool is your responsibility.** Check its address and credentials before you redeem. Work sent to a wrong pool or account, or rejected by your pool, is not refundable. We do not control pools, their fees, their payout rules, or which coin or token they pay.
 - **Worker names.** While our miners work for you, the proxy logs in to your pool as your account, with the selling mint's host name as the worker label (for example `you.mint.hashu.io`). Any label you typed is replaced, except a name containing `@`, which is sent as typed.
 - **Backup pools.** If your pool is unreachable, refuses the login, or rejects many shares in a row, the proxy moves the work to your next backup pool for a while. If every pool you gave is down, delivery waits.
-- **Order and timing.** Open redemptions are served oldest first. The wallet and order page show an estimated finish time. It is only an estimate: delivery speed depends on how many miners are online and can change.
+- **Order and timing.** Open redemptions are served oldest first. The wallet and order page show an estimated finish time. It is only an estimate. Delivery speed depends on how much hashrate is available at the time of redemption and can change.
 - **Minimum.** The smallest redemption is 1 PiH (1,024 TiH), because pools count work in shares. Any whole number of TiH above that is fine.
 - **Pause, resume, and change pool.** If your wallet set a stop key when you redeemed (hashu.me and the checkout page do), you can pause delivery, resume it, or send it to a different pool at any time. A paused redemption keeps its place and is still owed; nothing is charged or returned while it is paused. We may also pause a redemption, for example while your pool misbehaves. You cannot resume a pause we set.
 - **Stopping and change.** You can stop a redemption once at least 1 PiH has been delivered. You are charged for the work delivered, never less than 1 PiH, and undelivered work comes back as new vouchers on the blank outputs your wallet supplied, rounded down to whole TiH. If your wallet supplied no blank outputs, undelivered work cannot be returned. Work is never returned as sats or any other asset.
