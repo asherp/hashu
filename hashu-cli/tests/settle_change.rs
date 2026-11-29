@@ -136,8 +136,10 @@ async fn harness(tih: u64) -> Harness {
         .await
         .unwrap();
     // The fake node marks the invoice paid on its own, shortly after.
+    // Allow up to 30 s: a coverage-instrumented build running the tests in
+    // parallel on a CI runner can take well over the usual few hundred ms.
     let mut minted = None;
-    for _ in 0..50 {
+    for _ in 0..300 {
         if let Ok(p) = wallet.mint(&quote.id, SplitTarget::default(), None).await {
             minted = Some(p);
             break;

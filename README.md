@@ -1,5 +1,8 @@
 # Hashu
 
+[![tests](https://github.com/asherp/hashu/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
+[![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fasherp%2Fhashu%2Fbadges%2Fcoverage.json)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
+
 A hashrate proxy fused with a Cashu mint. Buyers pay Lightning, receive
 Chaumian hashrate vouchers: blind-signed tokens denominated in hashes
 (`TiH`, tebihash: 2^40 hashes, exactly 256 difficulty-1 shares), and
@@ -301,7 +304,14 @@ hashu-cli/     The 'hashu' operator binary
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo llvm-cov --workspace --all-targets   # line coverage (cargo install cargo-llvm-cov)
 ```
+
+CI (`.github/workflows/ci.yml`) runs the format check, clippy and the
+whole test suite on every pull request and push to main, plus a coverage
+run. Each push to main writes the line coverage to `coverage.json` on the
+`badges` branch, which the coverage badge above reads; pull requests show
+the per-file coverage table in the job summary.
 
 The proxy has an integration test (`hashu-proxy/tests/integration.rs`)
 that wires fake-miner ⇄ proxy ⇄ fake-pool over loopback and asserts on

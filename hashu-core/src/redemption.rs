@@ -399,7 +399,7 @@ impl Redemption {
             if left == 0 {
                 break;
             }
-            if out[i].0.hashes % HASHES_PER_TIH > 0 {
+            if !out[i].0.hashes.is_multiple_of(HASHES_PER_TIH) {
                 out[i].1 += 1;
                 left -= 1;
             }
