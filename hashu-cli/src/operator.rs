@@ -13,8 +13,13 @@
 //! - `GET /api/track?id=<redemption id>`: one redemption's delivered work
 //!   over time (the current redemption without `id`).
 //! - `POST /api/controls`: `{ "issuance_paused": bool, "markup_bps": int,
-//!   "heat_j_per_th": number }`, every field optional. Pausing makes every
-//!   rail refuse new mint quotes; redemptions and the proxy keep running.
+//!   "heat_j_per_th": number, "price_source": "market" | "fixed",
+//!   "fixed_msat_per_pih": number }`, every field optional. Pausing makes
+//!   every rail refuse new mint quotes; redemptions and the proxy keep
+//!   running. `price_source: "fixed"` sells at `fixed_msat_per_pih` as is
+//!   (no markup); `"market"` follows MRR/Esplora plus the markup, with the
+//!   fixed price covering while the source is stale. Quotes already issued
+//!   keep their price.
 //!   `heat_j_per_th` is the J/TH assumed for rigs not named after a model.
 //! - `POST /api/test-mint` `{ "amount_tih": n }`: mint test TiH without a
 //!   payment and return the token, to rehearse a redemption on a live mint.
@@ -72,7 +77,8 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use cdk::mint::Mint;
-use hashu_core::denom::{sats_per_th_day, TIH_PER_PIH};
+use hashu_core::denom::{msat_per_pih_from_sats_per_ths, sats_per_th_day, TIH_PER_PIH};
+use hashu_core::hashprice::{HashpriceOracle, HashpriceSample};
 use hashu_core::redemption::{RedemptionLedger, HASHES_PER_TIH};
 use hashu_mint::capacity::{rental_from_json, CapacityBook};
 use hashu_mint::heat;
@@ -96,12 +102,61 @@ pub const MIN_MARKUP_BPS: i64 = -9_000;
 pub const MAX_MARKUP_BPS: i64 = 100_000;
 /// Range of miner efficiencies the heat estimate accepts, J/TH.
 pub const HEAT_J_PER_TH_RANGE: std::ops::RangeInclusive<f64> = 1.0..=500.0;
+/// Fixed prices the GUI accepts, msat per PiH (≈ 600 today).
+pub const FIXED_MSAT_PER_PIH_RANGE: std::ops::RangeInclusive<f64> = 1.0..=1e12;
+
+/// Where the Lightning price comes from (`price_source` in the API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceMode {
+    /// The live market source (MRR or Esplora) plus the markup; the fixed
+    /// price, if set, covers for the source while it has no fresh price.
+    Market,
+    /// The operator's fixed msat per PiH, as is: no markup.
+    Fixed,
+}
+
+impl PriceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PriceMode::Market => "market",
+            PriceMode::Fixed => "fixed",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "market" => Some(PriceMode::Market),
+            "fixed" => Some(PriceMode::Fixed),
+            _ => None,
+        }
+    }
+}
+
+/// A live hashprice source the market mode follows.
+pub struct MarketSource {
+    /// `mrr` or `esplora`.
+    pub name: &'static str,
+    pub oracle: Arc<dyn HashpriceOracle + Send + Sync>,
+}
+
+impl fmt::Debug for MarketSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MarketSource")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Live mint settings the operator can change while the daemon runs.
 #[derive(Debug)]
 pub struct MintControls {
     issuance_paused: AtomicBool,
     markup_bps: AtomicI64,
+    /// True when the operator sells at the fixed price (see [`PriceMode`]).
+    price_fixed: AtomicBool,
+    /// Fixed price in msat per PiH, as f64 bits; 0 means none set.
+    fixed_msat_per_pih: AtomicU64,
+    /// The live price source, if the mint has one (`--price mrr|esplora`).
+    market: std::sync::OnceLock<MarketSource>,
     /// Default J/TH for the heat estimate, as f64 bits.
     heat_j_per_th: AtomicU64,
     /// Rented hashrate and what is owed against it: caps issuance.
@@ -122,6 +177,11 @@ struct SavedSettings {
     markup_bps: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     heat_j_per_th: Option<f64>,
+    /// `market` or `fixed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    price_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_msat_per_pih: Option<f64>,
 }
 
 impl MintControls {
@@ -132,6 +192,9 @@ impl MintControls {
         Self {
             issuance_paused: AtomicBool::new(false),
             markup_bps: AtomicI64::new(markup_bps.clamp(MIN_MARKUP_BPS, MAX_MARKUP_BPS)),
+            price_fixed: AtomicBool::new(false),
+            fixed_msat_per_pih: AtomicU64::new(0),
+            market: std::sync::OnceLock::new(),
             heat_j_per_th: AtomicU64::new(heat::DEFAULT_J_PER_TH.to_bits()),
             capacity,
             settings_path: Mutex::new(None),
@@ -161,10 +224,28 @@ impl MintControls {
                 tracing::warn!(path = %path.display(), "ignoring saved heat J/TH: {e}");
             }
         }
+        if let Some(m) = saved.fixed_msat_per_pih {
+            if let Err(e) = self.store_fixed_msat_per_pih(m) {
+                tracing::warn!(path = %path.display(), "ignoring saved fixed price: {e}");
+            }
+        }
+        match saved.price_source.as_deref().map(PriceMode::parse) {
+            None => {}
+            Some(Some(mode)) => {
+                if let Err(e) = self.store_price_mode(mode) {
+                    tracing::warn!(path = %path.display(), "ignoring saved price source: {e}");
+                }
+            }
+            Some(None) => {
+                tracing::warn!(path = %path.display(), "ignoring unknown saved price source")
+            }
+        }
         tracing::info!(
             path = %path.display(),
             issuance_paused = self.issuance_paused(),
             markup_bps = self.markup_bps(),
+            price_source = self.price_mode().as_str(),
+            fixed_msat_per_pih = ?self.fixed_msat_per_pih(),
             heat_j_per_th = self.heat_j_per_th(),
             "operator settings"
         );
@@ -180,6 +261,8 @@ impl MintControls {
             issuance_paused: Some(self.issuance_paused()),
             markup_bps: Some(self.markup_bps()),
             heat_j_per_th: Some(self.heat_j_per_th()),
+            price_source: Some(self.price_mode().as_str().into()),
+            fixed_msat_per_pih: self.fixed_msat_per_pih(),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -214,6 +297,84 @@ impl MintControls {
         self.markup_bps.store(bps, Ordering::Relaxed);
         Ok(())
     }
+    /// Set the live price source market mode follows. Once, at start-up.
+    pub fn set_market(&self, market: MarketSource) {
+        let _ = self.market.set(market);
+    }
+    /// The live price source's name (`mrr`, `esplora`), if there is one.
+    pub fn market_name(&self) -> Option<&'static str> {
+        self.market.get().map(|m| m.name)
+    }
+    /// The live market price now, before markup, in msat per PiH.
+    pub fn market_msat_per_pih(&self) -> Option<f64> {
+        self.market
+            .get()
+            .and_then(|m| m.oracle.sample_at(SystemTime::now()))
+            .map(msat_per_pih_from_sats_per_ths)
+    }
+    /// Where the price comes from now. The daemon starts a mine without a
+    /// market source (`--price fixed`) in fixed mode, and it stays there.
+    pub fn price_mode(&self) -> PriceMode {
+        if self.price_fixed.load(Ordering::Relaxed) {
+            PriceMode::Fixed
+        } else {
+            PriceMode::Market
+        }
+    }
+    /// The fixed price in msat per PiH, if one is set.
+    pub fn fixed_msat_per_pih(&self) -> Option<f64> {
+        let v = f64::from_bits(self.fixed_msat_per_pih.load(Ordering::Relaxed));
+        (v > 0.0).then_some(v)
+    }
+    /// Change the price source and/or the fixed price together, so a switch
+    /// to fixed can carry its price. Checked before anything changes.
+    pub fn set_price(&self, mode: Option<PriceMode>, fixed: Option<f64>) -> Result<(), String> {
+        if let Some(m) = fixed {
+            check_fixed_msat_per_pih(m)?;
+        }
+        if let Some(mode) = mode {
+            if mode == PriceMode::Market && self.market.get().is_none() {
+                return Err("this mine has no market price source (HASHU_PRICE=fixed)".into());
+            }
+            if mode == PriceMode::Fixed && fixed.is_none() && self.fixed_msat_per_pih().is_none() {
+                return Err("set a fixed price (fixed_msat_per_pih) to sell at".into());
+            }
+        }
+        if let Some(m) = fixed {
+            self.store_fixed_msat_per_pih(m)?;
+        }
+        if let Some(mode) = mode {
+            self.store_price_mode(mode)?;
+        }
+        self.save();
+        Ok(())
+    }
+    /// The command-line defaults: `--price fixed` and `--msat-per-pih`.
+    /// Call before [`MintControls::persist_to`] so saved choices win.
+    pub fn set_price_defaults(&self, fixed: bool, msat_per_pih: Option<f64>) -> Result<(), String> {
+        if let Some(m) = msat_per_pih {
+            self.store_fixed_msat_per_pih(m)?;
+        }
+        self.price_fixed.store(fixed, Ordering::Relaxed);
+        Ok(())
+    }
+    fn store_fixed_msat_per_pih(&self, m: f64) -> Result<(), String> {
+        check_fixed_msat_per_pih(m)?;
+        self.fixed_msat_per_pih
+            .store(m.to_bits(), Ordering::Relaxed);
+        Ok(())
+    }
+    fn store_price_mode(&self, mode: PriceMode) -> Result<(), String> {
+        if mode == PriceMode::Fixed && self.fixed_msat_per_pih().is_none() {
+            return Err("no fixed price set".into());
+        }
+        if mode == PriceMode::Market && self.market.get().is_none() {
+            return Err("no market price source".into());
+        }
+        self.price_fixed
+            .store(mode == PriceMode::Fixed, Ordering::Relaxed);
+        Ok(())
+    }
     /// J/TH assumed for rigs whose name does not name a known model.
     pub fn heat_j_per_th(&self) -> f64 {
         f64::from_bits(self.heat_j_per_th.load(Ordering::Relaxed))
@@ -236,12 +397,68 @@ impl MintControls {
     }
 }
 
+fn check_fixed_msat_per_pih(m: f64) -> Result<(), String> {
+    if !FIXED_MSAT_PER_PIH_RANGE.contains(&m) {
+        return Err(format!(
+            "fixed_msat_per_pih must be between {} and {} msat per PiH",
+            FIXED_MSAT_PER_PIH_RANGE.start(),
+            FIXED_MSAT_PER_PIH_RANGE.end()
+        ));
+    }
+    Ok(())
+}
+
+/// The hashprice every rail priced from the market follows: the operator's
+/// fixed price in fixed mode, else the live source, with the fixed price
+/// covering while the source has no fresh sample.
+#[derive(Debug, Clone)]
+pub struct ControlledOracle(pub Arc<MintControls>);
+
+impl ControlledOracle {
+    fn fixed(&self) -> Option<f64> {
+        self.0
+            .fixed_msat_per_pih()
+            .map(|m| m / msat_per_pih_from_sats_per_ths(1.0))
+    }
+}
+
+impl HashpriceOracle for ControlledOracle {
+    fn sample_at(&self, t: SystemTime) -> Option<f64> {
+        if self.0.price_mode() == PriceMode::Fixed {
+            return self.fixed();
+        }
+        self.0
+            .market
+            .get()
+            .and_then(|m| m.oracle.sample_at(t))
+            .or_else(|| self.fixed())
+    }
+    fn latest(&self) -> Option<HashpriceSample> {
+        let fixed = || {
+            self.fixed()
+                .map(|p| HashpriceSample::from_sats_per_ths(SystemTime::now(), p))
+        };
+        if self.0.price_mode() == PriceMode::Fixed {
+            return fixed();
+        }
+        self.0
+            .market
+            .get()
+            .and_then(|m| m.oracle.latest())
+            .or_else(fixed)
+    }
+}
+
 /// A rail's pricer under operator control: refuses while issuance is
 /// paused or the amount exceeds the TiH the rented hashrate can still
-/// deliver, and applies the live markup on top of the base price.
+/// deliver, and applies the live markup on top of the base price. A rail
+/// priced from the hashprice (Lightning, or stablecoins converted from it)
+/// takes no markup at a fixed price: the operator typed the exact price.
 pub struct ControlledPricer {
     inner: Arc<dyn TihPricer>,
     controls: Arc<MintControls>,
+    /// False for a rail with its own fixed price (`--usdt-per-pih`).
+    follows_hashprice: bool,
 }
 
 impl fmt::Debug for ControlledPricer {
@@ -255,12 +472,27 @@ impl fmt::Debug for ControlledPricer {
 
 impl ControlledPricer {
     pub fn new(inner: Arc<dyn TihPricer>, controls: Arc<MintControls>) -> Self {
-        Self { inner, controls }
+        Self {
+            inner,
+            controls,
+            follows_hashprice: true,
+        }
+    }
+
+    /// A rail with its own fixed price: the markup always applies.
+    pub fn own_price(inner: Arc<dyn TihPricer>, controls: Arc<MintControls>) -> Self {
+        Self {
+            follows_hashprice: false,
+            ..Self::new(inner, controls)
+        }
     }
 
     /// What `amount_tih` would cost now, ignoring a pause.
     pub fn quote(&self, amount_tih: u64) -> Result<u64, PricingError> {
         let base = self.inner.price(amount_tih)?;
+        if self.follows_hashprice && self.controls.price_mode() == PriceMode::Fixed {
+            return Ok(base.max(1));
+        }
         let factor = 1.0 + self.controls.markup_bps() as f64 / 10_000.0;
         let price = (base as f64 * factor).ceil();
         if !price.is_finite() || price >= u64::MAX as f64 {
@@ -497,6 +729,30 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
             return bad(e);
         }
         tracing::info!(heat_j_per_th = j, "operator changed heat efficiency");
+    }
+    let mode = match v.get("price_source").filter(|x| !x.is_null()) {
+        None => None,
+        Some(m) => match m.as_str().and_then(PriceMode::parse) {
+            Some(m) => Some(m),
+            None => return bad("price_source must be \"market\" or \"fixed\"".into()),
+        },
+    };
+    let fixed = match v.get("fixed_msat_per_pih").filter(|x| !x.is_null()) {
+        None => None,
+        Some(m) => match m.as_f64() {
+            Some(m) => Some(m),
+            None => return bad("fixed_msat_per_pih must be a number".into()),
+        },
+    };
+    if mode.is_some() || fixed.is_some() {
+        if let Err(e) = s.controls.set_price(mode, fixed) {
+            return bad(e);
+        }
+        tracing::info!(
+            price_source = s.controls.price_mode().as_str(),
+            fixed_msat_per_pih = ?s.controls.fixed_msat_per_pih(),
+            "operator changed price"
+        );
     }
     if let Some(p) = v.get("issuance_paused").filter(|x| !x.is_null()) {
         let Some(p) = p.as_bool() else {
@@ -822,6 +1078,10 @@ fn controls_json(s: &OperatorState) -> Value {
         "issuance_paused": s.controls.issuance_paused(),
         "markup_bps": s.controls.markup_bps(),
         "heat_j_per_th": s.controls.heat_j_per_th(),
+        "price_source": s.controls.price_mode().as_str(),
+        "fixed_msat_per_pih": s.controls.fixed_msat_per_pih(),
+        "market": s.controls.market_name(),
+        "market_msat_per_pih": s.controls.market_msat_per_pih(),
     })
 }
 
@@ -1346,6 +1606,46 @@ mod tests {
     }
 
     #[test]
+    fn fixed_price_skips_markup_and_needs_a_price() {
+        let c = Arc::new(MintControls::new(2_500));
+        c.capacity.set_limit(Some(false));
+        // No market source: market mode can't be chosen.
+        assert!(c.set_price(Some(PriceMode::Market), None).is_err());
+        c.set_market(MarketSource {
+            name: "mrr",
+            oracle: Arc::new(hashu_core::hashprice::SampleBuffer::new(
+                4,
+                std::time::Duration::from_secs(60),
+            )),
+        });
+        assert_eq!(c.price_mode(), PriceMode::Market);
+        // Fixed needs a price, and a bad one changes nothing.
+        assert!(c.set_price(Some(PriceMode::Fixed), None).is_err());
+        assert!(c.set_price(Some(PriceMode::Fixed), Some(0.0)).is_err());
+        assert_eq!(c.price_mode(), PriceMode::Market);
+
+        let hp = ControlledPricer::new(Arc::new(Flat(40)), c.clone());
+        let own = ControlledPricer::own_price(Arc::new(Flat(40)), c.clone());
+        assert_eq!(hp.price(2).unwrap(), 100);
+        c.set_price(Some(PriceMode::Fixed), Some(600.0)).unwrap();
+        assert_eq!(c.fixed_msat_per_pih(), Some(600.0));
+        // The hashprice rail sells at the typed price; a rail with its own
+        // fixed price keeps the markup.
+        assert_eq!(hp.price(2).unwrap(), 80);
+        assert_eq!(own.price(2).unwrap(), 100);
+
+        // The oracle follows the fixed price, then the market (none fresh
+        // here, so the fixed price covers).
+        let o = ControlledOracle(c.clone());
+        let at = |o: &ControlledOracle| {
+            msat_per_pih_from_sats_per_ths(o.sample_at(SystemTime::now()).unwrap())
+        };
+        assert!((at(&o) - 600.0).abs() < 1e-9);
+        c.set_price(Some(PriceMode::Market), Some(700.0)).unwrap();
+        assert!((at(&o) - 700.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn capacity_caps_quotes() {
         let book = Arc::new(CapacityBook::new());
         let c = Arc::new(MintControls::with_capacity(0, book.clone()));
@@ -1428,6 +1728,28 @@ mod tests {
         assert_eq!(c2.markup_bps(), 1_500);
         assert!(c2.issuance_paused());
         assert_eq!(c2.heat_j_per_th(), 21.0);
+
+        // The price source and fixed price survive too, over the flags.
+        c2.set_market(MarketSource {
+            name: "mrr",
+            oracle: Arc::new(hashu_core::hashprice::SampleBuffer::new(
+                4,
+                std::time::Duration::from_secs(60),
+            )),
+        });
+        c2.set_price(Some(PriceMode::Fixed), Some(612.5)).unwrap();
+        let c4 = MintControls::new(0);
+        c4.set_price_defaults(false, Some(600.0)).unwrap();
+        c4.set_market(MarketSource {
+            name: "mrr",
+            oracle: Arc::new(hashu_core::hashprice::SampleBuffer::new(
+                4,
+                std::time::Duration::from_secs(60),
+            )),
+        });
+        c4.persist_to(path.clone()).unwrap();
+        assert_eq!(c4.price_mode(), PriceMode::Fixed);
+        assert_eq!(c4.fixed_msat_per_pih(), Some(612.5));
 
         // Out-of-range saved values are ignored, the flag stays.
         std::fs::write(&path, r#"{"markup_bps": 999999999}"#).unwrap();

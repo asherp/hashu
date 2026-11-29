@@ -340,15 +340,31 @@ td.num, th.num { text-align: right; }
     <section class="card" aria-labelledby="h-ctl">
       <h2 id="h-ctl">Mine controls</h2>
       <div class="row">
-        <button class="act" id="btn-pause">…</button>
+        <button class="act" id="btn-issuance">…</button>
         <span class="note" id="pause-note"></span>
       </div>
       <div class="row">
+        <span class="ctl"><span class="note">Price</span>
+        <span class="seg" id="price-src"><button type="button" data-v="market">Market + markup</button><button type="button" data-v="fixed">Fixed</button></span></span>
+      </div>
+      <div class="row" id="markup-row">
         <label for="markup">Markup</label>
         <input type="number" id="markup" step="0.5" min="-90" max="1000"> <span>%</span>
         <button class="act" id="btn-markup">Apply</button>
       </div>
-      <p class="note" id="price-note">Applied to every rail's base price. Redemptions and the proxy keep running while issuance is paused.</p>
+      <div class="row">
+        <label for="fixed-price" id="fixed-label">Fixed price</label>
+        <input type="number" id="fixed-price" step="any" min="0">
+        <select id="fixed-unit" aria-label="Fixed price unit">
+          <option value="pih">msat per PiH</option>
+          <option value="thh">sats per THh</option>
+          <option value="thd">sats per THd</option>
+          <option value="phd">sats per PHd</option>
+        </select>
+        <button class="act" id="btn-fixed">Apply</button>
+      </div>
+      <p class="note" id="price-note"></p>
+      <p class="note">Quotes already issued keep their price. Redemptions and the proxy keep running while issuance is paused.</p>
     </section>
 
     <section class="card" aria-labelledby="h-cap">
@@ -475,7 +491,16 @@ const $ = (id) => document.getElementById(id)
 const HASHES_PER_TIH = 2 ** 40
 const TIH_PER_PIH = 1024
 const TIH_PER_THH = 3.6e15 / HASHES_PER_TIH
-const state = { op: null, samples: [], lastT: 0, selected: null, track: null, avg: 300, span: 900, markupDirty: false, heatDirty: false }
+const state = { op: null, samples: [], lastT: 0, selected: null, track: null, avg: 300, span: 900, markupDirty: false, heatDirty: false, fixedDirty: false }
+// The fixed price input's units: msat per PiH for each.
+const FIXED_UNITS = {
+  pih: { per: 1, label: 'msat per PiH' },
+  thh: { per: TIH_PER_PIH / TIH_PER_THH * 1000, label: 'sats per THh' },
+  thd: { per: TIH_PER_PIH / (24 * TIH_PER_THH) * 1000, label: 'sats per THd' },
+  phd: { per: TIH_PER_PIH / (24000 * TIH_PER_THH) * 1000, label: 'sats per PHd' },
+}
+const msatToFixedUnit = (m, u) => m / FIXED_UNITS[u].per
+const fmtPriceIn = (m, u) => `${msatToFixedUnit(m, u).toLocaleString(undefined, { maximumSignificantDigits: 4 })} ${FIXED_UNITS[u].label}`
 const fmtKwh = (k) => {
   if (!Number.isFinite(k)) return '—'
   if (k >= 1000) return `${(k / 1000).toLocaleString(undefined, { maximumFractionDigits: 2 })} MWh`
@@ -940,11 +965,26 @@ function render () {
     perThh != null ? `≈ ${perThh.toFixed(2)} sats/TH-hour · ${fmtTih(p.sats_per_th_day, 1)} sats/TH/day` : '',
     p.usdt_per_pih != null ? `${p.usdt_per_pih.toFixed(6)} USD per PiH (USDT/USDC)` : ''].filter(Boolean).join(' · ')
 
-  const btn = $('btn-pause')
+  const btn = $('btn-issuance')
   btn.textContent = ctl.issuance_paused ? 'Resume issuance' : 'Pause issuance'
   btn.className = ctl.issuance_paused ? 'act primary' : 'act danger'
   $('pause-note').textContent = ctl.issuance_paused ? 'New mint quotes are refused.' : 'Selling TiH on every rail.'
   if (!state.markupDirty && document.activeElement !== $('markup')) $('markup').value = ctl.markup_bps / 100
+  const fixedMode = ctl.price_source === 'fixed'
+  for (const b of $('price-src').querySelectorAll('button')) {
+    b.classList.toggle('on', b.dataset.v === ctl.price_source)
+    b.disabled = b.dataset.v === 'market' && !ctl.market
+  }
+  $('markup-row').style.display = fixedMode ? 'none' : ''
+  $('fixed-label').textContent = fixedMode ? 'Fixed price' : 'Fallback price'
+  const fu = $('fixed-unit').value
+  if (!state.fixedDirty && document.activeElement !== $('fixed-price')) {
+    $('fixed-price').value = ctl.fixed_msat_per_pih != null ? +msatToFixedUnit(ctl.fixed_msat_per_pih, fu).toPrecision(6) : ''
+  }
+  const src = ctl.market === 'mrr' ? 'MiningRigRentals' : ctl.market === 'esplora' ? 'recent blocks (Esplora)' : null
+  $('price-note').textContent = fixedMode
+    ? `Every rail sells at the fixed price, with no markup.${src ? ` The market (${src}) is ${ctl.market_msat_per_pih != null ? fmtPriceIn(ctl.market_msat_per_pih, fu) : 'not available'} right now.` : ' This mine has no market source (HASHU_PRICE=fixed).'}`
+    : `Following ${src}${ctl.market_msat_per_pih != null ? ` at ${fmtPriceIn(ctl.market_msat_per_pih, fu)} before markup` : ', which has no fresh price right now'}. The markup applies to every rail's base price. The fallback price is used while the market has no fresh price${ctl.fixed_msat_per_pih != null ? '' : ' (none set: quotes are refused then)'}.`
 
 // Capacity split: allocated (sold, or still being delivered) + available
   // (left to buy) = total (rented TH/s × hours left).
@@ -1161,7 +1201,7 @@ async function setControls (body) {
   } catch (e) { alertMsg(e.message) }
   poll()
 }
-$('btn-pause').addEventListener('click', () => {
+$('btn-issuance').addEventListener('click', () => {
   const paused = state.op && state.op.mint.controls.issuance_paused
   setControls({ issuance_paused: !paused })
 })
@@ -1172,6 +1212,28 @@ $('btn-heat').addEventListener('click', () => {
   if (!(j > 0)) return alertMsg('Efficiency must be a positive number of J/TH')
   state.heatDirty = false
   setControls({ heat_j_per_th: j })
+})
+$('price-src').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button'); if (!b || b.disabled) return
+  const body = { price_source: b.dataset.v }
+  if (b.dataset.v === 'fixed') {
+    const v = Number($('fixed-price').value)
+    if (!(v > 0)) return alertMsg('Enter a fixed price first')
+    body.fixed_msat_per_pih = v * FIXED_UNITS[$('fixed-unit').value].per
+    state.fixedDirty = false
+  }
+  setControls(body)
+})
+$('fixed-price').addEventListener('input', () => { state.fixedDirty = true })
+$('fixed-unit').addEventListener('change', () => {
+  state.fixedDirty = false
+  render()
+})
+$('btn-fixed').addEventListener('click', () => {
+  const v = Number($('fixed-price').value)
+  if (!(v > 0)) return alertMsg('The fixed price must be a positive number')
+  state.fixedDirty = false
+  setControls({ fixed_msat_per_pih: v * FIXED_UNITS[$('fixed-unit').value].per })
 })
 $('btn-markup').addEventListener('click', () => {
   const pct = Number($('markup').value)
