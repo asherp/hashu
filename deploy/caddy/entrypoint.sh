@@ -11,6 +11,17 @@ case "$HASHU_DOMAIN" in
   *://*|*/*) fail "HASHU_DOMAIN must be a bare host name like mint.example.com (got $HASHU_DOMAIN)" ;;
 esac
 
+# The splash page's link preview tags (og:url, og:image, twitter:image)
+# need absolute URLs: point them at the first of HASHU_EXTRA_DOMAINS, the
+# site's main name. Without extra domains the splash page isn't served.
+first_extra=$(printf '%s' "${HASHU_EXTRA_DOMAINS:-}" | awk '{print $1}')
+if [ -n "$first_extra" ]; then
+  case "$first_extra" in
+    *[!A-Za-z0-9.:-]*) fail "HASHU_EXTRA_DOMAINS must be bare host names like example.com (got $first_extra)" ;;
+  esac
+  sed -i "s|__HASHU_SITE_ORIGIN__|https://$first_extra|g" /srv/site/index.html
+fi
+
 GEN=/etc/caddy/generated
 mkdir -p "$GEN"
 if [ -n "${HASHU_MDK_DOMAIN:-}" ]; then
@@ -91,6 +102,7 @@ if [ -n "${HASHU_SUPPLIER_DOMAIN:-}" ]; then
 	import security_headers
 	encode gzip
 	import units_page
+	import preview_image
 	handle {
 		reverse_proxy hashu:8085
 	}

@@ -60,7 +60,7 @@ again at startup, so running them without compose fails the same way.
 | `OPERATOR_PASSWORD_HASH` | **yes** | bcrypt hash for the operator login at `/operator/` (`caddy hash-password`). The mint checks it: five wrong passwords per address lock that address out for 15 minutes, sessions last 12 hours, and cross-site POSTs are refused. |
 | `OPS_DB_PASSWORD` | **yes** | Password of the `ops-db` Postgres service (compose network only, volume `ops_data`) that keeps the operator dashboard's live feed across restarts: hashrate chart, per-rig work, proxy counters, redemption times. `openssl rand -hex 32` (hex: it goes in a URL). |
 | `OPERATOR_USER` | no | Operator GUI user, default `operator`. |
-| `HASHU_EXTRA_DOMAINS` | no | More host names for the same site, with the splash page (`site/`) at `/`. Default none. |
+| `HASHU_EXTRA_DOMAINS` | no | More host names for the same site, with the splash page (`site/`) at `/`. The first one is the splash page's link preview URL (`og:url`, `og:image`). Default none. |
 | `HASHU_MINT_NAME`, `HASHU_MINT_DESCRIPTION` | no | NUT-06 name and description (defaults: `Hashu` and a generic description). |
 | `HASHU_MINT_ICON_URL` | no | NUT-06 logo wallets show beside the mint (default: Hashu's mark at `<mint url>/nostr/avatar.png`; empty: none). |
 | `HASHU_MINT_CONTACT` | no | Operator contact, `method:info` pairs, comma separated (`email:ops@example.com,nostr:npub1...`). Shown in wallets and on the landing page; default none. |
