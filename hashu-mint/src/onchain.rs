@@ -419,10 +419,12 @@ impl EsploraSource {
         }
     }
 
-    /// The block `depth` below the tip, as `(height, hash)`: a starting
-    /// point for the light client's first run. Asks only for the chain
-    /// tip, never for an address.
-    pub async fn checkpoint(&self, depth: u32) -> Result<(u32, bitcoin::BlockHash), Error> {
+    /// The last block before the current difficulty epoch, as
+    /// `(height, hash)`: where the light client's first run starts (it
+    /// scans strictly after). The mine sells nothing from before the
+    /// current epoch, so no order can be older than that. Asks only for
+    /// the chain tip and one block hash, never for an address.
+    pub async fn epoch_checkpoint(&self) -> Result<(u32, bitcoin::BlockHash), Error> {
         let tip: u32 = self
             .get("/blocks/tip/height")
             .await?
@@ -432,7 +434,7 @@ impl EsploraSource {
             .trim()
             .parse()
             .map_err(|e| Error::Custom(format!("esplora tip: {e}")))?;
-        let height = tip.saturating_sub(depth);
+        let height = epoch_checkpoint_height(tip);
         let hash = self
             .get(&format!("/block-height/{height}"))
             .await?
@@ -544,6 +546,15 @@ impl AddressSource for EsploraSource {
             .map_err(|e| Error::Custom(format!("esplora txs: {e}")))?;
         Ok(sum_received(&txs, address, tip, confirmations))
     }
+}
+
+/// Blocks per difficulty epoch.
+const EPOCH_BLOCKS: u32 = 2016;
+
+/// The height just before the difficulty epoch `tip` is in, so a scan
+/// strictly after it starts with the epoch's first block.
+pub fn epoch_checkpoint_height(tip: u32) -> u32 {
+    (tip / EPOCH_BLOCKS * EPOCH_BLOCKS).saturating_sub(1)
 }
 
 /// Rail settings.
@@ -1290,6 +1301,15 @@ mod tests {
         assert!(XpubAccount::parse(&format!("wsh(multi(1,{}))", zpub()), None, None).is_err());
         assert!(XpubAccount::parse(&format!("wpkh({}/1/*)", zpub()), None, None).is_err());
         assert!(XpubAccount::parse(&format!("wpkh({}/<0;1>/*)", zpub()), None, None).is_ok());
+    }
+
+    #[test]
+    fn first_scan_starts_at_the_current_epoch() {
+        // 978,107 is in epoch 485 (977,760..979,775): scan from 977,760.
+        assert_eq!(epoch_checkpoint_height(978_107), 977_759);
+        assert_eq!(epoch_checkpoint_height(977_760), 977_759);
+        assert_eq!(epoch_checkpoint_height(977_759), 975_743);
+        assert_eq!(epoch_checkpoint_height(5), 0);
     }
 
     #[test]

@@ -275,7 +275,9 @@ their dashboard, never on the waitlist).
   this run's blocks. Saved state (`onchain-cbf-<network>.json`): the last
   ten headers (reorg detection across restarts) and payments found. Reorgs
   drop hits in removed blocks. First run starts at `HASHU_ONCHAIN_CHECKPOINT`
-  or six blocks below the Esplora tip (only the tip is asked). Peers still
+  or at the start of the current difficulty epoch (the mine sells nothing
+  older, so no order predates it; at most 2,016 filters to scan; Esplora
+  is asked only for the tip and that block's hash). Peers still
   see our IP and which blocks we fetch: pin peers and/or use a SOCKS5 proxy.
   `esplora` keeps the per-address Esplora lookups.
 - **Payment.** The source reports what each open address received. Outputs

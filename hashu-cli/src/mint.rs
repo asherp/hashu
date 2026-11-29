@@ -365,8 +365,10 @@ pub struct RunArgs {
     pub onchain_proxy: Option<String>,
     /// First-run starting block for the light client on the operator's
     /// network, `height:blockhash` (it scans strictly after it). Unset: the
-    /// Esplora tip (only the tip is asked, never an address). Later runs
-    /// resume from the saved tip.
+    /// start of the current difficulty epoch, whose hash is asked from
+    /// Esplora (never an address). Keep it no newer than that: an order
+    /// placed before the checkpoint would never be seen. Later runs resume
+    /// from the saved tip.
     #[arg(long, env = "HASHU_ONCHAIN_CHECKPOINT")]
     pub onchain_checkpoint: Option<String>,
 
@@ -620,13 +622,15 @@ impl CbfHub {
             cfg.checkpoint = match self.checkpoint {
                 Some((n, cp)) if n == network => Some(cp),
                 _ => {
-                    // First run: start a few blocks below the tip. Only the
-                    // tip is asked, never one of our addresses.
+                    // First run: start at the current difficulty epoch. The
+                    // mine sells nothing older, so no order predates it.
+                    // Only the tip and one block hash are asked, never one
+                    // of our addresses.
                     let url = esplora.with_context(|| {
                         format!("no starting block for the {network} light client: set HASHU_ONCHAIN_CHECKPOINT")
                     })?;
                     let cp = EsploraSource::new(url)
-                        .checkpoint(6)
+                        .epoch_checkpoint()
                         .await
                         .map_err(|e| anyhow::anyhow!("light client starting block: {e}"))?;
                     tracing::info!(%network, height = cp.0, hash = %cp.1, "light client first run starts here");
