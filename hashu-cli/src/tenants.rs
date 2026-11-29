@@ -122,6 +122,9 @@ pub struct TenantConfig {
     /// Whether each supplier's rigs are down: then its mint quotes no
     /// redemptions (see `hashu_core::availability`).
     pub rigs: Option<Arc<hashu_core::availability::RigsDown>>,
+    /// On-chain rail settings for suppliers who give an xpub (each
+    /// supplier's own key; confirmations, minimum and gap cap from here).
+    pub onchain: crate::mint::OnchainOptions,
 }
 
 struct Tenant {
@@ -250,10 +253,10 @@ impl Tenants {
         let new = new.validated()?;
         let t = self.get(name).await.map_err(|e| e.to_string())?;
         let old = t.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let rail_changed = old.lnurl != new.lnurl;
+        let rail_changed = old.lnurl != new.lnurl || old.xpub != new.xpub;
         // The npub is in the mint's NUT-06 contact: rebuild to show it.
         let rebuild = rail_changed || old.npub != new.npub;
-        if rail_changed {
+        if old.lnurl != new.lnurl {
             if let Some(a) = &new.lnurl {
                 (self.cfg.probe)(a.parse()?).await?;
             }
@@ -420,6 +423,30 @@ impl Tenants {
             .await
             .context("register Lightning rail")?;
             methods.push("bolt11".into());
+        }
+        // On-chain: the supplier's own xpub, priced at their ask.
+        let xpub = settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .xpub
+            .clone();
+        if let Some(xpub) = xpub {
+            let rail = crate::mint::onchain_rail_for(
+                &xpub,
+                &self.cfg.onchain,
+                Arc::new(hashu_mint::onchain::MsatToSats(pricer.clone())),
+                &dir,
+            )?;
+            builder
+                .add_payment_processor(
+                    tih_unit(),
+                    PaymentMethod::Custom(hashu_mint::onchain::METHOD.into()),
+                    MintMeltLimits::new(MIN_PURCHASE_TIH, self.cfg.max_tih),
+                    Arc::new(rail),
+                )
+                .await
+                .context("register on-chain rail")?;
+            methods.push(hashu_mint::onchain::METHOD.into());
         }
         // Same split as the operator's mint: sell over the rails, redeem
         // only as hashrate.
@@ -769,6 +796,7 @@ async fn supplier_status(State(ctx): State<SupplierCtx>) -> Response {
             hashu_core::denom::sats_per_th_day(hashu_core::denom::msat_per_pih_from_sats_per_eih(a as f64))
         }),
         "pays_by_lightning": s.lnurl.is_some(),
+        "pays_onchain": s.xpub.is_some(),
         // Where this supplier's rigs connect, as `<name>.<rig>` with
         // `pw=<secret>` (the operator app's "Add worker").
         "stratum": {
@@ -1016,6 +1044,7 @@ mod tests {
                 reliability: None,
                 epochs: None,
                 rigs: None,
+                onchain: crate::mint::OnchainOptions::defaults(),
                 probe: Arc::new(|a: PayEndpoint| {
                     Box::pin(async move {
                         if a.lnurlp_url().starts_with("https://wallet.example/") {
@@ -1455,6 +1484,57 @@ mod tests {
             saved.lnurl.as_deref(),
             Some("https://wallet.example/lnurlp/bob")
         );
+        t.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn supplier_xpub_at_join_turns_on_the_onchain_rail() {
+        // BIP-84 test vector account key ("abandon … about", m/84'/0'/0').
+        const ZPUB: &str = "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs";
+        let dir = tempfile::tempdir().unwrap();
+        let t = tenants(dir.path());
+        let app = app(&t);
+        let op = "mint.example.com";
+        let join = |name: &str, xpub: &str| json!({"name": name, "lnurl": format!("{name}@wallet.example"), "xpub": xpub, "ask_sats_per_eih": 600, "horizon_hours": 24});
+        let (s, body) = send(
+            &app,
+            "POST",
+            op,
+            "/api/join",
+            None,
+            Some(join("bad", "xpub-nope")),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.starts_with("xpub:"), "{body}");
+        assert!(!t.registry.contains("bad"));
+
+        let (s, body) = send(
+            &app,
+            "POST",
+            op,
+            "/api/join",
+            None,
+            Some(join("frank", ZPUB)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let frank = "frank.mint.example.com";
+        let (_, body) = send(&app, "GET", frank, "/api/supplier", None, None).await;
+        let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st["pays_onchain"], true);
+        // The supplier mint sells over `onchain` (NUT-04), never melts to it.
+        let (s, body) = send(&app, "GET", frank, "/v1/info", None, None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let has = |nut: &str| {
+            info["nuts"][nut]["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["method"] == "onchain")
+        };
+        assert!(has("4") && !has("5"), "{info}");
         t.stop_all().await;
     }
 

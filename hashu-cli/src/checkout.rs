@@ -56,6 +56,7 @@ use hashu_core::availability::RigsDown;
 use hashu_core::redemption::{Pauser, RedemptionId, RedemptionLedger, HASHES_PER_TIH};
 use hashu_mint::capacity::{LiveView, MIN_PURCHASE_TIH};
 use hashu_mint::melt::{redemption_id_for, METHOD as HASHRATE};
+use hashu_mint::onchain::{OnchainPayments, METHOD as ONCHAIN};
 use hashu_mint::tether::{METHOD as USDT, USDC_METHOD as USDC};
 use hashu_proxy::meter::HashrateMeter;
 use hashu_proxy::router::upstream_for_pool_url;
@@ -291,6 +292,8 @@ pub struct CheckoutState {
     /// The proxy router, once built: when waiting orders should get a
     /// rig (see [`hashu_proxy::router::RigQueue`]).
     pub router: std::sync::OnceLock<Arc<hashu_proxy::router::Router>>,
+    /// The on-chain rail, when on: where each order's payment stands.
+    pub onchain: Option<OnchainPayments>,
     checkouts: Mutex<HashMap<String, Arc<Mutex<Checkout>>>>,
 }
 
@@ -329,6 +332,7 @@ impl CheckoutState {
             stratum: None,
             rigs: None,
             router: std::sync::OnceLock::new(),
+            onchain: None,
             checkouts: Mutex::new(HashMap::new()),
         }
     }
@@ -354,6 +358,11 @@ impl CheckoutState {
     /// Lets redeemers stop early while the rigs are down.
     pub fn with_rigs(mut self, rigs: Arc<RigsDown>) -> Self {
         self.rigs = Some(rigs);
+        self
+    }
+
+    pub fn with_onchain(mut self, onchain: Option<OnchainPayments>) -> Self {
+        self.onchain = onchain;
         self
     }
 
@@ -668,6 +677,12 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         "capacity_ends_ms": cap.ends_ms,
         "issuance_paused": s.controls.issuance_paused(),
         "methods": s.methods,
+        // On-chain rail: `{network, confirmations, min_sats}`; null when off.
+        "onchain": s.onchain.as_ref().map(|o| json!({
+            "network": o.account().network().to_string(),
+            "confirmations": o.config().confirmations,
+            "min_sats": o.config().min_sats.max(546),
+        })),
         // Prices per PiH (2^50 hashes = 1,024 TiH, #90), plus the same
         // Lightning price in sats per TH/s per day for comparison.
         "msat_per_pih": s.sats.as_deref().and_then(crate::operator::msat_per_pih),
@@ -802,7 +817,7 @@ async fn buy(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
         }
     };
     let price = match method.as_str() {
-        "bolt11" => s.sats.as_ref().and_then(|p| p.quote(amount).ok()),
+        "bolt11" | ONCHAIN => s.sats.as_ref().and_then(|p| p.quote(amount).ok()),
         USDT | USDC => s.usdt.as_ref().and_then(|p| p.quote(amount).ok()),
         _ => None,
     };
@@ -818,7 +833,7 @@ async fn buy(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
         token_words: None,
         started: Instant::now(),
     };
-    let body = checkout_json(&id, &c, "unpaid");
+    let body = checkout_json(&s, &id, &c, "unpaid");
     {
         let mut map = s.checkouts.lock().await;
         map.retain(|_, c| {
@@ -832,7 +847,22 @@ async fn buy(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
     Json(body).into_response()
 }
 
-fn checkout_json(id: &str, c: &Checkout, state: &str) -> Value {
+fn checkout_json(s: &CheckoutState, id: &str, c: &Checkout, state: &str) -> Value {
+    // On-chain: what the order's address has received so far.
+    let onchain = (c.method == ONCHAIN)
+        .then(|| {
+            let address = onchain_address(&c.request)?;
+            s.onchain.as_ref()?.progress(address).map(|p| {
+                json!({
+                    "address": address,
+                    "amount_sats": p.amount_sats,
+                    "received_sats": p.received_sats,
+                    "confirmed_sats": p.confirmed_sats,
+                    "confirmations": p.confirmations,
+                })
+            })
+        })
+        .flatten();
     let qr_data = if c.method == "bolt11" {
         format!("lightning:{}", c.request)
     } else {
@@ -850,7 +880,14 @@ fn checkout_json(id: &str, c: &Checkout, state: &str) -> Value {
         "token": c.token,
         "token_qr": c.token.as_deref().map(token_qr_frames),
         "token_words": c.token_words,
+        "onchain": onchain,
     })
+}
+
+/// The address in a BIP-21 `bitcoin:<address>?…` request.
+fn onchain_address(request: &str) -> Option<&str> {
+    let rest = request.strip_prefix("bitcoin:")?;
+    Some(rest.split_once('?').map_or(rest, |(a, _)| a))
 }
 
 async fn buy_status(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>) -> Response {
@@ -859,7 +896,7 @@ async fn buy_status(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>)
     };
     let mut c = entry.lock().await;
     if c.token.is_some() {
-        return Json(checkout_json(&id, &c, "issued")).into_response();
+        return Json(checkout_json(&s, &id, &c, "issued")).into_response();
     }
     let custom = c.method != "bolt11";
     let paid = if custom {
@@ -873,7 +910,7 @@ async fn buy_status(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>)
     };
     match paid {
         Ok(true) => {}
-        Ok(false) => return Json(checkout_json(&id, &c, "unpaid")).into_response(),
+        Ok(false) => return Json(checkout_json(&s, &id, &c, "unpaid")).into_response(),
         Err(e) => return err(StatusCode::BAD_GATEWAY, e),
     }
     let minted = if custom {
@@ -909,7 +946,7 @@ async fn buy_status(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>)
     c.token_words = crate::words::to_words(&token);
     c.token = Some(token);
     tracing::info!(quote = %id, amount_tih = c.amount_tih, "checkout paid; token issued");
-    Json(checkout_json(&id, &c, "issued")).into_response()
+    Json(checkout_json(&s, &id, &c, "issued")).into_response()
 }
 
 pub(crate) async fn redeem(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
@@ -1941,6 +1978,16 @@ fn parse_id(s: &str) -> Option<RedemptionId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onchain_address_comes_from_the_bip21_request() {
+        assert_eq!(
+            onchain_address("bitcoin:bc1qx?amount=0.00010000"),
+            Some("bc1qx")
+        );
+        assert_eq!(onchain_address("bitcoin:bc1qx"), Some("bc1qx"));
+        assert_eq!(onchain_address("lnbc1..."), None);
+    }
 
     #[test]
     fn pool_checks_only_dial_public_addresses() {

@@ -45,6 +45,9 @@ use hashu_mint::melt::{reopen_pending_quotes, HashrateMelter, METHOD as HASHRATE
 /// wallets that stopped checking them (their inputs stay pending and the
 /// change unsigned until someone does).
 pub(crate) const MELT_FINALIZE_EVERY: Duration = Duration::from_secs(30);
+use hashu_mint::onchain::{
+    AddressKind, EsploraSource, OnchainConfig, OnchainPayments, XpubAccount, METHOD as ONCHAIN,
+};
 use hashu_mint::oracle::{esplora, mrr};
 use hashu_mint::payment::{tih_unit, TihIssuer};
 use hashu_mint::phoenixd::{Phoenixd, PhoenixdConfig};
@@ -312,6 +315,39 @@ pub struct RunArgs {
     #[arg(long, env = "HASHU_USD_PER_BTC")]
     pub usd_per_btc: Option<f64>,
 
+    // ---- On-chain bitcoin ---------------------------------------------
+    /// The operator's account xpub (or zpub/ypub, tpub/vpub/upub, or a
+    /// single-key descriptor such as `wpkh([fp/84'/0'/0']xpub…/0/*)`).
+    /// Turns the on-chain rail on: each order gets a fresh receive address
+    /// `<xpub>/0/i`, and the coins land in the operator's own wallet. The
+    /// mint holds no private key and never pays bitcoin out.
+    #[arg(long, env = "HASHU_ONCHAIN_XPUB")]
+    pub onchain_xpub: Option<String>,
+    /// Address type for a plain xpub/tpub: `p2wpkh` (default), `p2tr`,
+    /// `p2sh-p2wpkh` or `p2pkh`. A zpub, ypub or descriptor already says.
+    #[arg(long, env = "HASHU_ONCHAIN_ADDRESS_TYPE")]
+    pub onchain_address_type: Option<String>,
+    /// Network for a test key (tpub/vpub/upub): `testnet4` (default),
+    /// `testnet`, `signet` or `regtest`. Mainnet keys are mainnet.
+    #[arg(long, env = "HASHU_ONCHAIN_NETWORK")]
+    pub onchain_network: Option<String>,
+    /// Esplora API the rail watches addresses with. Default: the public
+    /// one for the key's network (none for regtest).
+    #[arg(long, env = "HASHU_ONCHAIN_ESPLORA")]
+    pub onchain_esplora: Option<String>,
+    /// Blocks a payment must be buried under before vouchers are issued.
+    #[arg(long, env = "HASHU_ONCHAIN_CONFIRMATIONS", default_value_t = hashu_mint::onchain::DEFAULT_CONFIRMATIONS)]
+    pub onchain_confirmations: u64,
+    /// Smallest on-chain order, in sats (at least 546, the dust limit).
+    /// Smaller orders cost more in fees than they buy; use Lightning.
+    #[arg(long, env = "HASHU_ONCHAIN_MIN_SATS", default_value_t = hashu_mint::onchain::DEFAULT_MIN_SATS)]
+    pub onchain_min_sats: u64,
+    /// Most unpaid on-chain orders at once. Each holds an unused address;
+    /// keep this at or under your wallet's gap limit (20 by default) so
+    /// the wallet finds every payment.
+    #[arg(long, env = "HASHU_ONCHAIN_MAX_OPEN", default_value_t = hashu_mint::onchain::DEFAULT_MAX_OPEN)]
+    pub onchain_max_open: usize,
+
     // ---- proxy ------------------------------------------------------
     /// Address the Stratum proxy binds for miners.
     #[arg(long, default_value = "0.0.0.0:3333")]
@@ -516,6 +552,131 @@ fn sats_pricer(
         Some(bps) => p.with_markup_bps(bps),
         None => p,
     }
+}
+
+/// On-chain rail settings shared by the operator's mint and supplier
+/// mints (each brings its own xpub).
+#[derive(Debug, Clone)]
+pub struct OnchainOptions {
+    pub kind: Option<AddressKind>,
+    pub network: Option<bitcoin::Network>,
+    /// Esplora override for keys on `network` (or any key when `network`
+    /// is unset and the key is mainnet/test to match).
+    pub esplora: Option<String>,
+    pub confirmations: u64,
+    pub min_sats: u64,
+    pub max_open: usize,
+    /// For supplier keys: the operator's address type does not apply, and
+    /// a key on another network keeps its own.
+    pub supplier: bool,
+}
+
+impl OnchainOptions {
+    fn from_args(args: &RunArgs) -> Result<Self> {
+        let kind = args
+            .onchain_address_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.parse::<AddressKind>().map_err(anyhow::Error::msg))
+            .transpose()
+            .context("HASHU_ONCHAIN_ADDRESS_TYPE")?;
+        let network = args
+            .onchain_network
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(parse_network)
+            .transpose()
+            .context("HASHU_ONCHAIN_NETWORK")?;
+        if args.onchain_confirmations == 0 {
+            bail!("HASHU_ONCHAIN_CONFIRMATIONS must be at least 1: unconfirmed payments can be double-spent");
+        }
+        if args.onchain_max_open == 0 {
+            bail!("HASHU_ONCHAIN_MAX_OPEN must be at least 1");
+        }
+        Ok(Self {
+            kind,
+            network,
+            esplora: args
+                .onchain_esplora
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            confirmations: args.onchain_confirmations,
+            min_sats: args.onchain_min_sats,
+            max_open: args.onchain_max_open,
+            supplier: false,
+        })
+    }
+
+    /// The same settings for supplier mints: their keys say their own
+    /// address type.
+    pub(crate) fn for_suppliers(&self) -> Self {
+        Self {
+            kind: None,
+            supplier: true,
+            ..self.clone()
+        }
+    }
+
+    /// Defaults (tests).
+    #[cfg(test)]
+    pub(crate) fn defaults() -> Self {
+        Self {
+            kind: None,
+            network: None,
+            esplora: None,
+            confirmations: hashu_mint::onchain::DEFAULT_CONFIRMATIONS,
+            min_sats: hashu_mint::onchain::DEFAULT_MIN_SATS,
+            max_open: hashu_mint::onchain::DEFAULT_MAX_OPEN,
+            supplier: true,
+        }
+    }
+
+    /// The Esplora API to watch `network` with.
+    fn esplora_for(&self, network: bitcoin::Network) -> Result<String> {
+        if let Some(url) = &self.esplora {
+            // An override is for the operator's network; a supplier key on
+            // another network uses that network's public API.
+            if self.network.is_none_or(|n| n == network) {
+                return Ok(url.clone());
+            }
+        }
+        default_esplora_url(network)
+            .map(str::to_string)
+            .with_context(|| format!("no public Esplora for {network}: set HASHU_ONCHAIN_ESPLORA"))
+    }
+}
+
+/// Build the on-chain rail for `xpub`, keeping its quote state in `dir`.
+pub(crate) fn onchain_rail_for(
+    xpub: &str,
+    opts: &OnchainOptions,
+    pricer: Arc<dyn TihPricer>,
+    dir: &std::path::Path,
+) -> Result<OnchainPayments> {
+    // A supplier's key on another network than the operator's (a mainnet
+    // zpub while the operator tests on Testnet4) keeps its own network.
+    let account = XpubAccount::parse(xpub, opts.kind, opts.network)
+        .or_else(|e| match opts.network {
+            Some(_) if opts.supplier => XpubAccount::parse(xpub, opts.kind, None),
+            _ => Err(e),
+        })
+        .map_err(anyhow::Error::msg)
+        .context("on-chain xpub")?;
+    let esplora = opts.esplora_for(account.network())?;
+    let path = dir.join(OnchainPayments::state_file_name(&account));
+    OnchainPayments::new(
+        account,
+        pricer,
+        Arc::new(EsploraSource::new(esplora)),
+        OnchainConfig {
+            confirmations: opts.confirmations,
+            min_sats: opts.min_sats,
+            max_open: opts.max_open,
+            ..OnchainConfig::default()
+        },
+    )
+    .with_persistence(path)
+    .map_err(|e| anyhow::anyhow!("on-chain rail: {e}"))
 }
 
 /// The mint's NUT-06 `icon_url`: the configured one (empty = none), else
@@ -958,6 +1119,38 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             chain_id
         ));
     }
+    // On-chain bitcoin: mint-only, a fresh address per order from the
+    // operator's xpub, priced like Lightning.
+    let onchain_opts = OnchainOptions::from_args(&args)?;
+    let mut onchain_rail: Option<OnchainPayments> = None;
+    if let Some(xpub) = args
+        .onchain_xpub
+        .as_deref()
+        .filter(|x| !x.trim().is_empty())
+    {
+        let payments =
+            onchain_rail_for(xpub, &onchain_opts, sats_controlled.clone(), &args.data_dir)?;
+        builder
+            .add_payment_processor(
+                tih_unit(),
+                PaymentMethod::Custom(ONCHAIN.into()),
+                limits,
+                Arc::new(payments.clone()),
+            )
+            .await
+            .context("register on-chain rail")?;
+        methods.push(ONCHAIN.into());
+        let a = payments.account();
+        rails.push(format!(
+            "{ONCHAIN} ({}, {}, key {}, {} conf, min {} sats)",
+            a.network(),
+            a.kind().as_str(),
+            a.fingerprint(),
+            payments.config().confirmations,
+            payments.config().min_sats,
+        ));
+        onchain_rail = Some(payments);
+    }
     // cdk advertises every processor for both minting and melting. A Hashu
     // mint sells TiH over its payment rails and redeems it only as
     // hashrate, so keep NUT-04 to the rails and NUT-05 to `hashrate`.
@@ -977,7 +1170,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
 
     if rails.is_empty() {
         tracing::warn!(
-            "no payment rail enabled: set PHOENIXD_URL/PHOENIXD_PASSWORD, --lightning fake, --usdt-deposit or --usdc-deposit"
+            "no payment rail enabled: set PHOENIXD_URL/PHOENIXD_PASSWORD, --lightning fake, --usdt-deposit, --usdc-deposit or --onchain-xpub"
         );
     }
 
@@ -1077,7 +1270,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         )?)
         .with_encrypted_pools_only(args.encrypted_pools_only)
         .with_stratum(stratum.clone())
-        .with_rigs(rigs.clone()),
+        .with_rigs(rigs.clone())
+        .with_onchain(onchain_rail.clone()),
     );
 
     let waitlist = if args.waitlist {
@@ -1220,6 +1414,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         &router,
         &reliability,
         clock.clone(),
+        &onchain_opts,
     );
     if let Some(t) = &tenants {
         t.start_all().await;
@@ -1507,6 +1702,7 @@ fn supplier_mints(
     router: &Arc<Router>,
     reliability: &Arc<crate::reliability::Reliability>,
     epochs: Option<crate::epochs::ClockFeed>,
+    onchain: &OnchainOptions,
 ) -> Option<Arc<Tenants>> {
     if !registry.path_configured() {
         return None;
@@ -1545,6 +1741,7 @@ fn supplier_mints(
                 d.set(Arc::new(move |mint: Option<&str>| r.down_since(mint)));
                 d
             }),
+            onchain: onchain.for_suppliers(),
         },
         registry.clone(),
     ))

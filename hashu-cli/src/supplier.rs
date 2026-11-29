@@ -18,6 +18,12 @@
 //!   which must support LUD-21 verify (see [`hashu_mint::lnaddress`]).
 //!   Settings saved under the older `lightning_address` key still load.
 //!
+//! - `xpub`: optional, the supplier's own account xpub (or zpub, tpub, or
+//!   a single-key descriptor). Buyers can then also pay on-chain: each
+//!   order gets a fresh address from it, so the coins land straight in
+//!   the supplier's wallet ([`hashu_mint::onchain`]). Set at sign-up or in
+//!   the dashboard, never on the waitlist.
+//!
 //! A mint with no ask or no payment details sells nothing.
 //!
 //! With epochs on (#126), the stock sells only the current difficulty
@@ -63,6 +69,11 @@ pub struct SupplierSettings {
     /// its secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub npub: Option<String>,
+    /// The supplier's account xpub for on-chain payments, as given (a key
+    /// or a single-key descriptor). Watch-only: Hashu derives receive
+    /// addresses from it and never holds a private key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xpub: Option<String>,
 }
 
 impl Default for SupplierSettings {
@@ -72,6 +83,7 @@ impl Default for SupplierSettings {
             horizon_hours: DEFAULT_HORIZON_HOURS,
             lnurl: None,
             npub: None,
+            xpub: None,
         }
     }
 }
@@ -93,6 +105,16 @@ impl SupplierSettings {
         self.npub = match self.npub.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(n) => Some(normalize_npub(n)?),
+        };
+        self.xpub = match self.xpub.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(x) => {
+                // Check it derives addresses; the network and address type
+                // come from the key itself.
+                hashu_mint::onchain::XpubAccount::parse(x, None, None)
+                    .map_err(|e| format!("xpub: {e}"))?;
+                Some(x.to_string())
+            }
         };
         Ok(self)
     }
@@ -438,6 +460,7 @@ mod tests {
                 horizon_hours: horizon,
                 lnurl: None,
                 npub: None,
+                xpub: None,
             })),
             Arc::new(move |n: &str| {
                 if n == "alice" {
@@ -555,6 +578,7 @@ mod tests {
                 horizon_hours: 400.0,
                 lnurl: None,
                 npub: None,
+                xpub: None,
             })),
             Arc::new(|_: &str| 1e12),
             Arc::new(Mutex::new(SupplierBook::load(dir.path()).unwrap())),
@@ -635,6 +659,7 @@ mod tests {
             horizon_hours: 12.0,
             lnurl: Some(" Alice@Wallet.Example ".into()),
             npub: None,
+            xpub: None,
         }
         .validated()
         .unwrap();

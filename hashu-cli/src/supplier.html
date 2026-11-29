@@ -118,6 +118,8 @@ button.ghost { background:transparent; color:var(--ink); border-color:var(--line
         <input id="s-horizon" type="number" min="1" step="1">
         <label for="s-ln">Lightning address or LNURL <span class="hint">where buyers pay: an address or your own LNURL-pay endpoint (lnurl1…, lnurlp:// or https://); needs payment verification (LUD-21)</span></label>
         <input id="s-ln" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="you@wallet.example or lnurl1…">
+        <label for="s-xpub">Bitcoin xpub <span class="hint">optional; your wallet's account public key (zpub, xpub, tpub, or a wpkh() / tr() descriptor) so buyers can also pay on-chain, to a fresh address per order. Watch-only: never paste a private key or seed.</span></label>
+        <input id="s-xpub" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="zpub… or wpkh([…]xpub…/0/*)">
         <label for="s-npub">Your npub <span class="hint">optional; wallets send private messages (NIP-17) for your mine to this Nostr key, so they reach you, not Hashu. Read them in any Nostr client that supports NIP-17 DMs.</span></label>
         <input id="s-npub" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="npub1…">
         <button>Save</button>
@@ -205,6 +207,7 @@ $('unlock').addEventListener('click', async () => {
     $('s-horizon').value = s.horizon_hours;
     $('s-ln').value = s.lnurl ?? '';
     $('s-npub').value = s.npub ?? '';
+    $('s-xpub').value = s.xpub ?? '';
     $('settings').hidden = false;
   } catch (e) { say(e.message, false); }
 });
@@ -218,6 +221,7 @@ $('settings').addEventListener('submit', async (e) => {
       horizon_hours: Number($('s-horizon').value),
       lnurl: $('s-ln').value.trim() || null,
       npub: $('s-npub').value.trim() || null,
+      xpub: $('s-xpub').value.trim() || null,
     });
     say('Saved.', true);
     status();

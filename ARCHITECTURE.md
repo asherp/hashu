@@ -249,6 +249,37 @@ a Hashu operator is selling computation, not moving money.
   config. A bitcoin-native follow-up is USDT on Lightning via Taproot
   Assets, which would reuse the Lightning rail.
 
+#### 4.5.2 On-chain bitcoin payment rail
+
+`hashu-mint/src/onchain.rs`, NUT-04 method `onchain`, on when the operator
+sets `HASHU_ONCHAIN_XPUB` (suppliers set their own xpub at sign-up or on
+their dashboard, never on the waitlist).
+
+- **Addresses.** The xpub is the wallet's account key (xpub/ypub/zpub,
+  tpub/upub/vpub, or a single-key `wpkh`/`sh(wpkh)`/`pkh`/`tr` descriptor).
+  Each quote gets its own receive address `<xpub>/0/i`. The mint holds no
+  private key; the coins land in the operator's (or supplier's) wallet.
+- **Quote.** Priced in sats by the Lightning rail's pricer (supplier asks
+  rounded up to whole sats). `request` is a BIP-21 URI; `extra_json` has
+  `address`, `amount_sats`, `amount_btc`, `amount_tih`, `confirmations`,
+  `network`, `expiry` (no `amount` key, which cdk would collide with).
+  Quotes under `HASHU_ONCHAIN_MIN_SATS` (default 10,000) are refused.
+- **Payment.** Esplora reports what each open address received. Outputs
+  `confirmations` deep (default 1) and summing to at least the quote
+  settle it for the quoted TiH. Several payments sum; overpayment issues
+  the quoted TiH and is logged for a manual refund; underpayment waits.
+- **Gap limit.** At most `HASHU_ONCHAIN_MAX_OPEN` (default 20, BIP-44's gap
+  limit) quotes wait with an unused address. An unpaid quote past expiry
+  plus a 24 h grace with nothing ever sent releases its index, and new
+  quotes take the lowest free index, so the unused run never exceeds the
+  cap and a wallet with default settings sees every payment.
+- **Closed loop.** Outgoing payment calls are refused: no sats payout.
+- **Stock Cashu wallets.** They see an `onchain` NUT-04 method they don't
+  speak and ignore it, as with `usdt`/`usdc`; the mine's checkout page
+  pays it. Vouchers issued are ordinary `tih` proofs.
+- **State.** `<data-dir>/onchain-<key id>-quotes.json`, one file per xpub,
+  holds the next index, released indexes and open/settled quotes.
+
 ### 4.6 Pool routing controller
 
 - Receives "redirect" intents from voucher accounting.

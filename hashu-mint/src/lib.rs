@@ -13,6 +13,7 @@ pub mod lightning;
 pub mod lnaddress;
 pub mod manifest;
 pub mod melt;
+pub mod onchain;
 pub mod oracle;
 pub mod payment;
 pub mod phoenixd;

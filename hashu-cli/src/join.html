@@ -33,7 +33,7 @@ code { font:14px ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-a
 <body>
 <main class="wrap">
   <h1>Sell your hashrate</h1>
-  <p class="lead">Get your own mine. Buyers pay your Lightning wallet directly, and orders from your mine are filled only by your rigs.</p>
+  <p class="lead">Get your own mine. Buyers pay your own wallet directly (Lightning, or on-chain if you add an xpub), and orders from your mine are filled only by your rigs.</p>
 
   <form id="join">
     <label for="name">Mine name <span class="hint">3 to 32 lowercase letters, digits or hyphens</span></label>
@@ -41,6 +41,9 @@ code { font:14px ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-a
 
     <label for="ln">Lightning address or LNURL <span class="hint">a Lightning address, or your own LNURL-pay endpoint (lnurl1…, lnurlp:// or https://); it must support payment verification (LUD-21)</span></label>
     <input id="ln" required placeholder="you@wallet.example or lnurl1…" autocomplete="off" autocapitalize="none" spellcheck="false">
+
+    <label for="xpub">Bitcoin xpub <span class="hint">optional; your wallet's account public key (zpub, xpub, tpub, or a wpkh() / tr() descriptor) so buyers can also pay on-chain. Each order gets a fresh address from it, and coins go straight to your wallet. Watch-only: never paste a private key or seed.</span></label>
+    <input id="xpub" placeholder="zpub… or wpkh([…]xpub…/0/*)" autocomplete="off" autocapitalize="none" spellcheck="false">
 
     <label for="npub">Your npub <span class="hint">optional; wallets send private messages (NIP-17) for your mine to this Nostr key, so they reach you, not Hashu</span></label>
     <input id="npub" placeholder="npub1…" autocomplete="off" autocapitalize="none" spellcheck="false">
@@ -72,7 +75,7 @@ code { font:14px ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-a
       <tr><td>User</td><td><code id="s-user"></code> <span class="hint">one name per rig, e.g. rig1</span></td></tr>
       <tr><td>Password</td><td><code id="s-pass"></code> <span class="hint">add <code>,pool=host:port</code> for your own pool while idle</span></td></tr>
     </table>
-    <p>Your mine sells as soon as your rigs are online. Change your ask, horizon or Lightning address / LNURL on your mine's page with your dashboard key.</p>
+    <p>Your mine sells as soon as your rigs are online. Change your ask, horizon, Lightning address / LNURL or xpub on your mine's page with your dashboard key.</p>
   </div>
 </main>
 <script>
@@ -98,6 +101,7 @@ $('join').addEventListener('submit', async (e) => {
         name: $('name').value.trim().toLowerCase(),
         lnurl: $('ln').value.trim(),
         npub: $('npub').value.trim() || null,
+        xpub: $('xpub').value.trim() || null,
         ask_sats_per_eih: Math.round(Number($('ask').value)),
         horizon_hours: Number($('horizon').value),
       }),

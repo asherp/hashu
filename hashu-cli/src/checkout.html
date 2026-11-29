@@ -135,6 +135,7 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
     <div class="slider" id="amount-slider-wrap" hidden><input type="range" id="amount-slider" min="0" max="1000" step="1" aria-label="Amount"><div class="ends" id="amount-ends"><span></span><span></span></div></div>
     <div class="row" id="methods-row"><span class="note">Pay with</span><div class="seg" id="methods"></div></div>
     <div class="price"><b id="price">—</b><span class="note" id="price-label"></span></div>
+    <p class="note" id="onchain-note" hidden></p>
     <p class="note seller" id="seller-buy" hidden></p>
     <button class="act primary" id="btn-buy">Get invoice</button>
     <p class="note" id="paused" hidden>Sales are paused by the mine operator.</p>
@@ -326,7 +327,15 @@ const fmtDur = (s) => { if (!Number.isFinite(s) || s < 0) return '—'; s = Math
 const STABLES = { usdt: 'USDT', usdc: 'USDC' }
 const CHAINS = { 1: 'Ethereum', 8453: 'Base', 42161: 'Arbitrum', 10: 'Optimism', 137: 'Polygon', 11155111: 'Sepolia testnet', 84532: 'Base Sepolia testnet' }
 const chainName = (req) => { const m = /@(\d+)\//.exec(req || ''); return m ? ` on ${CHAINS[m[1]] || `chain ${m[1]}`}` : '' }
-const methodName = (m) => m === 'bolt11' ? 'Lightning' : STABLES[m] || m
+const methodName = (m) => m === 'bolt11' ? 'Lightning' : m === 'onchain' ? 'Bitcoin on-chain' : STABLES[m] || m
+const fmtBtc = (sats) => (sats / 1e8).toFixed(8)
+// On-chain orders below the mine's minimum cost more in fees than they buy.
+function onchainTooSmall (tih) {
+  const o = st.info && st.info.onchain
+  if (st.method !== 'onchain' || !o) return false
+  const p = priceOf(tih)
+  return p != null && p < o.min_sats
+}
 
 async function api (path, opts) {
   const r = await fetch(BASE + path, opts)
@@ -388,8 +397,16 @@ function updateBuy () {
   const n = amt.tih
   const soldOut = av === 0
   const over = av != null && av > 0 && n > av
-  $('btn-buy').disabled = !!st.buying || i.issuance_paused || !i.methods.length || soldOut || over || n < 1
-  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused ? 'Sales paused' : 'Get invoice'
+  const small = onchainTooSmall(n)
+  $('btn-buy').disabled = !!st.buying || i.issuance_paused || !i.methods.length || soldOut || over || small || n < 1
+  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused ? 'Sales paused' : st.method === 'onchain' ? 'Get address' : 'Get invoice'
+  $('onchain-note').hidden = st.method !== 'onchain' || !i.onchain
+  if (i.onchain) {
+    const k = i.onchain.confirmations
+    $('onchain-note').textContent = small
+      ? `On-chain orders start at ${i.onchain.min_sats.toLocaleString()} sats, because network fees make smaller ones cost more than they buy. Pick a bigger amount, or pay over Lightning.`
+      : `Paid on-chain, vouchers are issued after ${k} confirmation${k === 1 ? '' : 's'} (usually 10 to ${k * 30} minutes). Your wallet adds its own network fee.`
+  }
   $('amount').disabled = soldOut
   amt.disableChips(soldOut)
   $('over').hidden = !over
@@ -497,13 +514,19 @@ function showPay () {
   $('qr').innerHTML = c.qr_svg || ''
   $('request').textContent = c.request
   const ln = c.method === 'bolt11'
-  const m = !ln && /uint256=(\d+)/.exec(c.request)
-  $('pay-title').textContent = ln ? 'Pay over Lightning' : `Send ${methodName(c.method)}${chainName(c.request)}`
-  $('pay-amt').hidden = !(ln ? c.price != null : m)
-  $('pay-amt').textContent = ln ? `${c.price != null ? c.price.toLocaleString() : ''} sats` : m ? `${(Number(m[1]) / 1e6).toFixed(6)} ${methodName(c.method)}` : ''
+  const btc = c.method === 'onchain'
+  const m = !ln && !btc && /uint256=(\d+)/.exec(c.request)
+  $('pay-title').textContent = ln ? 'Pay over Lightning' : btc ? 'Send bitcoin on-chain' : `Send ${methodName(c.method)}${chainName(c.request)}`
+  $('pay-amt').hidden = !(ln || btc ? c.price != null : m)
+  $('pay-amt').textContent = ln ? `${c.price != null ? c.price.toLocaleString() : ''} sats`
+    : btc ? `${c.price != null ? `${c.price.toLocaleString()} sats (${fmtBtc(c.price)} BTC)` : ''}`
+    : m ? `${(Number(m[1]) / 1e6).toFixed(6)} ${methodName(c.method)}` : ''
+  $('request').textContent = btc && c.onchain ? c.onchain.address : c.request
   $('open-wallet').href = ln ? `lightning:${c.request}` : c.request
+  const k = c.onchain ? c.onchain.confirmations : 1
   $('pay-note').textContent = ln
     ? `For ${c.amount_tih.toLocaleString()} TiH. This page updates when paid.`
+    : btc ? `For ${c.amount_tih.toLocaleString()} TiH. This address is for this order only: send at least the amount shown, in one payment or several. Your TiH is issued after ${k} confirmation${k === 1 ? '' : 's'}; keep this page open or come back to it with the same link.`
     : `For ${c.amount_tih.toLocaleString()} TiH. Send the exact amount: it identifies your order.`
   $('s-pay').scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
@@ -514,11 +537,14 @@ async function pollBuy () {
     const c = await api(`api/buy/${encodeURIComponent(st.checkout.id)}`)
     st.checkout = c
     if (c.state === 'issued' && c.token) { showToken(); return }
-    $('pay-state').textContent = 'waiting for payment'
+    const o = c.onchain
+    $('pay-state').textContent = o && o.received_sats > 0
+      ? (o.received_sats < o.amount_sats ? `received ${o.received_sats.toLocaleString()} of ${o.amount_sats.toLocaleString()} sats` : `seen, waiting for ${o.confirmations} confirmation${o.confirmations === 1 ? '' : 's'}`)
+      : 'waiting for payment'
   } catch (e) { alertMsg(e.message) }
   st.pollT = setTimeout(pollBuy, 2000)
 }
-$('btn-copy-req').addEventListener('click', (ev) => copy(st.checkout.request, ev.target))
+$('btn-copy-req').addEventListener('click', (ev) => copy(st.checkout.onchain ? st.checkout.onchain.address : st.checkout.request, ev.target))
 
 // ---- 3. token -----------------------------------------------------------
 // One frame is a plain QR of the token; several are an animated ur:bytes
