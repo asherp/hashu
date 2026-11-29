@@ -1,0 +1,528 @@
+//! The operator API on the control port, over HTTP, as `hashu mint run`
+//! serves it: a real in-process cdk mint (TiH unit, `hashrate` melt, fake
+//! Lightning rail) behind [`hashu_cli::operator::router`] with its login
+//! guard.
+//!
+//! Covers what the unit tests do not: each handler's answers and input
+//! checks, that `GET /status` leaves out buyers' pools without a login, that
+//! the API itself needs one, and that settings changed in the GUI are saved.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cdk::mint::{MintBuilder, MintMeltLimits, UnitConfig};
+use cdk::nuts::{CurrencyUnit, PaymentMethod};
+use cdk_fake_wallet::FakeWallet;
+use hashu_cli::checkout::CheckoutState;
+use hashu_cli::mrr_sync::MrrSync;
+use hashu_cli::operator::{
+    router, ControlledPricer, DaemonInfo, MintControls, OperatorState, MAX_MARKUP_BPS,
+    MAX_TEST_MINT_TIH,
+};
+use hashu_cli::operator_auth::OperatorAuth;
+use hashu_cli::orders::OrderBook;
+use hashu_core::redemption::{Redemption, RedemptionId, RedemptionLedger};
+use hashu_mint::capacity::CapacityBook;
+use hashu_mint::lightning::add_lightning_issuance;
+use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
+use hashu_mint::payment::{tih_unit, TihIssuer};
+use hashu_mint::pricing::{PricingError, TihPricer};
+use hashu_proxy::audit::ShareAudit;
+use hashu_proxy::control::ControlState;
+use hashu_proxy::meter::HashrateMeter;
+use hashu_proxy::ProxyMetrics;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+
+const USER: &str = "operator";
+const PASSWORD: &str = "correct horse";
+
+#[derive(Debug)]
+struct TenSatsPerTih;
+impl TihPricer for TenSatsPerTih {
+    fn price(&self, amount_tih: u64) -> Result<u64, PricingError> {
+        Ok(amount_tih * 10)
+    }
+}
+
+struct Api {
+    url: String,
+    http: reqwest::Client,
+    ledger: Arc<RedemptionLedger>,
+    controls: Arc<MintControls>,
+    /// Bearer token, with login on.
+    token: Option<String>,
+}
+
+impl Api {
+    fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let r = self.http.request(method, format!("{}{path}", self.url));
+        match &self.token {
+            Some(t) => r.bearer_auth(t),
+            None => r,
+        }
+    }
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        answer(self.req(reqwest::Method::GET, path)).await
+    }
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        answer(
+            self.req(reqwest::Method::POST, path)
+                .header("content-type", "application/json")
+                .body(body.to_string()),
+        )
+        .await
+    }
+}
+
+async fn answer(r: reqwest::RequestBuilder) -> (StatusCode, Value) {
+    let r = r.send().await.unwrap();
+    let code = r.status();
+    let text = r.text().await.unwrap();
+    (
+        code,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// A whole mint and its operator API on loopback ports. `login` turns the
+/// operator login on; `settings` is where the GUI's settings are saved.
+async fn start(login: bool, settings: Option<&Path>) -> Api {
+    let ledger = Arc::new(RedemptionLedger::new());
+    let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
+    b.configure_unit(
+        tih_unit(),
+        UnitConfig {
+            amounts: (0..23).map(|i| 1u64 << i).collect(),
+            input_fee_ppk: 0,
+        },
+    )
+    .unwrap();
+    b.add_payment_processor(
+        tih_unit(),
+        PaymentMethod::Custom(HASHRATE.into()),
+        MintMeltLimits::new(1, MAX_TEST_MINT_TIH),
+        Arc::new(HashrateMelter::new(ledger.clone()).with_min_tih(1)),
+    )
+    .await
+    .unwrap();
+    // Sell uncapped: there are no rentals in a test.
+    let capacity = Arc::new(CapacityBook::new());
+    capacity.set_limit(Some(false));
+    let controls = Arc::new(MintControls::with_capacity(0, capacity.clone()));
+    if let Some(p) = settings {
+        controls.persist_to(p.to_path_buf()).unwrap();
+    }
+    let sats = Arc::new(ControlledPricer::new(
+        Arc::new(TenSatsPerTih),
+        controls.clone(),
+    ));
+    let node = FakeWallet::new(
+        cdk::types::FeeReserve {
+            min_fee_reserve: 1.into(),
+            percent_fee_reserve: 0.0,
+        },
+        HashMap::new(),
+        HashSet::new(),
+        2,
+        CurrencyUnit::Sat,
+    );
+    let issuer = TihIssuer::new(sats.clone(), Arc::new(node), CurrencyUnit::Sat);
+    let b = add_lightning_issuance(b, issuer, MintMeltLimits::new(1, MAX_TEST_MINT_TIH))
+        .await
+        .unwrap();
+    let seed: [u8; 64] = std::array::from_fn(|_| rand::random());
+    let mint = Arc::new(
+        b.build_with_seed(
+            Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()),
+            &seed,
+        )
+        .await
+        .unwrap(),
+    );
+    mint.start().await.unwrap();
+
+    let mint_app =
+        cdk_axum::create_mint_router(mint.clone(), vec![HASHRATE.to_string(), "bolt11".into()])
+            .await
+            .unwrap();
+    let mint_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mint_url = format!("http://{}", mint_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(mint_listener, mint_app).await });
+
+    let metrics = Arc::new(ProxyMetrics::default());
+    let meter = Arc::new(HashrateMeter::new(
+        metrics.clone(),
+        ledger.clone(),
+        Duration::from_secs(60),
+    ));
+    let checkout = Arc::new(CheckoutState::new(
+        mint_url.clone(),
+        mint_url.clone(),
+        controls.clone(),
+        Some(sats.clone()),
+        None,
+        vec!["bolt11".into()],
+        1,
+        MAX_TEST_MINT_TIH,
+        ledger.clone(),
+        mint.clone(),
+        meter.clone(),
+        Arc::new(OrderBook::new()),
+    ));
+    let auth = if login {
+        let hash = bcrypt::hash(PASSWORD, 4).unwrap();
+        OperatorAuth::with_password_hash(USER, &hash).unwrap()
+    } else {
+        OperatorAuth::open()
+    };
+    let mrr = MrrSync::start(
+        capacity,
+        "http://127.0.0.1:9".into(),
+        Duration::from_secs(60),
+        None,
+        None,
+    )
+    .unwrap();
+    let state = Arc::new(OperatorState {
+        mint,
+        control: ControlState {
+            ledger: ledger.clone(),
+            metrics,
+            default_upstream: "stratum+tcp://home.example:3333".into(),
+            audit: Arc::new(ShareAudit::new()),
+            allow_open: false,
+            router: None,
+        },
+        meter,
+        controls: controls.clone(),
+        sats: Some(sats),
+        usdt: None,
+        info: DaemonInfo {
+            name: "test".into(),
+            mint_listen: mint_url.clone(),
+            mint_url: Some(mint_url),
+            rails: vec!["lightning".into()],
+            min_redeem_tih: 1,
+            max_tih: MAX_TEST_MINT_TIH,
+            ..Default::default()
+        },
+        started_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+        checkout,
+        waitlist: None,
+        mrr,
+        auth: Arc::new(auth),
+        planner: None,
+        reliability: None,
+        supply: None,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(state)).await });
+
+    Api {
+        url,
+        http: reqwest::Client::new(),
+        ledger,
+        controls,
+        token: None,
+    }
+}
+
+/// Sign in as the Hashu Operator app does and keep the bearer token.
+async fn sign_in(api: &mut Api) {
+    let (code, v) = api
+        .post(
+            "/api/session",
+            json!({ "user": USER, "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    api.token = Some(v["token"].as_str().unwrap().to_string());
+}
+
+fn open_redemption(ledger: &RedemptionLedger) -> String {
+    let id = RedemptionId::from_bytes([9; 16]);
+    ledger
+        .open(Redemption::new(
+            id,
+            2,
+            "stratum+tcp://buyer-pool.example:3333".into(),
+            "buyer.rig1".into(),
+        ))
+        .unwrap();
+    id.to_string()
+}
+
+#[tokio::test]
+async fn public_status_hides_buyers_pools_until_signed_in() {
+    let mut api = start(true, None).await;
+    open_redemption(&api.ledger);
+
+    // The MDK app's public poll: the redemption is there, its pool is not.
+    let (code, v) = api.get("/status").await;
+    assert_eq!(code, StatusCode::OK);
+    let r = &v["redemptions"][0];
+    assert_eq!(r["state"], "pending");
+    assert!(r.get("pool_url").is_none(), "{v}");
+    assert!(r.get("worker_name").is_none(), "{v}");
+    assert!(!v.to_string().contains("buyer-pool.example"));
+    assert!(!v.to_string().contains("buyer.rig1"));
+
+    // The operator sees them.
+    sign_in(&mut api).await;
+    let (code, v) = api.get("/status").await;
+    assert_eq!(code, StatusCode::OK);
+    let r = &v["redemptions"][0];
+    assert_eq!(r["pool_url"], "stratum+tcp://buyer-pool.example:3333");
+    assert_eq!(r["worker_name"], "buyer.rig1");
+}
+
+#[tokio::test]
+async fn operator_api_needs_a_login() {
+    let mut api = start(true, None).await;
+    open_redemption(&api.ledger);
+    for path in [
+        "/api/operator",
+        "/api/capacity",
+        "/api/mrr",
+        "/api/hashrate",
+    ] {
+        assert_eq!(api.get(path).await.0, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (code, _) = api
+        .post("/api/controls", json!({ "issuance_paused": true }))
+        .await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    assert!(!api.controls.issuance_paused());
+    let (code, _) = api.post("/api/test-mint", json!({ "amount_tih": 4 })).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+
+    // A wrong password gets no token.
+    let (code, _) = api
+        .post("/api/session", json!({ "user": USER, "password": "nope" }))
+        .await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+
+    sign_in(&mut api).await;
+    let (code, v) = api.get("/api/operator").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["login"], true);
+    assert_eq!(v["mint"]["name"], "test");
+    assert_eq!(v["obligations"]["open_redemptions"], 1);
+    assert_eq!(v["redemptions"][0]["worker_name"], "buyer.rig1");
+}
+
+#[tokio::test]
+async fn cross_site_posts_are_refused_even_with_login_off() {
+    let api = start(false, None).await;
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/controls")
+            .header("sec-fetch-site", "cross-site")
+            .header("content-type", "text/plain")
+            .body(r#"{"issuance_paused":true}"#),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert!(!api.controls.issuance_paused());
+}
+
+#[tokio::test]
+async fn controls_change_price_and_pause_and_are_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+
+    let (code, v) = api
+        .post(
+            "/api/controls",
+            json!({ "issuance_paused": true, "markup_bps": 500, "heat_j_per_th": 20.0 }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["issuance_paused"], true);
+    assert_eq!(v["markup_bps"], 500);
+    assert_eq!(v["heat_j_per_th"], 20.0);
+    assert!(api.controls.issuance_paused());
+
+    // Fixed price: needs a price, then sells at it.
+    let (code, _) = api
+        .post("/api/controls", json!({ "price_source": "fixed" }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, v) = api
+        .post(
+            "/api/controls",
+            json!({ "price_source": "fixed", "fixed_msat_per_pih": 600.0 }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["price_source"], "fixed");
+    assert_eq!(v["fixed_msat_per_pih"], 600.0);
+    // No market source on this mine.
+    let (code, v) = api
+        .post("/api/controls", json!({ "price_source": "market" }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("no market price source"));
+
+    // Saved for the next start, and a restart reads them back.
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["issuance_paused"], true);
+    assert_eq!(saved["markup_bps"], 500);
+    assert_eq!(saved["price_source"], "fixed");
+    assert_eq!(saved["fixed_msat_per_pih"], 600.0);
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert!(restarted.issuance_paused());
+    assert_eq!(restarted.markup_bps(), 500);
+    assert_eq!(restarted.fixed_msat_per_pih(), Some(600.0));
+
+    let (code, v) = api
+        .post("/api/controls", json!({ "issuance_paused": false }))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["issuance_paused"], false);
+}
+
+#[tokio::test]
+async fn controls_refuse_bad_input_and_change_nothing() {
+    let api = start(false, None).await;
+    let refused = [
+        json!({ "markup_bps": MAX_MARKUP_BPS + 1 }),
+        json!({ "markup_bps": 1.5 }),
+        json!({ "heat_j_per_th": 0.0 }),
+        json!({ "heat_j_per_th": "lots" }),
+        json!({ "price_source": "cheap" }),
+        json!({ "fixed_msat_per_pih": 0.0 }),
+        json!({ "fixed_msat_per_pih": "600" }),
+        json!({ "issuance_paused": "yes" }),
+    ];
+    for body in refused {
+        let (code, v) = api.post("/api/controls", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+        assert!(v["error"].is_string(), "{body} -> {v}");
+    }
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/controls")
+            .body("not json"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    assert_eq!(api.controls.markup_bps(), 0);
+    assert!(!api.controls.issuance_paused());
+    assert_eq!(api.controls.fixed_msat_per_pih(), None);
+}
+
+#[tokio::test]
+async fn test_mint_issues_a_token_even_while_paused() {
+    let api = start(false, None).await;
+    for amount in [
+        json!(0),
+        json!(MAX_TEST_MINT_TIH + 1),
+        json!("4"),
+        Value::Null,
+    ] {
+        let (code, _) = api
+            .post("/api/test-mint", json!({ "amount_tih": amount }))
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{amount}");
+    }
+
+    api.controls.set_issuance_paused(true);
+    let (code, v) = api.post("/api/test-mint", json!({ "amount_tih": 5 })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["token"].as_str().unwrap().starts_with("cashuB"), "{v}");
+    assert_eq!(v["amount_tih"], 5);
+    // Still paused for buyers afterwards.
+    assert!(api.controls.issuance_paused());
+
+    // It counts as issued: the dashboard owes it.
+    let (_, o) = api.get("/api/operator").await;
+    assert_eq!(o["obligations"]["test_minted_tih"], 5, "{o}");
+    assert_eq!(o["obligations"]["tih_in_circulation"], 5, "{o}");
+}
+
+#[tokio::test]
+async fn capacity_takes_rentals_and_checks_input() {
+    let api = start(false, None).await;
+    let (code, v) = api
+        .post(
+            "/api/capacity",
+            json!({ "rentals": [{ "ths": 2.0, "hours": 1, "label": "rig" }], "limit": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["rented_ths"], 2.0);
+    assert_eq!(v["limit"], true);
+    assert!(v["capacity_tih"].as_f64().unwrap() > 0.0);
+    let (code, g) = api.get("/api/capacity").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(g["rented_ths"], 2.0);
+
+    for body in [
+        json!({ "rentals": "2 TH/s" }),
+        json!({ "rentals": [{ "hours": 1 }] }),
+        json!({ "rentals": [{ "ths": 1 }] }),
+        json!({ "limit": "on" }),
+        json!({ "live_horizon_hours": "two" }),
+    ] {
+        let (code, v) = api.post("/api/capacity", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+    }
+    let (code, _) = answer(api.req(reqwest::Method::POST, "/api/capacity").body("{")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mrr_plan_track_and_hashrate_answer_without_their_services() {
+    let api = start(false, None).await;
+
+    let (code, v) = api.get("/api/mrr").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["connected"], false);
+    // A filter change needs a running key; half a key is refused.
+    let (code, _) = api.post("/api/mrr", json!({ "rental_ids": ["1"] })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = api.post("/api/mrr", json!({ "key": "k" })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = api
+        .post(
+            "/api/mrr",
+            json!({ "key": "k", "secret": "s", "rental_ids": [{}] }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, v) = api.post("/api/mrr", json!({ "disconnect": true })).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["connected"], false);
+
+    // Epochs are off, so no planner.
+    assert_eq!(api.get("/api/plan").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        api.post("/api/plan", json!({ "epochs": {} })).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    assert_eq!(api.get("/api/track").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.get("/api/track?id=nope").await.0, StatusCode::NOT_FOUND);
+
+    let (code, v) = api.get("/api/hashrate?since=0").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["window_s"], 60.0);
+    assert!(v["samples"].is_array());
+
+    // The rest of the control API answers through the fallback.
+    let (code, v) = api.get("/status").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["default_upstream"], "stratum+tcp://home.example:3333");
+}
