@@ -111,6 +111,7 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
       <div class="stat" data-rail="bolt11" hidden><div class="k">Pay with Lightning</div><div class="v" id="s-price">—</div></div>
       <div class="stat" data-rail="usdt" hidden><div class="k">Pay with USDT</div><div class="v" data-usd-price>—</div></div>
       <div class="stat" data-rail="usdc" hidden><div class="k">Pay with USDC</div><div class="v" data-usd-price>—</div></div>
+      <div class="stat" data-rail="onchain" hidden><div class="k">Pay on-chain</div><div class="v" id="s-onchain">—</div></div>
       <div class="stat"><div class="k">Sales</div><div class="v" id="s-sales">—</div></div>
     </div>
   </header>
@@ -154,7 +155,7 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
       <div class="card">
         <h3>Use any Cashu wallet</h3>
         <p data-app-note hidden>The easiest is <a data-app class="mono" data-app-host></a>, Hashu's own wallet: it shows TiH and redeems straight to your pool.</p>
-        <p>Add this mine and use the <span class="mono">tih</span> unit. Minting is over <span class="mono">bolt11</span>, <span class="mono">usdt</span> or <span class="mono">usdc</span>. There is no sats melt: redeeming is the <span class="mono">hashrate</span> melt method.</p>
+        <p>Add this mine and use the <span class="mono">tih</span> unit. Minting is over <span class="mono">bolt11</span>, <span class="mono">usdt</span>, <span class="mono">usdc</span> or <span class="mono">onchain</span>, whichever this mine turns on. There is no sats melt: redeeming is the <span class="mono">hashrate</span> melt method.</p>
         <div class="copy"><code class="mono" id="mint-url">—</code><button id="copy-url" type="button">Copy</button></div>
       </div>
       <div class="card">
@@ -267,6 +268,12 @@ async function load() {
     const methods = i.methods || [];
     document.querySelectorAll('.stats [data-rail]').forEach((el) => {
       const rail = el.dataset.rail;
+      if (rail === 'onchain') {
+        el.hidden = !methods.includes(rail) || !i.onchain;
+        // Same sats price as Lightning, with the on-chain minimum.
+        if (i.onchain && i.msat_per_pih != null) $('s-onchain').innerHTML = fmt(i.msat_per_pih) + ' <small>msat / PiH</small>' + `<div class="sub">Min order ${fmt(i.onchain.min_sats)} sats</div><div class="sub">${i.onchain.confirmations} confirmation${i.onchain.confirmations === 1 ? '' : 's'}</div>`;
+        return;
+      }
       const usd = rail !== 'bolt11';
       el.hidden = !methods.includes(rail) || (usd && i.usdt_per_pih == null);
       const v = el.querySelector('[data-usd-price]');
