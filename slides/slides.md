@@ -5,7 +5,7 @@ fonts:
   sans: 'system-ui, -apple-system, "Segoe UI"'
   mono: 'ui-monospace, SFMono-Regular, Menlo'
   provider: none
-title: Hashu — Layer-0 privacy through Chaumian hashrate vouchers
+title: Hashu — Layer-0 privacy through Chaumian hash vouchers
 info: |
   Hashu: a hashrate proxy fused with a Cashu (CDK) mint.
   Seven-slide overview of the live mainnet demo at mint.hashu.io.
@@ -34,7 +34,7 @@ mdc: true
 </style>
 
 <!--
-Chaumian hashrate vouchers: blind-signed tokens for hashing time, not money and
+Chaumian hash vouchers: blind-signed tokens for hashing time, not money and
 not backed by bitcoin. Open with the privacy hook,
 then the next slide explains why fresh coins matter.
 -->
@@ -63,7 +63,7 @@ class: text-left
 **Hashu's answer**
 
 - **Mining is Layer-0 privacy**: a freshly mined coin has no history at all
-- Miners run a self-hosted proxy that mints **hashrate-backed Cashu tokens** ~~(THH), 1 THH = 1 TH/s × 1 h~~ <span class="text-amber-500">**Update:** the unit is now TiH (2⁴⁰ SHA-256 hashes); 1 TH/s for 1 h ≈ 3,274 TiH. Tokens are Chaumian hashrate vouchers</span>
+- Miners run a self-hosted proxy that mints **hashrate-backed Cashu tokens** ~~(THH), 1 THH = 1 TH/s × 1 h~~ <span class="text-amber-500">**Update:** the unit is now TiH (2⁴⁰ SHA-256 hashes); 1 TH/s for 1 h ≈ 3,274 TiH. Tokens are Chaumian hash vouchers</span>
 - Pay with **~~USDT or Lightning~~** <span class="text-amber-500">**Update:** Lightning, USDT or USDC</span>, even with KYC'd sats. Redeem ~~THH~~ TiH and the hashrate is pointed at **your** pool, which pays you freshly mined coins
 - No exchange, and the mint never touches your bitcoin: it **sells computation**, not money
 

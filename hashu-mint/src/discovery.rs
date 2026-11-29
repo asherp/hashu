@@ -142,7 +142,7 @@ impl Announcement {
         tags.push(Tag::hashtag(ANNOUNCE_TAG));
         tags.push(Tag::parse([
             "alt",
-            format!("Cashu mint: {} (Hashu hashrate vouchers)", self.url).as_str(),
+            format!("Cashu mint: {} (Hashu hash vouchers)", self.url).as_str(),
         ])?);
         Ok(tags)
     }
