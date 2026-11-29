@@ -35,6 +35,11 @@ pub const PLACEHOLDERS: &[(&str, &str, &str)] = &[
         "HASHU_TERMS_GOVERNING_LAW",
     ),
     (
+        "ARBITRATION_RULES",
+        "--terms-arbitration-rules",
+        "HASHU_TERMS_ARBITRATION_RULES",
+    ),
+    (
         "ARBITRATION_VENUE",
         "--terms-arbitration-venue",
         "HASHU_TERMS_ARBITRATION_VENUE",
@@ -200,6 +205,10 @@ mod tests {
             ),
             ("GOVERNING_LAW", "the State of Delaware".to_string()),
             (
+                "ARBITRATION_RULES",
+                "the JAMS Streamlined Arbitration Rules".to_string(),
+            ),
+            (
                 "ARBITRATION_VENUE",
                 "New Castle County, Delaware".to_string(),
             ),
@@ -215,6 +224,8 @@ mod tests {
         assert!(page.contains("Example Mining, LLC, a Delaware limited liability company"));
         assert!(page.contains("the laws of the State of Delaware"));
         assert!(page.contains("New Castle County, Delaware"));
+        assert!(page.contains("under the JAMS Streamlined Arbitration Rules,"));
+        assert!(!page.contains("American Arbitration"));
         assert!(!page.contains("{{"));
         assert!(!page.contains("Pembroke"));
         assert!(!page.contains("Texas"));

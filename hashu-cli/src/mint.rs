@@ -380,6 +380,11 @@ pub struct RunArgs {
     /// `the State of Delaware`.
     #[arg(long, env = "HASHU_TERMS_GOVERNING_LAW")]
     pub terms_governing_law: Option<String>,
+    /// Who arbitrates disputes and under which rules, for
+    /// `{{ARBITRATION_RULES}}`, e.g. `the American Arbitration
+    /// Association's Consumer Arbitration Rules`.
+    #[arg(long, env = "HASHU_TERMS_ARBITRATION_RULES")]
+    pub terms_arbitration_rules: Option<String>,
     /// Where an in-person arbitration is held, for `{{ARBITRATION_VENUE}}`,
     /// e.g. `New Castle County, Delaware`.
     #[arg(long, env = "HASHU_TERMS_ARBITRATION_VENUE")]
@@ -1678,6 +1683,7 @@ fn terms_vars(args: &RunArgs) -> crate::terms::Vars {
         ("SELLER_NAME", &args.seller_name),
         ("SELLER_ENTITY", &args.seller_entity),
         ("GOVERNING_LAW", &args.terms_governing_law),
+        ("ARBITRATION_RULES", &args.terms_arbitration_rules),
         ("ARBITRATION_VENUE", &args.terms_arbitration_venue),
         ("CONTACT", &args.terms_contact),
     ]

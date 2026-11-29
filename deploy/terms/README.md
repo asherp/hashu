@@ -14,6 +14,7 @@ when it starts:
 | `{{SELLER_NAME}}` | `HASHU_SELLER_NAME` | `Example Mining, LLC` |
 | `{{SELLER_ENTITY}}` | `HASHU_SELLER_ENTITY` | `a Delaware limited liability company` |
 | `{{GOVERNING_LAW}}` | `HASHU_TERMS_GOVERNING_LAW` | `the State of Delaware` |
+| `{{ARBITRATION_RULES}}` | `HASHU_TERMS_ARBITRATION_RULES` | `the American Arbitration Association's Consumer Arbitration Rules` |
 | `{{ARBITRATION_VENUE}}` | `HASHU_TERMS_ARBITRATION_VENUE` | `New Castle County, Delaware` |
 | `{{CONTACT}}` | `HASHU_TERMS_CONTACT` | `terms@example.com` |
 
