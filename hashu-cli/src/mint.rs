@@ -349,6 +349,13 @@ pub struct RunArgs {
     /// the wallet finds every payment.
     #[arg(long, env = "HASHU_ONCHAIN_MAX_OPEN", default_value_t = hashu_mint::onchain::DEFAULT_MAX_OPEN)]
     pub onchain_max_open: usize,
+    /// Derive each order's address on the branch of the difficulty epoch
+    /// it opens in, `<xpub>/N/i` (N = height / 2016), instead of
+    /// `<xpub>/0/i`. Each branch's birthday is then height N × 2016, but
+    /// your wallet must import `wpkh(<xpub>/N/*)` for each epoch to see
+    /// the coins: stock wallets only scan `/0` and `/1`.
+    #[arg(long, env = "HASHU_ONCHAIN_EPOCH_BRANCHES", default_value_t = false, action = clap::ArgAction::Set)]
+    pub onchain_epoch_branches: bool,
     /// How payments are found: `cbf` (default), a BIP-157/158 compact
     /// block filter light client that matches filters locally, so no
     /// server learns the mine's addresses; or `esplora`, which asks an
@@ -590,6 +597,8 @@ pub struct OnchainOptions {
     pub confirmations: u64,
     pub min_sats: u64,
     pub max_open: usize,
+    /// Derive `<xpub>/N/i` per difficulty epoch N instead of `<xpub>/0/i`.
+    pub epoch_branches: bool,
     /// For supplier keys: the operator's address type does not apply, and
     /// a key on another network keeps its own.
     pub supplier: bool,
@@ -720,6 +729,7 @@ impl OnchainOptions {
             confirmations: args.onchain_confirmations,
             min_sats: args.onchain_min_sats,
             max_open: args.onchain_max_open,
+            epoch_branches: args.onchain_epoch_branches,
             supplier: false,
         })
     }
@@ -744,6 +754,7 @@ impl OnchainOptions {
             confirmations: hashu_mint::onchain::DEFAULT_CONFIRMATIONS,
             min_sats: hashu_mint::onchain::DEFAULT_MIN_SATS,
             max_open: hashu_mint::onchain::DEFAULT_MAX_OPEN,
+            epoch_branches: false,
             supplier: true,
             cbf: None,
         }
@@ -797,6 +808,7 @@ pub(crate) async fn onchain_rail_for(
             confirmations: opts.confirmations,
             min_sats: opts.min_sats,
             max_open: opts.max_open,
+            epoch_branches: opts.epoch_branches,
             ..OnchainConfig::default()
         },
     )

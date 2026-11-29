@@ -192,6 +192,7 @@ services:
       HASHU_ONCHAIN_CONFIRMATIONS: ${HASHU_ONCHAIN_CONFIRMATIONS:-1}
       HASHU_ONCHAIN_MIN_SATS: ${HASHU_ONCHAIN_MIN_SATS:-10000}
       HASHU_ONCHAIN_MAX_OPEN: ${HASHU_ONCHAIN_MAX_OPEN:-20}
+      HASHU_ONCHAIN_EPOCH_BRANCHES: ${HASHU_ONCHAIN_EPOCH_BRANCHES:-false}
       # Payments are found by a compact block filter light client (cbf)
       # that never tells anyone our addresses; esplora is the fallback.
       HASHU_ONCHAIN_BACKEND: ${HASHU_ONCHAIN_BACKEND:-cbf}

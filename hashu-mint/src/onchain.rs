@@ -31,6 +31,15 @@
 //! limit finds every payment. Raise `max_open` and the wallet's gap limit
 //! together.
 //!
+//! **Epoch branches** (opt-in, [`OnchainConfig::epoch_branches`]). Orders
+//! opened in difficulty epoch N (height / 2016) derive `<xpub>/N/i`
+//! instead. Nothing on branch N can be older than height N × 2016, so a
+//! wallet restoring it scans from there, and each epoch's payments sit on
+//! their own branch for accounting. Stock wallets only scan `/0` and `/1`,
+//! so the operator imports `wpkh(<xpub>/N/*)` per epoch to see the coins.
+//! The gap limit holds per branch: a branch's unused run never exceeds the
+//! open quotes on it.
+//!
 //! **Amounts.** Payment is matched by address, not by amount, so a buyer may
 //! pay in several transactions. Paying more than the quote issues the
 //! quoted `TiH` (the excess is the operator's to refund); paying less
@@ -43,7 +52,7 @@
 //! so a restart neither forgets a quote nor hands its address to another
 //! buyer. Remaining limit: [`EsploraSource`] trusts its Esplora server.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -298,8 +307,15 @@ impl XpubAccount {
 
     /// Receive address `index` (`<xpub>/0/index`).
     pub fn address(&self, index: u32) -> Result<Address, String> {
+        self.address_on(0, index)
+    }
+
+    /// Address `index` on unhardened branch `branch` (`<xpub>/branch/index`).
+    /// Branch 0 is the receive chain; with epoch branches, branch N holds
+    /// the orders opened in difficulty epoch N.
+    pub fn address_on(&self, branch: u32, index: u32) -> Result<Address, String> {
         let path = [
-            ChildNumber::from_normal_idx(0).map_err(|e| e.to_string())?,
+            ChildNumber::from_normal_idx(branch).map_err(|e| e.to_string())?,
             ChildNumber::from_normal_idx(index).map_err(|e| e.to_string())?,
         ];
         let child = self
@@ -398,6 +414,14 @@ pub trait AddressSource: Send + Sync + Debug {
     /// with `existing` for quotes loaded after a restart. Sources that look
     /// addresses up on demand (Esplora) need not watch.
     fn watch(&self, _script: &bitcoin::ScriptBuf, _address: &str, _existing: bool) {}
+
+    /// Height of the chain tip as this source knows it. Needed only for
+    /// epoch branches, which derive from the current difficulty epoch.
+    async fn tip_height(&self) -> Result<u32, Error> {
+        Err(Error::Custom(
+            "this payment source does not report the chain tip".into(),
+        ))
+    }
 }
 
 /// [`AddressSource`] over an Esplora REST API (`/blocks/tip/height`,
@@ -527,15 +551,7 @@ impl AddressSource for EsploraSource {
         address: &str,
         confirmations: u64,
     ) -> Result<(Received, Option<String>), Error> {
-        let tip: u64 = self
-            .get("/blocks/tip/height")
-            .await?
-            .text()
-            .await
-            .map_err(|e| Error::Custom(format!("esplora tip: {e}")))?
-            .trim()
-            .parse()
-            .map_err(|e| Error::Custom(format!("esplora tip: {e}")))?;
+        let tip = u64::from(self.tip_height().await?);
         // The first page holds the mempool and the 25 newest confirmed
         // transactions: plenty for a fresh one-quote address.
         let txs: Vec<EsploraTx> = self
@@ -545,6 +561,17 @@ impl AddressSource for EsploraSource {
             .await
             .map_err(|e| Error::Custom(format!("esplora txs: {e}")))?;
         Ok(sum_received(&txs, address, tip, confirmations))
+    }
+
+    async fn tip_height(&self) -> Result<u32, Error> {
+        self.get("/blocks/tip/height")
+            .await?
+            .text()
+            .await
+            .map_err(|e| Error::Custom(format!("esplora tip: {e}")))?
+            .trim()
+            .parse()
+            .map_err(|e| Error::Custom(format!("esplora tip: {e}")))
     }
 }
 
@@ -557,6 +584,20 @@ pub fn epoch_checkpoint_height(tip: u32) -> u32 {
     (tip / EPOCH_BLOCKS * EPOCH_BLOCKS).saturating_sub(1)
 }
 
+/// The epoch branch for an order opened at `tip`: the difficulty epoch.
+/// Epochs 0 and 1 would land on the receive and change chains, so they
+/// are refused (only a fresh regtest chain is that young).
+pub fn epoch_branch(tip: u32) -> Result<u32, Error> {
+    let epoch = tip / EPOCH_BLOCKS;
+    if epoch < 2 {
+        return Err(Error::Custom(format!(
+            "epoch branches need height {} or more (the tip is {tip}): epochs 0 and 1 are the receive and change chains",
+            2 * EPOCH_BLOCKS
+        )));
+    }
+    Ok(epoch)
+}
+
 /// Rail settings.
 #[derive(Debug, Clone)]
 pub struct OnchainConfig {
@@ -566,6 +607,12 @@ pub struct OnchainConfig {
     pub quote_ttl: Duration,
     pub poll_interval: Duration,
     pub grace: Duration,
+    /// Derive each order's address on the branch of the difficulty epoch
+    /// it opens in (`<xpub>/N/i`, N = height / 2016) instead of the
+    /// receive chain (`<xpub>/0/i`). Each branch then has a known birthday,
+    /// height N × 2016, but the operator's wallet must import one
+    /// descriptor per epoch (`wpkh(<xpub>/N/*)`) to see the coins.
+    pub epoch_branches: bool,
 }
 
 impl Default for OnchainConfig {
@@ -577,6 +624,7 @@ impl Default for OnchainConfig {
             quote_ttl: DEFAULT_QUOTE_TTL,
             poll_interval: DEFAULT_POLL_INTERVAL,
             grace: DEFAULT_GRACE,
+            epoch_branches: false,
         }
     }
 }
@@ -614,6 +662,9 @@ pub struct QuoteProgress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OpenQuote {
     id: String,
+    /// Derivation branch: 0 (receive chain) or the epoch number.
+    #[serde(default)]
+    branch: u32,
     index: u32,
     address: String,
     amount_sats: u64,
@@ -656,6 +707,10 @@ struct State {
     next_index: u32,
     /// Indexes handed out, never paid and released: reused lowest first.
     free: BTreeSet<u32>,
+    /// Index bookkeeping of each epoch branch (`<xpub>/N/i`). Kept for
+    /// good, so a branch never hands out an index twice.
+    #[serde(default)]
+    branches: BTreeMap<u32, Indexes>,
     /// Open quotes by lookup id.
     open: HashMap<String, OpenQuote>,
     /// Settled quotes by lookup id.
@@ -678,15 +733,36 @@ impl State {
         std::fs::rename(&tmp, path)
     }
 
-    /// The lowest free index, or the next new one.
-    fn take_index(&mut self) -> u32 {
-        if let Some(i) = self.free.pop_first() {
+    /// The lowest free index on `branch`, or its next new one.
+    fn take_index(&mut self, branch: u32) -> u32 {
+        let (next, free) = self.indexes(branch);
+        if let Some(i) = free.pop_first() {
             return i;
         }
-        let i = self.next_index;
-        self.next_index += 1;
+        let i = *next;
+        *next += 1;
         i
     }
+
+    /// Give an unused index on `branch` back for reuse.
+    fn release(&mut self, branch: u32, index: u32) {
+        self.indexes(branch).1.insert(index);
+    }
+
+    fn indexes(&mut self, branch: u32) -> (&mut u32, &mut BTreeSet<u32>) {
+        if branch == 0 {
+            return (&mut self.next_index, &mut self.free);
+        }
+        let b = self.branches.entry(branch).or_default();
+        (&mut b.next_index, &mut b.free)
+    }
+}
+
+/// Index bookkeeping of one epoch branch.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Indexes {
+    next_index: u32,
+    free: BTreeSet<u32>,
 }
 
 #[derive(Debug)]
@@ -752,7 +828,7 @@ impl OnchainPayments {
         // Quotes still waiting from before the restart: watch their
         // addresses again, including blocks mined while the mint was down.
         for q in state.open.values() {
-            if let Ok(a) = self.inner.account.address(q.index) {
+            if let Ok(a) = self.inner.account.address_on(q.branch, q.index) {
                 self.inner
                     .source
                     .watch(&a.script_pubkey(), &q.address, true);
@@ -825,7 +901,21 @@ impl OnchainPayments {
             })
     }
 
-    fn open_quote(&self, amount_tih: u64) -> Result<(String, OnchainPaymentRequest), Error> {
+    /// The branch a new quote derives on: 0, or with epoch branches the
+    /// difficulty epoch of the source's chain tip.
+    async fn branch(&self) -> Result<u32, Error> {
+        if !self.inner.cfg.epoch_branches {
+            return Ok(0);
+        }
+        let tip = self.inner.source.tip_height().await?;
+        epoch_branch(tip)
+    }
+
+    fn open_quote(
+        &self,
+        amount_tih: u64,
+        branch: u32,
+    ) -> Result<(String, OnchainPaymentRequest), Error> {
         if amount_tih == 0 {
             return Err(Error::Custom(PricingError::ZeroAmount.to_string()));
         }
@@ -852,8 +942,8 @@ impl OnchainPayments {
                     .into(),
             ));
         }
-        let index = state.take_index();
-        let address = match self.inner.account.address(index) {
+        let index = state.take_index(branch);
+        let address = match self.inner.account.address_on(branch, index) {
             Ok(a) => {
                 // Watch before the buyer sees it, so no block can slip by.
                 self.inner
@@ -862,14 +952,17 @@ impl OnchainPayments {
                 a.to_string()
             }
             Err(e) => {
-                state.free.insert(index);
-                return Err(Error::Custom(format!("derive address {index}: {e}")));
+                state.release(branch, index);
+                return Err(Error::Custom(format!(
+                    "derive address {branch}/{index}: {e}"
+                )));
             }
         };
         state.open.insert(
             id.clone(),
             OpenQuote {
                 id: id.clone(),
+                branch,
                 index,
                 address: address.clone(),
                 amount_sats: sats,
@@ -881,7 +974,7 @@ impl OnchainPayments {
         );
         self.save(&state);
         drop(state);
-        tracing::info!(quote = %id, index, %address, sats, tih = amount_tih, "on-chain quote opened");
+        tracing::info!(quote = %id, path = %format!("{branch}/{index}"), %address, sats, tih = amount_tih, "on-chain quote opened");
         Ok((
             id,
             OnchainPaymentRequest {
@@ -973,7 +1066,7 @@ impl OnchainPayments {
                 return true;
             }
             if q.received == 0 {
-                released.push(q.index);
+                released.push((q.branch, q.index));
                 return false;
             }
             if q.expires_at + UNDERPAID_GRACE.as_secs() > now {
@@ -982,7 +1075,9 @@ impl OnchainPayments {
             tracing::warn!(quote = %q.id, address = %q.address, received = q.received, quoted = q.amount_sats, "on-chain quote underpaid and abandoned; refund by hand");
             false
         });
-        state.free.extend(released);
+        for (branch, index) in released {
+            state.release(branch, index);
+        }
         self.save(&state);
         settled
     }
@@ -1024,7 +1119,8 @@ impl MintPayment for OnchainPayments {
         if *custom.amount.unit() != tih_unit() {
             return Err(Error::UnsupportedUnit);
         }
-        let (id, req) = self.open_quote(custom.amount.value())?;
+        let branch = self.branch().await?;
+        let (id, req) = self.open_quote(custom.amount.value(), branch)?;
         Ok(CreateIncomingPaymentResponse {
             request_lookup_id: PaymentIdentifier::CustomId(id),
             request: Self::payment_uri(&req.address, req.amount_sats),
@@ -1178,6 +1274,8 @@ mod tests {
         txid: Mutex<Option<String>>,
         /// `(address, existing)` per `watch` call.
         watched: Mutex<Vec<(String, bool)>>,
+        /// Chain tip for epoch branches; `None` reports no tip.
+        tip: Mutex<Option<u32>>,
     }
 
     impl FakeSource {
@@ -1218,6 +1316,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((address.into(), existing));
+        }
+
+        async fn tip_height(&self) -> Result<u32, Error> {
+            self.tip
+                .lock()
+                .unwrap()
+                .ok_or_else(|| Error::Custom("no tip".into()))
         }
     }
 
@@ -1494,6 +1599,90 @@ mod tests {
         );
         let r = p.create_incoming_payment_request(mint_opts(100)).await;
         assert!(r.is_err(), "cap counts the reissued quotes too");
+    }
+
+    #[tokio::test]
+    async fn epoch_branches_derive_from_the_tips_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.json");
+        let cfg = OnchainConfig {
+            epoch_branches: true,
+            max_open: 2,
+            ..small()
+        };
+        let src = Arc::new(FakeSource::default());
+        let p = OnchainPayments::new(account(), Arc::new(TenSats), src.clone(), cfg.clone())
+            .with_persistence(&path)
+            .unwrap();
+        // No tip yet: no quote, rather than a guess at the branch.
+        assert!(p
+            .create_incoming_payment_request(mint_opts(100))
+            .await
+            .is_err());
+
+        // Height 978,107 is epoch 485: addresses 485/0, 485/1.
+        *src.tip.lock().unwrap() = Some(978_107);
+        let mut addrs = Vec::new();
+        for _ in 0..2 {
+            let r = p
+                .create_incoming_payment_request(mint_opts(100))
+                .await
+                .unwrap();
+            addrs.push(details(&r).address);
+        }
+        let a = account();
+        assert_eq!(addrs[0], a.address_on(485, 0).unwrap().to_string());
+        assert_eq!(addrs[1], a.address_on(485, 1).unwrap().to_string());
+        assert_ne!(addrs[0], a.address(0).unwrap().to_string());
+        // The gap cap still holds across branches.
+        *src.tip.lock().unwrap() = Some(979_776); // epoch 486
+        assert!(p
+            .create_incoming_payment_request(mint_opts(100))
+            .await
+            .is_err());
+
+        // A new epoch starts its own branch at index 0; the old branch's
+        // released index goes back to that branch only.
+        src.set(&addrs[1], 1_000, 0);
+        p.poll_once().await.unwrap();
+        let later = now_secs() + DEFAULT_QUOTE_TTL.as_secs() + DEFAULT_GRACE.as_secs() + 1;
+        p.apply(Vec::new(), later);
+        let r = p
+            .create_incoming_payment_request(mint_opts(100))
+            .await
+            .unwrap();
+        assert_eq!(
+            details(&r).address,
+            a.address_on(486, 0).unwrap().to_string()
+        );
+        drop(p);
+
+        // After a restart the open quote is watched again on its branch,
+        // and branch 486 carries on from index 1.
+        let src2 = Arc::new(FakeSource::default());
+        *src2.tip.lock().unwrap() = Some(979_800);
+        let p = OnchainPayments::new(account(), Arc::new(TenSats), src2.clone(), cfg)
+            .with_persistence(&path)
+            .unwrap();
+        assert_eq!(
+            src2.watched.lock().unwrap().as_slice(),
+            &[(a.address_on(486, 0).unwrap().to_string(), true)]
+        );
+        let r = p
+            .create_incoming_payment_request(mint_opts(100))
+            .await
+            .unwrap();
+        assert_eq!(
+            details(&r).address,
+            a.address_on(486, 1).unwrap().to_string()
+        );
+    }
+
+    #[test]
+    fn epoch_branches_refuse_the_receive_and_change_chains() {
+        assert!(epoch_branch(0).is_err());
+        assert!(epoch_branch(4_031).is_err());
+        assert_eq!(epoch_branch(4_032).unwrap(), 2);
     }
 
     #[tokio::test]

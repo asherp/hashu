@@ -394,6 +394,11 @@ impl AddressSource for CbfSource {
         Ok(st.received(address, confirmations))
     }
 
+    async fn tip_height(&self) -> Result<u32, Error> {
+        self.synced_height()
+            .ok_or_else(|| Error::Custom("light client still syncing".into()))
+    }
+
     fn watch(&self, script: &ScriptBuf, address: &str, existing: bool) {
         let fresh = self
             .lock()

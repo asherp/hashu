@@ -289,6 +289,13 @@ their dashboard, never on the waitlist).
   plus a 24 h grace with nothing ever sent releases its index, and new
   quotes take the lowest free index, so the unused run never exceeds the
   cap and a wallet with default settings sees every payment.
+- **Epoch branches** (opt-in, `HASHU_ONCHAIN_EPOCH_BRANCHES=true`). Orders
+  opened in difficulty epoch N (tip height / 2016) derive `<xpub>/N/i`, so
+  nothing on branch N predates height N × 2016: a wallet restoring it scans
+  from there, and each epoch's sales land on their own branch. The gap cap
+  holds per branch. Stock wallets scan only `/0` and `/1`, so the operator
+  imports `wpkh(<xpub>/N/*)` per epoch. Epochs 0 and 1 (young regtest
+  chains) are refused because they are the receive and change chains.
 - **Closed loop.** Outgoing payment calls are refused: no sats payout.
 - **Stock Cashu wallets.** They see an `onchain` NUT-04 method they don't
   speak and ignore it, as with `usdt`/`usdc`; the mine's checkout page
