@@ -45,8 +45,10 @@ use hashu_mint::melt::{reopen_pending_quotes, HashrateMelter, METHOD as HASHRATE
 /// wallets that stopped checking them (their inputs stay pending and the
 /// change unsigned until someone does).
 pub(crate) const MELT_FINALIZE_EVERY: Duration = Duration::from_secs(30);
+use hashu_mint::cbf::{parse_checkpoint, parse_peers, CbfConfig, CbfSource};
 use hashu_mint::onchain::{
-    AddressKind, EsploraSource, OnchainConfig, OnchainPayments, XpubAccount, METHOD as ONCHAIN,
+    AddressKind, AddressSource, EsploraSource, OnchainConfig, OnchainPayments, XpubAccount,
+    METHOD as ONCHAIN,
 };
 use hashu_mint::oracle::{esplora, mrr};
 use hashu_mint::payment::{tih_unit, TihIssuer};
@@ -347,6 +349,26 @@ pub struct RunArgs {
     /// the wallet finds every payment.
     #[arg(long, env = "HASHU_ONCHAIN_MAX_OPEN", default_value_t = hashu_mint::onchain::DEFAULT_MAX_OPEN)]
     pub onchain_max_open: usize,
+    /// How payments are found: `cbf` (default), a BIP-157/158 compact
+    /// block filter light client that matches filters locally, so no
+    /// server learns the mine's addresses; or `esplora`, which asks an
+    /// Esplora server about each order's address (simpler, leaks them).
+    #[arg(long, env = "HASHU_ONCHAIN_BACKEND", default_value = "cbf")]
+    pub onchain_backend: String,
+    /// Light client peers, `ip:port` comma-separated (e.g. your own
+    /// Bitcoin Core with `peerblockfilters=1`). When set, only these are
+    /// used; otherwise peers serving filters are found via DNS seeds.
+    #[arg(long, env = "HASHU_ONCHAIN_PEERS")]
+    pub onchain_peers: Option<String>,
+    /// SOCKS5 proxy for the light client, e.g. Tor at `127.0.0.1:9050`.
+    #[arg(long, env = "HASHU_ONCHAIN_PROXY")]
+    pub onchain_proxy: Option<String>,
+    /// First-run starting block for the light client on the operator's
+    /// network, `height:blockhash` (it scans strictly after it). Unset: the
+    /// Esplora tip (only the tip is asked, never an address). Later runs
+    /// resume from the saved tip.
+    #[arg(long, env = "HASHU_ONCHAIN_CHECKPOINT")]
+    pub onchain_checkpoint: Option<String>,
 
     // ---- proxy ------------------------------------------------------
     /// Address the Stratum proxy binds for miners.
@@ -569,6 +591,53 @@ pub struct OnchainOptions {
     /// For supplier keys: the operator's address type does not apply, and
     /// a key on another network keeps its own.
     pub supplier: bool,
+    /// Light clients (one per network), or `None` for Esplora lookups.
+    pub cbf: Option<Arc<CbfHub>>,
+}
+
+/// One compact block filter light client per network, shared by every
+/// on-chain rail on it (the operator's and each supplier's).
+#[derive(Debug)]
+pub struct CbfHub {
+    dir: std::path::PathBuf,
+    cfg: CbfConfig,
+    /// `HASHU_ONCHAIN_CHECKPOINT` and the network it belongs to.
+    checkpoint: Option<(bitcoin::Network, (u32, bitcoin::BlockHash))>,
+    sources: tokio::sync::Mutex<std::collections::HashMap<bitcoin::Network, CbfSource>>,
+}
+
+impl CbfHub {
+    /// The running light client for `network`, started on first use.
+    async fn source(&self, network: bitcoin::Network, esplora: Option<&str>) -> Result<CbfSource> {
+        let mut sources = self.sources.lock().await;
+        if let Some(s) = sources.get(&network) {
+            return Ok(s.clone());
+        }
+        let src = CbfSource::new(network, Some(CbfSource::state_path(&self.dir, network)))
+            .map_err(anyhow::Error::msg)?;
+        let mut cfg = self.cfg.clone();
+        if !src.has_saved_tip() && network != bitcoin::Network::Regtest {
+            cfg.checkpoint = match self.checkpoint {
+                Some((n, cp)) if n == network => Some(cp),
+                _ => {
+                    // First run: start a few blocks below the tip. Only the
+                    // tip is asked, never one of our addresses.
+                    let url = esplora.with_context(|| {
+                        format!("no starting block for the {network} light client: set HASHU_ONCHAIN_CHECKPOINT")
+                    })?;
+                    let cp = EsploraSource::new(url)
+                        .checkpoint(6)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("light client starting block: {e}"))?;
+                    tracing::info!(%network, height = cp.0, hash = %cp.1, "light client first run starts here");
+                    Some(cp)
+                }
+            };
+        }
+        src.start(&cfg).map_err(anyhow::Error::msg)?;
+        sources.insert(network, src.clone());
+        Ok(src)
+    }
 }
 
 impl OnchainOptions {
@@ -593,7 +662,51 @@ impl OnchainOptions {
         if args.onchain_max_open == 0 {
             bail!("HASHU_ONCHAIN_MAX_OPEN must be at least 1");
         }
+        let cbf = match args.onchain_backend.trim().to_ascii_lowercase().as_str() {
+            "esplora" => None,
+            "cbf" | "" => {
+                let opt = |v: &Option<String>| v.clone().filter(|s| !s.trim().is_empty());
+                let peers = opt(&args.onchain_peers)
+                    .map(|p| parse_peers(&p))
+                    .transpose()
+                    .map_err(anyhow::Error::msg)
+                    .context("HASHU_ONCHAIN_PEERS")?
+                    .unwrap_or_default();
+                let socks5 = opt(&args.onchain_proxy)
+                    .map(|p| p.trim().parse::<std::net::SocketAddr>())
+                    .transpose()
+                    .context("HASHU_ONCHAIN_PROXY must be ip:port")?;
+                // The checkpoint is for the operator's own key's network.
+                let checkpoint = match opt(&args.onchain_checkpoint) {
+                    Some(c) => {
+                        let cp = parse_checkpoint(&c)
+                            .map_err(anyhow::Error::msg)
+                            .context("HASHU_ONCHAIN_CHECKPOINT")?;
+                        let xpub = opt(&args.onchain_xpub)
+                            .context("HASHU_ONCHAIN_CHECKPOINT is for the HASHU_ONCHAIN_XPUB network; set the xpub")?;
+                        let net = XpubAccount::parse(&xpub, kind, network)
+                            .map_err(anyhow::Error::msg)
+                            .context("HASHU_ONCHAIN_XPUB")?
+                            .network();
+                        Some((net, cp))
+                    }
+                    None => None,
+                };
+                Some(Arc::new(CbfHub {
+                    dir: args.data_dir.clone(),
+                    cfg: CbfConfig {
+                        peers,
+                        socks5,
+                        checkpoint: None,
+                    },
+                    checkpoint,
+                    sources: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+                }))
+            }
+            other => bail!("HASHU_ONCHAIN_BACKEND must be cbf or esplora, not {other:?}"),
+        };
         Ok(Self {
+            cbf,
             kind,
             network,
             esplora: args
@@ -628,6 +741,7 @@ impl OnchainOptions {
             min_sats: hashu_mint::onchain::DEFAULT_MIN_SATS,
             max_open: hashu_mint::onchain::DEFAULT_MAX_OPEN,
             supplier: true,
+            cbf: None,
         }
     }
 
@@ -647,7 +761,7 @@ impl OnchainOptions {
 }
 
 /// Build the on-chain rail for `xpub`, keeping its quote state in `dir`.
-pub(crate) fn onchain_rail_for(
+pub(crate) async fn onchain_rail_for(
     xpub: &str,
     opts: &OnchainOptions,
     pricer: Arc<dyn TihPricer>,
@@ -662,12 +776,19 @@ pub(crate) fn onchain_rail_for(
         })
         .map_err(anyhow::Error::msg)
         .context("on-chain xpub")?;
-    let esplora = opts.esplora_for(account.network())?;
+    let esplora = opts.esplora_for(account.network());
+    let source: Arc<dyn AddressSource> = match &opts.cbf {
+        Some(hub) => Arc::new(
+            hub.source(account.network(), esplora.as_deref().ok())
+                .await?,
+        ),
+        None => Arc::new(EsploraSource::new(esplora?)),
+    };
     let path = dir.join(OnchainPayments::state_file_name(&account));
     OnchainPayments::new(
         account,
         pricer,
-        Arc::new(EsploraSource::new(esplora)),
+        source,
         OnchainConfig {
             confirmations: opts.confirmations,
             min_sats: opts.min_sats,
@@ -1129,7 +1250,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .filter(|x| !x.trim().is_empty())
     {
         let payments =
-            onchain_rail_for(xpub, &onchain_opts, sats_controlled.clone(), &args.data_dir)?;
+            onchain_rail_for(xpub, &onchain_opts, sats_controlled.clone(), &args.data_dir).await?;
         builder
             .add_payment_processor(
                 tih_unit(),

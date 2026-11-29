@@ -264,7 +264,21 @@ their dashboard, never on the waitlist).
   `address`, `amount_sats`, `amount_btc`, `amount_tih`, `confirmations`,
   `network`, `expiry` (no `amount` key, which cdk would collide with).
   Quotes under `HASHU_ONCHAIN_MIN_SATS` (default 10,000) are refused.
-- **Payment.** Esplora reports what each open address received. Outputs
+- **Detection** (`hashu-mint/src/cbf.rs`, default `HASHU_ONCHAIN_BACKEND=cbf`).
+  A BIP-157/158 light client (the `bip157` crate, kyoto) per network,
+  shared by the operator's and suppliers' rails. It downloads headers and
+  compact filters, tests each filter against the watched scripts locally
+  and fetches a block only on a match, so no peer or server learns which
+  addresses are ours. Confirmations come from proof of work; the mempool
+  is never watched (no 0-conf). An address is watched before its quote is
+  returned; addresses of quotes loaded after a restart trigger a rescan of
+  this run's blocks. Saved state (`onchain-cbf-<network>.json`): the last
+  ten headers (reorg detection across restarts) and payments found. Reorgs
+  drop hits in removed blocks. First run starts at `HASHU_ONCHAIN_CHECKPOINT`
+  or six blocks below the Esplora tip (only the tip is asked). Peers still
+  see our IP and which blocks we fetch: pin peers and/or use a SOCKS5 proxy.
+  `esplora` keeps the per-address Esplora lookups.
+- **Payment.** The source reports what each open address received. Outputs
   `confirmations` deep (default 1) and summing to at least the quote
   settle it for the quoted TiH. Several payments sum; overpayment issues
   the quoted TiH and is logged for a manual refund; underpayment waits.

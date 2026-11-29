@@ -392,6 +392,12 @@ pub trait AddressSource: Send + Sync + Debug {
         address: &str,
         confirmations: u64,
     ) -> Result<(Received, Option<String>), Error>;
+
+    /// Start watching `address` (whose output script is `script`). Called
+    /// when a quote hands the address out, before the buyer can pay it, and
+    /// with `existing` for quotes loaded after a restart. Sources that look
+    /// addresses up on demand (Esplora) need not watch.
+    fn watch(&self, _script: &bitcoin::ScriptBuf, _address: &str, _existing: bool) {}
 }
 
 /// [`AddressSource`] over an Esplora REST API (`/blocks/tip/height`,
@@ -411,6 +417,32 @@ impl EsploraSource {
                 .expect("reqwest client build"),
             base: base.into().trim_end_matches('/').to_string(),
         }
+    }
+
+    /// The block `depth` below the tip, as `(height, hash)`: a starting
+    /// point for the light client's first run. Asks only for the chain
+    /// tip, never for an address.
+    pub async fn checkpoint(&self, depth: u32) -> Result<(u32, bitcoin::BlockHash), Error> {
+        let tip: u32 = self
+            .get("/blocks/tip/height")
+            .await?
+            .text()
+            .await
+            .map_err(|e| Error::Custom(format!("esplora tip: {e}")))?
+            .trim()
+            .parse()
+            .map_err(|e| Error::Custom(format!("esplora tip: {e}")))?;
+        let height = tip.saturating_sub(depth);
+        let hash = self
+            .get(&format!("/block-height/{height}"))
+            .await?
+            .text()
+            .await
+            .map_err(|e| Error::Custom(format!("esplora block hash: {e}")))?
+            .trim()
+            .parse()
+            .map_err(|e| Error::Custom(format!("esplora block hash: {e}")))?;
+        Ok((height, hash))
     }
 
     async fn get(&self, path: &str) -> Result<reqwest::Response, Error> {
@@ -706,6 +738,15 @@ impl OnchainPayments {
                 path.display()
             )));
         }
+        // Quotes still waiting from before the restart: watch their
+        // addresses again, including blocks mined while the mint was down.
+        for q in state.open.values() {
+            if let Ok(a) = self.inner.account.address(q.index) {
+                self.inner
+                    .source
+                    .watch(&a.script_pubkey(), &q.address, true);
+            }
+        }
         let inner = Arc::try_unwrap(self.inner).expect("with_persistence before cloning");
         Ok(Self {
             inner: Arc::new(Inner {
@@ -802,7 +843,13 @@ impl OnchainPayments {
         }
         let index = state.take_index();
         let address = match self.inner.account.address(index) {
-            Ok(a) => a.to_string(),
+            Ok(a) => {
+                // Watch before the buyer sees it, so no block can slip by.
+                self.inner
+                    .source
+                    .watch(&a.script_pubkey(), &a.to_string(), false);
+                a.to_string()
+            }
             Err(e) => {
                 state.free.insert(index);
                 return Err(Error::Custom(format!("derive address {index}: {e}")));
@@ -1118,6 +1165,8 @@ mod tests {
         asked: Mutex<Vec<String>>,
         /// One txid for every address: a batch payment.
         txid: Mutex<Option<String>>,
+        /// `(address, existing)` per `watch` call.
+        watched: Mutex<Vec<(String, bool)>>,
     }
 
     impl FakeSource {
@@ -1149,6 +1198,15 @@ mod tests {
                 r,
                 (r.total() > 0).then(|| txid.unwrap_or_else(|| format!("tx-{address}"))),
             ))
+        }
+
+        fn watch(&self, script: &bitcoin::ScriptBuf, address: &str, existing: bool) {
+            let a = Address::from_script(script, Network::Bitcoin).unwrap();
+            assert_eq!(a.to_string(), address);
+            self.watched
+                .lock()
+                .unwrap()
+                .push((address.into(), existing));
         }
     }
 
@@ -1277,6 +1335,14 @@ mod tests {
             .await
             .unwrap();
         let (d1, d2) = (details(&r1), details(&r2));
+        // Each address is watched before the quote comes back.
+        assert_eq!(
+            *src.watched.lock().unwrap(),
+            vec![
+                (ZPUB_ADDR0.to_string(), false),
+                (ZPUB_ADDR1.to_string(), false)
+            ]
+        );
         assert_eq!(d1.address, ZPUB_ADDR0);
         assert_eq!(d2.address, ZPUB_ADDR1);
         assert_eq!(d1.amount_sats, 2_000);
@@ -1430,6 +1496,11 @@ mod tests {
 
         let src = Arc::new(FakeSource::default());
         let p = open(src.clone());
+        // The reloaded open quote's address is watched again, as existing.
+        assert_eq!(
+            *src.watched.lock().unwrap(),
+            vec![(ZPUB_ADDR0.to_string(), true)]
+        );
         // The next quote takes a new address, not the open one's.
         let r2 = p
             .create_incoming_payment_request(mint_opts(150))
