@@ -1,0 +1,273 @@
+//! `hashu mint run` as an operator starts it: the real binary, with a clean
+//! environment, so the checks on its settings run in the order they do on a
+//! server.
+//!
+//! - A missing or wrong required setting stops the mint at once with an
+//!   error that names the setting, and nothing listens.
+//! - With good settings (fixed price, fake Lightning, loopback ports) it
+//!   serves the mint API and the control API, and stops cleanly on SIGTERM.
+
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_hashu");
+
+/// A loopback address nothing listens on yet.
+fn free_addr() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().to_string()
+}
+
+/// `hashu mint run` with only `PATH` from this environment (no HASHU_* or
+/// PHOENIXD_* leaking in from the shell that runs the tests), a fresh data
+/// dir and loopback ports, plus `extra` arguments.
+fn mint_run(data_dir: &Path, extra: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", data_dir)
+        .env("RUST_LOG", "warn")
+        // Coverage runs set these; keep them so the child writes its profile.
+        .envs(
+            std::env::vars()
+                .filter(|(k, _)| k.starts_with("LLVM_PROFILE") || k.starts_with("CARGO_LLVM_COV")),
+        )
+        .args(["mint", "run", "--data-dir"])
+        .arg(data_dir)
+        .args(["--stratum-bind", &free_addr()])
+        .args(["--nostr-relays", ""]);
+    // Defaults for the ports `extra` does not set.
+    let sets = |flag: &str| extra.iter().any(|a| a.split('=').next() == Some(flag));
+    if !sets("--listen") {
+        c.args(["--listen", &free_addr()]);
+    }
+    if !sets("--control-bind") {
+        c.args(["--control-bind", ""]);
+    }
+    c.args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    c
+}
+
+/// Run until it exits (it must, within 60 s) and return its output.
+fn exits(mut c: Command) -> Output {
+    let mut child = c.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("hashu mint run did not stop on a bad setting");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Starting with `extra` fails, and the error names `needle`.
+fn refuses(extra: &[&str], needle: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let out = exits(mint_run(dir.path(), extra));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "{extra:?} should not start; stderr:\n{err}"
+    );
+    assert!(
+        err.contains(needle),
+        "{extra:?}: expected {needle:?} in stderr:\n{err}"
+    );
+}
+
+const GOOD: &[&str] = &[
+    "--upstream",
+    "stratum+tcp://127.0.0.1:9",
+    "--price",
+    "fixed",
+    "--msat-per-pih",
+    "600",
+    "--lightning",
+    "fake",
+];
+
+/// GOOD with `flag` set to `value` instead (`--flag=value`, so a value
+/// starting with `-` stays a value).
+fn good_with(flag: &str, value: &str) -> Vec<String> {
+    let mut v: Vec<String> = GOOD.iter().map(|s| s.to_string()).collect();
+    if let Some(i) = v.iter().position(|a| a == flag) {
+        v.drain(i..i + 2);
+    }
+    v.push(format!("{flag}={value}"));
+    v
+}
+
+fn refuses_with(flag: &str, value: &str, needle: &str) {
+    let args = good_with(flag, value);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    refuses(&args, needle);
+}
+
+#[test]
+fn no_upstream_pool_is_refused() {
+    refuses(
+        &["--price", "fixed", "--msat-per-pih", "600"],
+        "HASHU_UPSTREAM is not set",
+    );
+    refuses_with("--upstream", "  ", "HASHU_UPSTREAM is not set");
+}
+
+#[test]
+fn an_upstream_that_is_not_stratum_is_refused() {
+    refuses_with(
+        "--upstream",
+        "http://pool.example:3333",
+        "HASHU_UPSTREAM must be stratum+tcp://",
+    );
+}
+
+#[test]
+fn a_fixed_price_needs_a_price() {
+    refuses(
+        &[
+            "--upstream",
+            "stratum+tcp://127.0.0.1:9",
+            "--price",
+            "fixed",
+            "--lightning",
+            "fake",
+        ],
+        "--price fixed needs --msat-per-pih",
+    );
+    refuses_with(
+        "--msat-per-pih",
+        "0",
+        "--msat-per-pih must be a positive number",
+    );
+    refuses_with(
+        "--msat-per-pih",
+        "-0.5",
+        "--msat-per-pih must be a positive number",
+    );
+}
+
+#[test]
+fn out_of_range_settings_are_refused() {
+    refuses_with("--heat-j-per-th", "0", "--heat-j-per-th");
+    refuses_with(
+        "--contact",
+        "no-colon",
+        "HASHU_MINT_CONTACT entries must be method:info",
+    );
+    refuses_with(
+        "--app-url",
+        "app.example.com",
+        "--app-url must be an http(s) URL",
+    );
+    refuses_with(
+        "--terms-url",
+        "https://example.com/terms",
+        "terms need --seller-name",
+    );
+}
+
+#[test]
+fn an_open_control_port_needs_a_login() {
+    refuses_with(
+        "--control-bind",
+        "0.0.0.0:0",
+        "is reachable from other machines but has no operator login",
+    );
+    let mut args: Vec<&str> = GOOD.to_vec();
+    let control = free_addr();
+    args.extend([
+        "--control-bind",
+        &control,
+        "--operator-password-hash",
+        "not-a-bcrypt-hash",
+    ]);
+    refuses(&args, "--operator-password-hash");
+}
+
+fn get(url: &str) -> Option<String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let r = reqwest::get(url).await.ok()?;
+        r.status().is_success().then_some(())?;
+        r.text().await.ok()
+    })
+}
+
+fn terminate(child: &mut Child) -> Output {
+    // SIGTERM, not kill: the daemon shuts down cleanly (and a coverage
+    // build writes its profile on the way out).
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = std::mem::replace(child, Command::new("true").spawn().unwrap());
+    out.wait_with_output().unwrap()
+}
+
+#[test]
+fn good_settings_serve_the_mint_and_control_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let listen = free_addr();
+    let control = free_addr();
+    let mut args: Vec<&str> = GOOD.to_vec();
+    args.extend(["--listen", &listen, "--control-bind", &control]);
+    let mut child = mint_run(dir.path(), &args).spawn().unwrap();
+
+    let info_url = format!("http://{listen}/v1/info");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let info = loop {
+        if let Some(body) = get(&info_url) {
+            break body;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "mint exited ({status}) before serving:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "mint API never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+    assert!(info["pubkey"].is_string(), "{info}");
+
+    let status = get(&format!("http://{control}/status")).expect("control API");
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["active_redemptions"], 0, "{status}");
+    assert_eq!(status["default_upstream"], "127.0.0.1:9");
+    let op = get(&format!("http://{control}/api/operator")).expect("operator API");
+    let op: serde_json::Value = serde_json::from_str(&op).unwrap();
+    assert_eq!(op["mint"]["controls"]["price_source"], "fixed", "{op}");
+    assert_eq!(op["mint"]["price"]["msat_per_pih"], 600, "{op}");
+
+    let out = terminate(&mut child);
+    assert!(
+        out.status.success(),
+        "mint did not stop cleanly ({}):\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // It made its data dir: database and redemption ledger.
+    assert!(dir.path().join("mint.sqlite").exists());
+    assert!(dir.path().join("redemptions.jsonl").exists());
+}
