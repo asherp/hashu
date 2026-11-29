@@ -425,6 +425,73 @@ pub fn reopen_pending_quotes_in(
     reopened
 }
 
+/// Pending hashrate melt quotes whose redemption has ended (completed or
+/// settled), for supplier `supplier`'s mint (`None`: the operator's).
+///
+/// cdk only finalizes a pending melt when someone checks its quote: until
+/// then its inputs stay PENDING and its change unsigned. A wallet that lost
+/// track of its redemption never checks, so the mint does it for them
+/// ([`finalize_finished_melts`]).
+pub fn finished_pending_quotes_in(
+    supplier: Option<&str>,
+    ledger: &RedemptionLedger,
+    quotes: &[cdk::mint::MeltQuote],
+) -> Vec<cdk::mint::QuoteId> {
+    let hashrate = cdk::nuts::PaymentMethod::Custom(METHOD.into());
+    quotes
+        .iter()
+        .filter(|q| q.payment_method == hashrate && q.state == MeltQuoteState::Pending)
+        .filter(|q| {
+            let id = redemption_id_in(supplier, &q.request.to_string());
+            ledger.get(&id).is_some_and(|r| r.is_finished())
+        })
+        .map(|q| q.id.clone())
+        .collect()
+}
+
+/// Check every pending hashrate melt whose redemption has ended, so cdk
+/// finalizes it: inputs spent, change signed on the redeemer's blanks.
+/// cdk answers the first check with the state it read before finalizing,
+/// which is why a check is all this needs. Returns how many it checked.
+pub async fn finalize_finished_melts(
+    mint: &cdk::mint::Mint,
+    supplier: Option<&str>,
+    ledger: &RedemptionLedger,
+) -> usize {
+    let quotes = match mint.melt_quotes().await {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list melt quotes to finalize");
+            return 0;
+        }
+    };
+    let ids = finished_pending_quotes_in(supplier, ledger, &quotes);
+    for id in &ids {
+        match mint.check_melt_quote(id).await {
+            Ok(_) => tracing::info!(quote = %id, "finalized an ended redemption's melt"),
+            Err(e) => {
+                tracing::warn!(quote = %id, error = %e, "finalizing an ended redemption's melt failed")
+            }
+        }
+    }
+    ids.len()
+}
+
+/// Run [`finalize_finished_melts`] every `every`, forever.
+pub async fn run_melt_finalizer(
+    mint: Arc<cdk::mint::Mint>,
+    supplier: Option<String>,
+    ledger: Arc<RedemptionLedger>,
+    every: std::time::Duration,
+) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        finalize_finished_melts(&mint, supplier.as_deref(), &ledger).await;
+    }
+}
+
 #[async_trait]
 impl MintPayment for HashrateMelter {
     type Err = Error;

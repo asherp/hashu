@@ -445,13 +445,19 @@ impl Tenants {
         );
         crate::mint::refresh_stored_mint_info(&mint, info).await?;
         mint.start().await.context("start mint")?;
-        let mut tasks = vec![tokio::spawn(refresh_owed(
+        let mut tasks = vec![tokio::spawn(hashu_mint::melt::run_melt_finalizer(
+            mint.clone(),
+            Some(name.to_string()),
+            self.cfg.ledger.clone(),
+            crate::mint::MELT_FINALIZE_EVERY,
+        ))];
+        tasks.push(tokio::spawn(refresh_owed(
             mint.clone(),
             self.cfg.ledger.clone(),
             name.to_string(),
             pricer.clone(),
             epochs.clone(),
-        ))];
+        )));
         let planner = match (&epochs, &self.cfg.epochs) {
             (Some(e), Some(clock)) => {
                 let (p, t) =

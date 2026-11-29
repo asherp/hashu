@@ -40,6 +40,11 @@ use hashu_mint::capacity::{CapacityBook, MIN_PURCHASE_TIH};
 use hashu_mint::epoch::{EpochConverter, Epochs, METHOD as EPOCH};
 use hashu_mint::lightning::add_lightning_issuance;
 use hashu_mint::melt::{reopen_pending_quotes, HashrateMelter, METHOD as HASHRATE};
+
+/// How often the mint finalizes melts whose redemption has ended, for
+/// wallets that stopped checking them (their inputs stay pending and the
+/// change unsigned until someone does).
+pub(crate) const MELT_FINALIZE_EVERY: Duration = Duration::from_secs(30);
 use hashu_mint::oracle::{esplora, mrr};
 use hashu_mint::payment::{tih_unit, TihIssuer};
 use hashu_mint::phoenixd::{Phoenixd, PhoenixdConfig};
@@ -994,6 +999,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     }
     let supply = Arc::new(crate::supply::SupplyHistory::load(
         args.data_dir.join("supply-history.jsonl"),
+    ));
+    tokio::spawn(hashu_mint::melt::run_melt_finalizer(
+        mint.clone(),
+        None,
+        ledger.clone(),
+        MELT_FINALIZE_EVERY,
     ));
     tokio::spawn(operator::run_owed_refresher(
         mint.clone(),

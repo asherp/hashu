@@ -276,6 +276,48 @@ async fn completed_redemption_returns_no_change() {
     assert_eq!(u64::from(h.wallet.total_balance().await.unwrap()), 0);
 }
 
+/// A wallet that lost track of its redemption never checks the quote
+/// again. The mint finalizes it itself once the redemption ends, so the
+/// inputs are spent (not stuck pending) and the change is signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn mint_finalizes_an_ended_melt_nobody_checks() {
+    use hashu_mint::melt::{finalize_finished_melts, finished_pending_quotes_in};
+    let h = harness(10).await;
+    let (quote_id, rid) = redeem_all(&h, 10).await;
+    let stored = |id: String| {
+        let mint = h.mint.clone();
+        async move {
+            mint.melt_quotes()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|q| q.id.to_string() == id)
+                .unwrap()
+                .state
+        }
+    };
+
+    // Still running: nothing to finalize.
+    let quotes = h.mint.melt_quotes().await.unwrap();
+    assert!(finished_pending_quotes_in(None, &h.ledger, &quotes).is_empty());
+    assert_eq!(finalize_finished_melts(&h.mint, None, &h.ledger).await, 0);
+
+    h.ledger.settle(&rid).unwrap();
+    assert_eq!(stored(quote_id.clone()).await, MeltQuoteState::Pending);
+
+    // Another supplier's mint doesn't claim the operator's redemptions.
+    let quotes = h.mint.melt_quotes().await.unwrap();
+    assert!(finished_pending_quotes_in(Some("alice"), &h.ledger, &quotes).is_empty());
+
+    assert_eq!(finalize_finished_melts(&h.mint, None, &h.ledger).await, 1);
+    assert_eq!(stored(quote_id.clone()).await, MeltQuoteState::Paid);
+    assert_eq!(finalize_finished_melts(&h.mint, None, &h.ledger).await, 0);
+
+    // The wallet comes back later: its change is there.
+    assert_eq!(paid_state(&h, &quote_id).await, MeltQuoteState::Paid);
+    assert_eq!(u64::from(h.wallet.total_balance().await.unwrap()), 9);
+}
+
 /// Serve the buyer checkout against the harness mint, with `orders`.
 async fn serve_checkout(h: &Harness, orders: Arc<OrderBook>) -> String {
     let ledger = h.ledger.clone();
