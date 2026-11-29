@@ -3,6 +3,12 @@
 [![tests](https://github.com/asherp/hashu/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
 [![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fasherp%2Fhashu%2Fbadges%2Fcoverage.json)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
 
+[![hashu-core coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fasherp%2Fhashu%2Fbadges%2Fcoverage-hashu-core.json)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
+[![hashu-mint coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fasherp%2Fhashu%2Fbadges%2Fcoverage-hashu-mint.json)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
+[![hashu-proxy coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fasherp%2Fhashu%2Fbadges%2Fcoverage-hashu-proxy.json)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
+[![hashu-cli coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fasherp%2Fhashu%2Fbadges%2Fcoverage-hashu-cli.json)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
+[![hashu-relay coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fasherp%2Fhashu%2Fbadges%2Fcoverage-hashu-relay.json)](https://github.com/asherp/hashu/actions/workflows/ci.yml?query=branch%3Amain)
+
 A hashrate proxy fused with a Cashu mint. Buyers pay Lightning, receive
 Chaumian hash vouchers: blind-signed tokens denominated in hashes
 (`TiH`, tebihash: 2^40 hashes, exactly 256 difficulty-1 shares), and
@@ -309,9 +315,10 @@ cargo llvm-cov --workspace --all-targets   # line coverage (cargo install cargo-
 
 CI (`.github/workflows/ci.yml`) runs the format check, clippy and the
 whole test suite on every pull request and push to main, plus a coverage
-run. Each push to main writes the line coverage to `coverage.json` on the
-`badges` branch, which the coverage badge above reads; pull requests show
-the per-file coverage table in the job summary.
+run. Each push to main writes the line coverage to `coverage.json`, and
+each crate's to `coverage-<crate>.json`, on the `badges` branch, which the
+coverage badges above read; pull requests show the per-crate and per-file
+coverage tables in the job summary.
 
 The proxy has an integration test (`hashu-proxy/tests/integration.rs`)
 that wires fake-miner ⇄ proxy ⇄ fake-pool over loopback and asserts on
