@@ -575,3 +575,229 @@ mod tests {
         );
     }
 }
+
+/// The clients against a fake MRR API on loopback.
+#[cfg(test)]
+mod http_tests {
+    use super::super::fake_http::{eventually, json, serve};
+    use super::*;
+    use serde_json::json as j;
+
+    fn rig(id: u64, price: f64, online: bool) -> Value {
+        j!({
+            "id": id,
+            "online": online,
+            "status": { "status": "available" },
+            "minhours": "3",
+            "price": { "BTC": { "enabled": true, "price": price.to_string() } },
+            "hashrate": { "advertised": { "hash": "1", "type": "ph" } },
+        })
+    }
+
+    fn page(records: Vec<Value>, total: usize) -> Value {
+        j!({ "success": true, "data": { "records": records, "total": total.to_string() } })
+    }
+
+    #[tokio::test]
+    async fn floor_walks_pages_until_an_eligible_rig() {
+        // Page one is all offline; page two has the floor.
+        let srv = serve(|r| match r.query.get("offset").map(String::as_str) {
+            Some("0") => json(page(
+                vec![rig(1, 0.00001, false), rig(2, 0.00002, false)],
+                4,
+            )),
+            Some("2") => json(page(vec![rig(3, 0.00004, true), rig(4, 0.00003, true)], 4)),
+            _ => (404, "text/plain", "no".into()),
+        })
+        .await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256ab".into());
+        let f = c.fetch_floor().await.unwrap();
+        assert_eq!(f.floor.id, 4);
+        assert_eq!(f.floor.btc_per_ph_day, 0.00003);
+        assert_eq!(f.rigs_seen, 2);
+        assert_eq!(f.total_listed, 4);
+
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 2);
+        let q = &reqs[0].query;
+        assert_eq!(reqs[0].path, "/rig");
+        assert_eq!(q["type"], "sha256ab");
+        assert_eq!(q["orderby"], "price");
+        assert_eq!(q["orderdir"], "asc");
+        assert_eq!(q["hash.type"], "ph");
+        assert_eq!(q["count"], PAGE_SIZE.to_string());
+        assert_eq!(reqs[1].query["offset"], "2");
+    }
+
+    #[tokio::test]
+    async fn floor_stops_at_the_end_of_the_list() {
+        let srv = serve(|_| json(page(vec![rig(1, 0.00001, false)], 1))).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256".into());
+        assert!(matches!(c.fetch_floor().await, Err(MrrError::NoRigs)));
+        assert_eq!(srv.requests().len(), 1);
+
+        // An empty page ends the walk too, whatever the total says.
+        let srv = serve(|_| json(page(vec![], 500))).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256".into());
+        assert!(matches!(c.fetch_floor().await, Err(MrrError::NoRigs)));
+        assert_eq!(srv.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn floor_gives_up_after_max_pages() {
+        let srv = serve(|_| json(page(vec![rig(1, 0.00001, false)], 10_000))).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256".into());
+        assert!(matches!(c.fetch_floor().await, Err(MrrError::NoRigs)));
+        assert_eq!(srv.requests().len(), MAX_PAGES);
+    }
+
+    #[tokio::test]
+    async fn floor_reports_http_api_and_decode_errors() {
+        let srv = serve(|_| (503, "text/plain", "down for maintenance".into())).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256".into());
+        match c.fetch_floor().await {
+            Err(MrrError::Status { status, body }) => {
+                assert_eq!(status.as_u16(), 503);
+                assert_eq!(body, "down for maintenance");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let srv =
+            serve(|_| json(j!({ "success": false, "data": { "message": "bad algo" } }))).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256".into());
+        match c.fetch_floor().await {
+            Err(MrrError::Api(m)) => assert_eq!(m, "bad algo"),
+            other => panic!("{other:?}"),
+        }
+
+        let srv = serve(|_| (200, "application/json", "{not json".into())).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256".into());
+        assert!(matches!(c.fetch_floor().await, Err(MrrError::Http(_))));
+    }
+
+    #[tokio::test]
+    async fn poller_fills_the_oracle_and_survives_errors() {
+        let srv = serve(|_| json(page(vec![rig(7, 0.00005, true)], 1))).await;
+        let o = MrrOracle::new(8, Duration::from_secs(3600));
+        assert!(o.latest().is_none());
+        let h = o.spawn_poller(
+            MrrClient::with_base(srv.base.clone(), "sha256".into()),
+            Duration::from_secs(3600),
+        );
+        assert!(eventually(|| o.latest().is_some()).await);
+        let want = HashpriceSample::from_btc_per_ph_per_day(SystemTime::now(), 0.00005);
+        let got = o.sample_at(SystemTime::now()).unwrap();
+        assert!(
+            (got - want.sats_per_ths).abs() < 1e-9,
+            "{got} vs {}",
+            want.sats_per_ths
+        );
+        h.abort();
+
+        // A failing API leaves the oracle empty, and the poller keeps going.
+        let srv = serve(|_| (500, "text/plain", "x".into())).await;
+        let o = MrrOracle::new(8, Duration::from_secs(3600));
+        let h = o.spawn_poller(
+            MrrClient::with_base(srv.base.clone(), "sha256".into()),
+            Duration::from_millis(20),
+        );
+        assert!(eventually(|| srv.requests().len() >= 2).await);
+        assert!(o.latest().is_none());
+        assert!(!h.is_finished());
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn active_rentals_are_signed_and_parsed() {
+        let srv = serve(|_| {
+            json(j!({ "success": true, "data": { "rentals": [
+                { "id": 11, "rig": { "name": " big rig " }, "end_unix": "2000000000",
+                  "hashrate": { "advertised": { "hash": "200", "type": "th" } } },
+                { "id": "12", "ended": true, "end_unix": 1,
+                  "hashrate": { "advertised": { "hash": "1", "type": "ph" } } },
+            ] } }))
+        })
+        .await;
+        let a = MrrAccount::with_base(
+            srv.base.clone(),
+            "sha256ab".into(),
+            "KEY".into(),
+            "SECRET".into(),
+        );
+        let rentals = a.active_rentals().await.unwrap();
+        assert_eq!(
+            rentals,
+            vec![ActiveRental {
+                id: "11".into(),
+                rig_name: "big rig".into(),
+                ths: 200.0,
+                end_unix: 2_000_000_000.0,
+            }]
+        );
+        let r = &srv.requests()[0];
+        assert_eq!(r.path, "/rental");
+        assert_eq!(r.query["type"], "active");
+        assert_eq!(r.query["algo"], "sha256ab");
+        assert_eq!(r.headers["x-api-key"], "KEY");
+        let nonce: u64 = r.headers["x-api-nonce"].parse().unwrap();
+        assert_eq!(r.headers["x-api-sign"], a.sign(nonce, "/rental"));
+
+        // Each call takes a larger nonce than the last.
+        a.active_rentals().await.unwrap();
+        let n2: u64 = srv.requests()[1].headers["x-api-nonce"].parse().unwrap();
+        assert!(n2 > nonce);
+    }
+
+    #[tokio::test]
+    async fn active_rentals_report_errors() {
+        let srv = serve(|_| (401, "text/html", "<h1>nope</h1>".into())).await;
+        let a = MrrAccount::with_base(srv.base.clone(), "sha256".into(), "k".into(), "s".into());
+        match a.active_rentals().await {
+            Err(MrrError::Status { status, .. }) => assert_eq!(status.as_u16(), 401),
+            other => panic!("{other:?}"),
+        }
+
+        let srv =
+            serve(|_| json(j!({ "success": false, "data": { "message": "Invalid API key" } })))
+                .await;
+        let a = MrrAccount::with_base(srv.base.clone(), "sha256".into(), "k".into(), "s".into());
+        match a.active_rentals().await {
+            Err(MrrError::Api(m)) => assert_eq!(m, "Invalid API key"),
+            other => panic!("{other:?}"),
+        }
+
+        let srv = serve(|_| (200, "application/json", "[".into())).await;
+        let a = MrrAccount::with_base(srv.base.clone(), "sha256".into(), "k".into(), "s".into());
+        assert!(matches!(a.active_rentals().await, Err(MrrError::Http(_))));
+    }
+
+    #[test]
+    fn rentals_with_hours_left_or_bad_hashrate() {
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let r = normalise_rental(&j!({
+            "id": 5, "length_left": "2",
+            "hashrate": { "advertised": { "hash": 1.5, "type": "ph" } },
+        }))
+        .unwrap();
+        assert_eq!(r.ths, 1500.0);
+        assert!((r.end_unix - (now + 7200.0)).abs() < 5.0);
+        // No end at all, zero hashrate, unknown unit: skipped.
+        for bad in [
+            j!({ "id": 1, "hashrate": { "advertised": { "hash": 1, "type": "th" } } }),
+            j!({ "id": 1, "end_unix": 9, "hashrate": { "advertised": { "hash": 0, "type": "th" } } }),
+            j!({ "id": 1, "end_unix": 9, "hashrate": { "advertised": { "hash": 1, "type": "zh" } } }),
+        ] {
+            assert!(normalise_rental(&bad).is_none(), "{bad}");
+        }
+        // A bare list in `data` parses too.
+        let list = parse_rentals(&j!({ "success": true, "data": [
+            { "id": 2, "end_unix": 9, "hashrate": { "advertised": { "hash": 3 } } },
+        ] }))
+        .unwrap();
+        assert_eq!(list[0].ths, 3.0);
+    }
+}
