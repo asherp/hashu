@@ -372,6 +372,22 @@ pub struct RunArgs {
     /// own are in `deploy/terms/service-terms.md`.
     #[arg(long, env = "HASHU_TERMS_FILE")]
     pub terms_file: Option<PathBuf>,
+    /// What kind of entity the seller is, for `{{SELLER_ENTITY}}` in
+    /// `--terms-file`, e.g. `a Delaware limited liability company`.
+    #[arg(long, env = "HASHU_SELLER_ENTITY")]
+    pub seller_entity: Option<String>,
+    /// Whose law governs the terms, for `{{GOVERNING_LAW}}`, e.g.
+    /// `the State of Delaware`.
+    #[arg(long, env = "HASHU_TERMS_GOVERNING_LAW")]
+    pub terms_governing_law: Option<String>,
+    /// Where an in-person arbitration is held, for `{{ARBITRATION_VENUE}}`,
+    /// e.g. `New Castle County, Delaware`.
+    #[arg(long, env = "HASHU_TERMS_ARBITRATION_VENUE")]
+    pub terms_arbitration_venue: Option<String>,
+    /// How to reach the seller about the terms, for `{{CONTACT}}`, e.g. an
+    /// email address or a Nostr npub.
+    #[arg(long, env = "HASHU_TERMS_CONTACT")]
+    pub terms_contact: Option<String>,
 
     // ---- capacity ---------------------------------------------------
     /// MiningRigRentals API key. With `--mrr-api-secret`, the mint reads the
@@ -1014,7 +1030,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .terms_file
         .as_deref()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(crate::terms::load)
+        .map(|p| crate::terms::load(p, &terms_vars(&args)))
         .transpose()?
         .map(Arc::new);
     let checkout = Arc::new(
@@ -1654,6 +1670,20 @@ fn app_url(raw: Option<&str>) -> Result<Option<String>> {
         bail!("--app-url must be an http(s) URL like https://app.example.com (got {raw})");
     }
     Ok(Some(raw.trim_end_matches('/').to_string()))
+}
+
+/// Values for the placeholders a `--terms-file` may use.
+fn terms_vars(args: &RunArgs) -> crate::terms::Vars {
+    [
+        ("SELLER_NAME", &args.seller_name),
+        ("SELLER_ENTITY", &args.seller_entity),
+        ("GOVERNING_LAW", &args.terms_governing_law),
+        ("ARBITRATION_VENUE", &args.terms_arbitration_venue),
+        ("CONTACT", &args.terms_contact),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.clone().map(|v| (k, v)))
+    .collect()
 }
 
 /// `--seller-name`, `--terms-url` and `--terms-file`: the seller shown at

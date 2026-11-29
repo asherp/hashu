@@ -6,7 +6,13 @@
 //! It is read and rendered once at startup, so a missing or unreadable file
 //! fails fast instead of serving a broken page. Raw HTML in the file is
 //! shown as text, never passed through.
+//!
+//! The file may name the operator through placeholders such as
+//! `{{SELLER_NAME}}`, filled from the settings in [`PLACEHOLDERS`]. A
+//! placeholder whose setting is unset, or one the mint doesn't know, fails
+//! startup: nothing defaults to anyone's name or courts.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,8 +24,30 @@ use pulldown_cmark::{html, Event, Options, Parser};
 /// Where the terms are served on the mint's host.
 pub const PATH: &str = "/terms/";
 
-/// `--terms-file` read and rendered as a full HTML page.
-pub fn load(path: &Path) -> Result<String> {
+/// Placeholders a terms file may use, with the flag and env var that
+/// fill each.
+pub const PLACEHOLDERS: &[(&str, &str, &str)] = &[
+    ("SELLER_NAME", "--seller-name", "HASHU_SELLER_NAME"),
+    ("SELLER_ENTITY", "--seller-entity", "HASHU_SELLER_ENTITY"),
+    (
+        "GOVERNING_LAW",
+        "--terms-governing-law",
+        "HASHU_TERMS_GOVERNING_LAW",
+    ),
+    (
+        "ARBITRATION_VENUE",
+        "--terms-arbitration-venue",
+        "HASHU_TERMS_ARBITRATION_VENUE",
+    ),
+    ("CONTACT", "--terms-contact", "HASHU_TERMS_CONTACT"),
+];
+
+/// Values for [`PLACEHOLDERS`], by placeholder name. Empty values count
+/// as unset.
+pub type Vars = BTreeMap<&'static str, String>;
+
+/// `--terms-file` read, filled in, and rendered as a full HTML page.
+pub fn load(path: &Path, vars: &Vars) -> Result<String> {
     let md = std::fs::read_to_string(path)
         .with_context(|| format!("read --terms-file {}", path.display()))?;
     anyhow::ensure!(
@@ -27,7 +55,49 @@ pub fn load(path: &Path) -> Result<String> {
         "--terms-file {} is empty",
         path.display()
     );
+    let md = fill(&md, vars).with_context(|| format!("--terms-file {}", path.display()))?;
     Ok(render(&md))
+}
+
+/// Replace each `{{NAME}}` in `md` with its value, Markdown-escaped so a
+/// name shows as written. Fails on an unknown placeholder or an unset one.
+pub fn fill(md: &str, vars: &Vars) -> Result<String> {
+    let mut out = String::with_capacity(md.len());
+    let mut rest = md;
+    while let Some(i) = rest.find("{{") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let Some(j) = after.find("}}") else {
+            anyhow::bail!("unclosed {{{{ in the terms");
+        };
+        let name = after[..j].trim();
+        let Some((key, flag, env)) = PLACEHOLDERS.iter().find(|(k, ..)| *k == name) else {
+            let known: Vec<_> = PLACEHOLDERS.iter().map(|(k, ..)| *k).collect();
+            anyhow::bail!(
+                "unknown placeholder {{{{{name}}}}} in the terms (known: {})",
+                known.join(", ")
+            );
+        };
+        let value = vars.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
+        let Some(value) = value else {
+            anyhow::bail!("the terms use {{{{{name}}}}}: set {flag} ({env})");
+        };
+        out.push_str(&escape_md(value));
+        rest = &after[j + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn escape_md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\`*_[]<>#|~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Markdown terms as a page in the checkout's style.
@@ -121,18 +191,60 @@ mod tests {
         assert!(page.contains("&lt;script&gt;"));
     }
 
+    fn example_vars() -> Vars {
+        Vars::from([
+            ("SELLER_NAME", "Example Mining, LLC".to_string()),
+            (
+                "SELLER_ENTITY",
+                "a Delaware limited liability company".to_string(),
+            ),
+            ("GOVERNING_LAW", "the State of Delaware".to_string()),
+            (
+                "ARBITRATION_VENUE",
+                "New Castle County, Delaware".to_string(),
+            ),
+            ("CONTACT", "terms@example.com".to_string()),
+        ])
+    }
+
     #[test]
     fn shipped_terms_render() {
         let md = include_str!("../../deploy/terms/service-terms.md");
-        let page = render(md);
+        let page = render(&fill(md, &example_vars()).unwrap());
         assert!(page.contains("<title>Hashu Hashrate Service and Supplier Terms</title>"));
-        assert!(page.contains("Pembroke Creative, LLC"));
+        assert!(page.contains("Example Mining, LLC, a Delaware limited liability company"));
+        assert!(page.contains("the laws of the State of Delaware"));
+        assert!(page.contains("New Castle County, Delaware"));
+        assert!(!page.contains("{{"));
+        assert!(!page.contains("Pembroke"));
+        assert!(!page.contains("Texas"));
+    }
+
+    #[test]
+    fn placeholders_fail_fast() {
+        let vars = example_vars();
+        assert_eq!(
+            fill("By {{ SELLER_NAME }}.", &vars).unwrap(),
+            "By Example Mining, LLC."
+        );
+        // Unset or empty: names the setting.
+        let err = fill("{{CONTACT}}", &Vars::new()).unwrap_err().to_string();
+        assert!(err.contains("HASHU_TERMS_CONTACT"), "{err}");
+        let blank = Vars::from([("CONTACT", "  ".to_string())]);
+        assert!(fill("{{CONTACT}}", &blank).is_err());
+        // Unknown or unclosed.
+        assert!(fill("{{NOPE}}", &vars).is_err());
+        assert!(fill("{{SELLER_NAME", &vars).is_err());
+        // Values are shown as written, not as Markdown or HTML.
+        let odd = Vars::from([("SELLER_NAME", "*Bold* <b>x</b>".to_string())]);
+        let page = render(&fill("Hi {{SELLER_NAME}}", &odd).unwrap());
+        assert!(page.contains("*Bold* &lt;b&gt;x&lt;/b&gt;"), "{page}");
     }
 
     #[test]
     fn empty_or_missing_file_fails() {
-        assert!(load(Path::new("/nonexistent/terms.md")).is_err());
+        assert!(load(Path::new("/nonexistent/terms.md"), &Vars::new()).is_err());
         let f = tempfile::NamedTempFile::new().unwrap();
-        assert!(load(f.path()).is_err());
+        assert!(load(f.path(), &Vars::new()).is_err());
     }
 }

@@ -4,7 +4,7 @@
 
 ## 1. Who we are and what these terms cover
 
-These terms are an agreement between you and Pembroke Creative, LLC, a Texas limited liability company ("Hashu", "we", "us"). By buying, holding, redeeming, or supplying hashrate vouchers, or by using our sites, you agree to them. If you do not agree, do not use the service.
+These terms are an agreement between you and {{SELLER_NAME}}, {{SELLER_ENTITY}} ("Hashu", "we", "us"). By buying, holding, redeeming, or supplying hashrate vouchers, or by using our sites, you agree to them. If you do not agree, do not use the service.
 
 They cover:
 
@@ -15,7 +15,7 @@ They cover:
 
 **Mine and mint.** Our apps and pages may call a mint a "mine". In these terms the two words mean the same thing: "mine" and "mint" both refer to the service that sells, issues, and redeems hashrate vouchers, such as the Hashu mint or a supplier mint. We use "mint" only as a technical term from the Cashu protocol. It does not mean that vouchers are money, or that they are backed by or redeemable for any monetary unit (section 2).
 
-**Who the seller is.** Each mint is the seller and issuer of its own vouchers: Pembroke Creative, LLC for the Hashu mint, and the supplier for a supplier mint (section 5). The checkout page names the seller of the mint you are buying from, and these terms apply to that sale. The hashu.me wallet is software, not a seller, and has its own terms of use.
+**Who the seller is.** Each mint is the seller and issuer of its own vouchers: {{SELLER_NAME}} for the Hashu mint, and the supplier for a supplier mint (section 5). The checkout page names the seller of the mint you are buying from, and these terms apply to that sale. The hashu.me wallet is software, not a seller, and has its own terms of use.
 
 The Hashu software is open source. Running your own copy is governed by its license, not by these terms. Anyone who runs their own mint is the operator of that mint, and we have no role in it.
 
@@ -165,6 +165,6 @@ These steps do not apply where we must stop at once because of a court or regula
 
 **Entire agreement and severability.** These terms and any policies they link to are the whole agreement between you and us. If a court finds part of them unenforceable, the rest still applies.
 
-**Governing law and disputes.** These terms are governed by the laws of the State of Texas, without regard to its conflict-of-law rules. Before filing anything, contact us and we will try to resolve it within 30 days. Any dispute not resolved that way goes to binding individual arbitration under the American Arbitration Association's Consumer Arbitration Rules, held online or by phone where possible, or else in [COUNTY] County, Texas. You and we each waive the right to a jury trial and to bring or join a class or representative action. Either side may instead bring an individual claim in small-claims court. You may opt out of arbitration by emailing us within 30 days of first accepting these terms.
+**Governing law and disputes.** These terms are governed by the laws of {{GOVERNING_LAW}}, without regard to its conflict-of-law rules. Before filing anything, contact us and we will try to resolve it within 30 days. Any dispute not resolved that way goes to binding individual arbitration under the American Arbitration Association's Consumer Arbitration Rules, held online or by phone where possible, or else in {{ARBITRATION_VENUE}}. You and we each waive the right to a jury trial and to bring or join a class or representative action. Either side may instead bring an individual claim in small-claims court. You may opt out of arbitration by emailing us within 30 days of first accepting these terms.
 
-**Contact.** [EMAIL or Nostr npub].
+**Contact.** {{CONTACT}}.
