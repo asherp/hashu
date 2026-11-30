@@ -8,7 +8,10 @@
 #             `badges` branch. Only pushes to main update it; the coverage
 #             job creates the branch on its first run on main.
 #
-# Pull requests get the per-crate coverage table in the job summary.
+# Pull requests get the per-crate coverage table in the job summary, and
+# fail when total line coverage drops below main's (the value the last
+# main run saved on the `badges` branch), less COVERAGE_TOLERANCE points
+# for run-to-run noise.
 
 name: ci
 
@@ -27,6 +30,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Percentage points a PR's line coverage may sit below main's.
+  COVERAGE_TOLERANCE: "0.1"
   RUST_BACKTRACE: 1
 
 jobs:
@@ -133,6 +138,28 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Coverage must not drop below main's
+        if: github.event_name == 'pull_request'
+        run: |
+          pr=$(jq -r '.data[0].totals.lines.percent' coverage-summary.json)
+          if ! git fetch -q --depth=1 origin badges 2>/dev/null; then
+            echo "No badges branch yet: nothing to compare against."
+            exit 0
+          fi
+          # coverage-total.txt is the unrounded figure; older runs only
+          # wrote the badge, rounded to one decimal.
+          main=$(git show FETCH_HEAD:coverage-total.txt 2>/dev/null \
+            || git show FETCH_HEAD:coverage.json | jq -r '.message | rtrimstr("%")')
+          verdict=$(awk -v pr="$pr" -v main="$main" -v tol="$COVERAGE_TOLERANCE" \
+            'BEGIN { print (pr + tol < main) ? "drop" : "ok" }')
+          line=$(printf 'Line coverage %.2f%% vs main %.2f%% (tolerance %s points).' "$pr" "$main" "$COVERAGE_TOLERANCE")
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$verdict" = drop ]; then
+            echo "::error::$line This PR lowers test coverage: add tests for the code it changes."
+            exit 1
+          fi
+
       - name: Publish coverage badges
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
@@ -148,6 +175,8 @@ jobs:
           }
           pct=$(cat coverage-pct.txt)
           badge coverage.json coverage "$pct"
+          # Unrounded, for the pull request check above.
+          jq -r '.data[0].totals.lines.percent' coverage-summary.json > "$dir/coverage-total.txt"
           # coverage-hashu-core.json etc., labelled "core", "mint", ...
           while read -r crate p; do
             badge "coverage-$crate.json" "${crate#hashu-}" "$p"

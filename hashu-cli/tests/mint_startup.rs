@@ -314,6 +314,21 @@ fn bad_rail_settings_are_refused() {
     refuses(&args, "no public Esplora for regtest");
 }
 
+/// The on-chain rail's default light client asks Esplora for a starting
+/// block unless one is given; with Esplora unreachable the mint refuses.
+#[test]
+fn the_light_client_needs_a_starting_block() {
+    refuses_plus(
+        &[
+            "--onchain-xpub",
+            ZPUB,
+            "--onchain-esplora",
+            "http://127.0.0.1:9",
+        ],
+        "light client starting block",
+    );
+}
+
 /// Every optional rail on at once, each pointed at a loopback address
 /// nothing answers on: the mint still starts, lists each rail, and stops
 /// cleanly. With `HASHU_TEST_OPS_DB` set (CI) it also saves the dashboard
@@ -345,6 +360,10 @@ fn all_rails_start_without_their_backends() {
         ZPUB,
         "--onchain-esplora",
         "http://127.0.0.1:9",
+        // The light client (the default) needs a starting block first;
+        // see `the_light_client_needs_a_starting_block`.
+        "--onchain-backend",
+        "esplora",
         "--onchain-min-sats",
         "1000",
         "--suppliers-file",
