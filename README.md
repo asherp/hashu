@@ -318,7 +318,10 @@ whole test suite on every pull request and push to main, plus a coverage
 run. Each push to main writes the line coverage to `coverage.json`, and
 each crate's to `coverage-<crate>.json`, on the `badges` branch, which the
 coverage badges above read; pull requests show the per-crate and per-file
-coverage tables in the job summary.
+coverage tables in the job summary. CI also starts a Postgres for the ops
+database tests; to run them locally, point `HASHU_TEST_OPS_DB` at a
+server (`postgres://user:pw@host:5432/postgres`, each test makes its own
+database). Without it they are skipped.
 
 The proxy has an integration test (`hashu-proxy/tests/integration.rs`)
 that wires fake-miner ⇄ proxy ⇄ fake-pool over loopback and asserts on
