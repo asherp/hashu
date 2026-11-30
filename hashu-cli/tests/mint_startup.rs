@@ -271,3 +271,133 @@ fn good_settings_serve_the_mint_and_control_api() {
     assert!(dir.path().join("mint.sqlite").exists());
     assert!(dir.path().join("redemptions.jsonl").exists());
 }
+
+const ZPUB: &str = "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs";
+const DEPOSIT: &str = "0x1111111111111111111111111111111111111111";
+
+fn good_plus(extra: &[&str]) -> Vec<String> {
+    GOOD.iter().chain(extra).map(|s| s.to_string()).collect()
+}
+
+fn refuses_plus(extra: &[&str], needle: &str) {
+    let args = good_plus(extra);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    refuses(&args, needle);
+}
+
+#[test]
+fn bad_rail_settings_are_refused() {
+    // A stablecoin rail with nothing to price it in dollars.
+    refuses_plus(
+        &[
+            "--usdt-deposit",
+            DEPOSIT,
+            "--usdt-rpc",
+            "http://127.0.0.1:9",
+        ],
+        "need a price",
+    );
+    refuses_plus(
+        &["--usdt-deposit", DEPOSIT, "--usdt-per-pih=0"],
+        "--usdt-per-pih must be at least",
+    );
+    refuses_plus(
+        &["--usdc-deposit", "not-an-address", "--usdt-per-pih", "1"],
+        "USDC rail",
+    );
+    refuses_plus(&["--onchain-xpub", "xpub-nope"], "on-chain xpub");
+    // A market price on a network without a public Esplora.
+    let mut args: Vec<&str> = GOOD.to_vec();
+    args[3] = "esplora";
+    args.truncate(4);
+    args.extend(["--lightning", "fake", "--network", "regtest"]);
+    refuses(&args, "no public Esplora for regtest");
+}
+
+/// Every optional rail on at once, each pointed at a loopback address
+/// nothing answers on: the mint still starts, lists each rail, and stops
+/// cleanly. With `HASHU_TEST_OPS_DB` set (CI) it also saves the dashboard
+/// feed there.
+#[test]
+fn all_rails_start_without_their_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    let listen = free_addr();
+    let control = free_addr();
+    let suppliers = dir.path().join("suppliers.json");
+    std::fs::write(&suppliers, "{}").unwrap();
+    let suppliers = suppliers.to_str().unwrap().to_string();
+    let ops_db = std::env::var("HASHU_TEST_OPS_DB").unwrap_or_default();
+    let mut args = good_plus(&[
+        "--epochs",
+        "--epoch-esplora",
+        "http://127.0.0.1:9",
+        "--usdt-deposit",
+        DEPOSIT,
+        "--usdt-rpc",
+        "http://127.0.0.1:9",
+        "--usdc-deposit",
+        DEPOSIT,
+        "--usdc-rpc",
+        "http://127.0.0.1:9",
+        "--usdt-per-pih",
+        "0.5",
+        "--onchain-xpub",
+        ZPUB,
+        "--onchain-esplora",
+        "http://127.0.0.1:9",
+        "--onchain-min-sats",
+        "1000",
+        "--suppliers-file",
+        &suppliers,
+        "--listen",
+        &listen,
+        "--control-bind",
+        &control,
+    ]);
+    if !ops_db.is_empty() {
+        args.extend(["--ops-database-url".to_string(), ops_db]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = mint_run(dir.path(), &args).spawn().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let op = loop {
+        if let Some(body) = get(&format!("http://{control}/api/operator")) {
+            break body;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "mint exited ({status}) before serving:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "control API never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let info = get(&format!("http://{listen}/v1/info")).expect("mint API");
+    for method in ["usdt", "usdc", "onchain", "epoch"] {
+        assert!(
+            info.contains(&format!("\"{method}\"")),
+            "{method} missing: {info}"
+        );
+    }
+    assert!(op.contains("\"mint\""), "{op}");
+
+    let out = terminate(&mut child);
+    assert!(
+        out.status.success(),
+        "mint did not stop cleanly ({}):\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The on-chain rail keeps its orders beside the database.
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("onchain")),
+        "no on-chain state file"
+    );
+}
