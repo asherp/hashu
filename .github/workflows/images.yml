@@ -12,12 +12,19 @@
 # Pushes to main publish :latest and :sha-<short>. Pull requests only build
 # (nothing is pushed), as a check that the images still build.
 #
-# A merge in asherp/hashu.me doesn't trigger this: run the workflow by hand
-# (Actions > images > Run workflow) to ship a new wallet build. Only the
-# caddy image is rebuilt then: hashu, hashu-mdk, hashu-relay and
-# hashu-phoenixd are rebuilt only when their own sources change (see
-# `only_if_changed`), so `compose pull` leaves those containers running.
-# Tick "Rebuild every image" on a manual run to rebuild them all anyway.
+# A merge to asherp/hashu.me main starts this workflow with wallet_only
+# (hashu.me's .github/workflows/deploy-app.yml, which needs a token secret
+# there). A wallet_only run builds and publishes just hashu-caddy (the
+# wallet and the operator app are baked into it). The server's next
+# `docker compose pull` then sees a new caddy image only, so
+# `docker compose up -d` recreates caddy and leaves the mint, relay,
+# phoenixd and database running.
+#
+# A manual run (Actions > images > Run workflow) builds as a push does:
+# hashu, hashu-mdk, hashu-relay and hashu-phoenixd are rebuilt only when
+# their own sources change (see `only_if_changed`), so `compose pull`
+# leaves those containers running. Tick "Rebuild every image" to rebuild
+# them all anyway.
 
 name: images
 
@@ -43,18 +50,27 @@ on:
         description: Rebuild every image, even ones whose sources are unchanged
         type: boolean
         default: false
+      wallet_only:
+        description: Build only the caddy image (wallet and operator app)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write
 
+# Wallet-only runs get their own group, so a wallet merge doesn't cancel a
+# hashu build in progress (or the other way around).
 concurrency:
-  group: images-${{ github.ref }}
+  group: images-${{ github.ref }}${{ inputs.wallet_only && '-wallet' || '' }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # A wallet_only run skips every step of every image but hashu-caddy.
+      SKIP_IMAGE: ${{ inputs.wallet_only && matrix.name != 'hashu-caddy' }}
     strategy:
       fail-fast: false
       matrix:
@@ -93,17 +109,20 @@ jobs:
             only_if_changed: deploy/phoenixd
     steps:
       - uses: actions/checkout@v4
+        if: env.SKIP_IMAGE != 'true'
 
       - uses: docker/setup-buildx-action@v3
+        if: env.SKIP_IMAGE != 'true'
 
       # The wallet's current commit, so the caddy image's wallet layer is
       # rebuilt exactly when asherp/hashu.me main moves.
       - name: Resolve hashu.me commit
         id: app
+        if: env.SKIP_IMAGE != 'true'
         run: echo "ref=$(git ls-remote https://github.com/asherp/hashu.me.git refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: env.SKIP_IMAGE != 'true' && github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -119,7 +138,7 @@ jobs:
       # image and moves the tree- tag to it.
       - name: Check for an unchanged image
         id: tree
-        if: matrix.only_if_changed
+        if: env.SKIP_IMAGE != 'true' && matrix.only_if_changed
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
           PATHS: ${{ matrix.only_if_changed }}
@@ -141,14 +160,14 @@ jobs:
           fi
 
       - name: Tag the unchanged image with this commit
-        if: steps.tree.outputs.skip == 'true' && github.event_name != 'pull_request'
+        if: env.SKIP_IMAGE != 'true' && steps.tree.outputs.skip == 'true' && github.event_name != 'pull_request'
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
           TREE_TAG: ${{ steps.tree.outputs.tag }}
         run: docker buildx imagetools create -t "$IMAGE:sha-${GITHUB_SHA::7}" "$IMAGE:$TREE_TAG"
 
       - id: meta
-        if: steps.tree.outputs.skip != 'true'
+        if: env.SKIP_IMAGE != 'true' && steps.tree.outputs.skip != 'true'
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
@@ -160,7 +179,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
       - uses: docker/build-push-action@v6
-        if: steps.tree.outputs.skip != 'true'
+        if: env.SKIP_IMAGE != 'true' && steps.tree.outputs.skip != 'true'
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}

@@ -547,6 +547,22 @@ git pull && docker compose pull && docker compose up -d
 git pull && docker compose up -d --build
 ```
 
+### Wallet merges
+
+The hashu.me wallet (and the operator app) are baked into the caddy image.
+A merge to asherp/hashu.me main starts this repo's `images` workflow with
+`wallet_only` (hashu.me's `deploy-app.yml`, which needs a
+`HASHU_DEPLOY_TOKEN` secret there: a fine-grained token with access to
+asherp/hashu only and "Actions: Read and write"). That run publishes a new
+`hashu-caddy:latest` and nothing else, so the next pull on the server
+recreates only caddy:
+
+```bash
+docker compose pull caddy && docker compose up -d --no-deps caddy
+```
+
+HTTPS drops for the second or two caddy takes to restart; Stratum doesn't.
+
 Caveats for the demo:
 
 - Open redemptions are journaled in the `hashu_data` volume
