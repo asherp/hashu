@@ -14,13 +14,11 @@
 #
 # A merge to asherp/hashu.me main starts this workflow with wallet_only
 # (hashu.me's .github/workflows/deploy-app.yml, which needs a token secret
-# there). A wallet_only run builds just hashu-caddy (the wallet and the
-# operator app are baked into it) and then, in the deploy-wallet job,
-# SSHes to the server, where a forced-command key runs
-# deploy/deploy-wallet.sh: it pulls and recreates the caddy container only.
-# The mint, relay, phoenixd and database keep running. See deploy/README.md
-# ("Deploying wallet merges automatically") for the secrets and the
-# server's authorized_keys line.
+# there). A wallet_only run builds and publishes just hashu-caddy (the
+# wallet and the operator app are baked into it). The server's next
+# `docker compose pull` then sees a new caddy image only, so
+# `docker compose up -d` recreates caddy and leaves the mint, relay,
+# phoenixd and database running.
 #
 # A manual run (Actions > images > Run workflow) builds as a push does:
 # hashu, hashu-mdk, hashu-relay and hashu-phoenixd are rebuilt only when
@@ -53,7 +51,7 @@ on:
         type: boolean
         default: false
       wallet_only:
-        description: Build only the caddy image (wallet) and redeploy only the caddy container
+        description: Build only the caddy image (wallet and operator app)
         type: boolean
         default: false
 
@@ -193,36 +191,3 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           build-args: |
             HASHU_APP_REF=${{ steps.app.outputs.ref || 'main' }}
-
-  # Recreate only the caddy container on the server with the image just
-  # pushed. The key in DEPLOY_SSH_KEY is pinned on the server to
-  # deploy/deploy-wallet.sh (command= in authorized_keys), so whatever this
-  # job sends, that script is all it can run.
-  deploy-wallet:
-    needs: build
-    if: inputs.wallet_only
-    runs-on: ubuntu-latest
-    concurrency:
-      group: deploy-wallet
-      cancel-in-progress: false
-    steps:
-      - name: Recreate the caddy container
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          for v in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
-            if [ -z "${!v}" ]; then
-              echo "::error::set the $v secret (deploy/README.md, \"Deploying wallet merges automatically\")"
-              exit 1
-            fi
-          done
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy
-          chmod 600 ~/.ssh/deploy
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          ssh -i ~/.ssh/deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            -o IdentitiesOnly=yes "$DEPLOY_USER@$DEPLOY_HOST" deploy-wallet

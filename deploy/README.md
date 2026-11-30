@@ -547,41 +547,21 @@ git pull && docker compose pull && docker compose up -d
 git pull && docker compose up -d --build
 ```
 
-### Deploying wallet merges automatically
+### Wallet merges
 
 The hashu.me wallet (and the operator app) are baked into the caddy image.
-A merge to asherp/hashu.me main can ship itself: hashu.me's
-`deploy-app.yml` starts this repo's `images` workflow with `wallet_only`,
-which builds only `hashu-caddy` and then SSHes here to run
-[`deploy-wallet.sh`](deploy-wallet.sh). That pulls the new caddy image and
-recreates only the caddy container (`docker compose up -d --no-deps
-caddy`); hashu, the relay, phoenixd and the database keep running. HTTPS
-drops for the second or two caddy takes to restart; Stratum doesn't.
+A merge to asherp/hashu.me main starts this repo's `images` workflow with
+`wallet_only` (hashu.me's `deploy-app.yml`, which needs a
+`HASHU_DEPLOY_TOKEN` secret there: a fine-grained token with access to
+asherp/hashu only and "Actions: Read and write"). That run publishes a new
+`hashu-caddy:latest` and nothing else, so the next pull on the server
+recreates only caddy:
 
-Setup, once:
+```bash
+docker compose pull caddy && docker compose up -d --no-deps caddy
+```
 
-1. On the server, in this `deploy` directory, make a key that can only run
-   the script:
-
-   ```bash
-   ssh-keygen -t ed25519 -N '' -C hashu-wallet-deploy -f /root/wallet-deploy
-   echo "command=\"$PWD/deploy-wallet.sh\",restrict $(cat /root/wallet-deploy.pub)" >> ~/.ssh/authorized_keys
-   ```
-
-   `restrict` turns off port, agent and X11 forwarding and the TTY;
-   `command=` runs the script whatever the client asks for.
-2. In asherp/hashu, Settings > Secrets and variables > Actions, add:
-   `DEPLOY_HOST` (the server's address), `DEPLOY_USER` (`root` here),
-   `DEPLOY_SSH_KEY` (the contents of `/root/wallet-deploy`, then delete that
-   file from the server) and `DEPLOY_KNOWN_HOSTS` (the output of
-   `ssh-keyscan -t ed25519 <host>`, run from another machine, checked
-   against `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server).
-3. In asherp/hashu.me, add `HASHU_DEPLOY_TOKEN`: a fine-grained personal
-   access token with access to asherp/hashu only and the "Actions: Read
-   and write" permission (it can start workflows, nothing else).
-
-To turn it off, delete the authorized_keys line (or the hashu.me secret).
-`git pull` on the server picks up changes to `deploy-wallet.sh`.
+HTTPS drops for the second or two caddy takes to restart; Stratum doesn't.
 
 Caveats for the demo:
 
