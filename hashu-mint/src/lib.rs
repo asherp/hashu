@@ -5,6 +5,7 @@
 
 pub mod attestation;
 pub mod capacity;
+pub mod cbf;
 pub mod discovery;
 pub mod epoch;
 pub mod heat;

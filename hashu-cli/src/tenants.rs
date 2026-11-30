@@ -436,7 +436,8 @@ impl Tenants {
                 &self.cfg.onchain,
                 Arc::new(hashu_mint::onchain::MsatToSats(pricer.clone())),
                 &dir,
-            )?;
+            )
+            .await?;
             builder
                 .add_payment_processor(
                     tih_unit(),

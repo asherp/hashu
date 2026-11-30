@@ -264,21 +264,52 @@ their dashboard, never on the waitlist).
   `address`, `amount_sats`, `amount_btc`, `amount_tih`, `confirmations`,
   `network`, `expiry` (no `amount` key, which cdk would collide with).
   Quotes under `HASHU_ONCHAIN_MIN_SATS` (default 10,000) are refused.
-- **Payment.** Esplora reports what each open address received. Outputs
+- **Detection** (`hashu-mint/src/cbf.rs`, default `HASHU_ONCHAIN_BACKEND=cbf`).
+  A BIP-157/158 light client (the `bip157` crate, kyoto) per network,
+  shared by the operator's and suppliers' rails. It downloads headers and
+  compact filters, tests each filter against the watched scripts locally
+  and fetches a block only on a match, so no peer or server learns which
+  addresses are ours. Confirmations come from proof of work; the mempool
+  is never watched (no 0-conf). An address is watched before its quote is
+  returned; addresses of quotes loaded after a restart trigger a rescan of
+  this run's blocks. Saved state (`onchain-cbf-<network>.json`): the last
+  ten headers (reorg detection across restarts) and payments found. Reorgs
+  drop hits in removed blocks. First run starts at `HASHU_ONCHAIN_CHECKPOINT`
+  or at the start of the current difficulty epoch (the mine sells nothing
+  older, so no order predates it; at most 2,016 filters to scan; Esplora
+  is asked only for the tip and that block's hash). Peers still
+  see our IP and which blocks we fetch: pin peers and/or use a SOCKS5 proxy.
+  `esplora` keeps the per-address Esplora lookups.
+- **Only payments after the order count.** Each quote records the chain
+  tip it opened at, and only outputs in later blocks pay it. An older
+  payment to the same address (a lost state file, the xpub used before)
+  can never settle a new order. No quote opens until the source knows the
+  tip (the light client has synced).
+- **Payment.** The source reports what each open address received. Outputs
   `confirmations` deep (default 1) and summing to at least the quote
   settle it for the quoted TiH. Several payments sum; overpayment issues
   the quoted TiH and is logged for a manual refund; underpayment waits.
-- **Gap limit.** At most `HASHU_ONCHAIN_MAX_OPEN` (default 20, BIP-44's gap
-  limit) quotes wait with an unused address. An unpaid quote past expiry
-  plus a 24 h grace with nothing ever sent releases its index, and new
-  quotes take the lowest free index, so the unused run never exceeds the
-  cap and a wallet with default settings sees every payment.
+- **No address reuse, and the gap limit.** An address is never handed out
+  twice, even if its order was never paid: the first buyer could otherwise
+  watch it and see the next buyer's payment (amount, time, inputs). At
+  most `HASHU_ONCHAIN_MAX_OPEN` (default 20) quotes wait unpaid at once,
+  and an unpaid quote is dropped after expiry plus a 24 h grace. Abandoned
+  orders leave gaps; when the longest run of unused addresses reaches 20
+  (BIP-44's gap limit) the mine logs a warning to raise the operator
+  wallet's gap limit. The mine itself still credits every payment.
+- **Epoch branches** (opt-in, `HASHU_ONCHAIN_EPOCH_BRANCHES=true`). Orders
+  opened in difficulty epoch N (tip height / 2016) derive `<xpub>/N/i`, so
+  nothing on branch N predates height N × 2016: a wallet restoring it scans
+  from there, and each epoch's sales land on their own branch. The gap cap
+  holds per branch. Stock wallets scan only `/0` and `/1`, so the operator
+  imports `wpkh(<xpub>/N/*)` per epoch. Epochs 0 and 1 (young regtest
+  chains) are refused because they are the receive and change chains.
 - **Closed loop.** Outgoing payment calls are refused: no sats payout.
 - **Stock Cashu wallets.** They see an `onchain` NUT-04 method they don't
   speak and ignore it, as with `usdt`/`usdc`; the mine's checkout page
   pays it. Vouchers issued are ordinary `tih` proofs.
 - **State.** `<data-dir>/onchain-<key id>-quotes.json`, one file per xpub,
-  holds the next index, released indexes and open/settled quotes.
+  holds the next index, abandoned indexes and open/settled quotes.
 
 ### 4.6 Pool routing controller
 
