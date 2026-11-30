@@ -275,6 +275,9 @@ async fn buy(wallet: &Wallet, tih: u64) -> cdk::nuts::Proofs {
         .await
         .unwrap();
     for _ in 0..50 {
+        // Check first, as the checkout page does: the fake node can report
+        // the payment before the mint has stored the quote.
+        let _ = wallet.check_mint_quote_status(&quote.id).await;
         if let Ok(p) = wallet.mint(&quote.id, SplitTarget::default(), None).await {
             return p;
         }

@@ -140,6 +140,10 @@ async fn harness(tih: u64) -> Harness {
     // parallel on a CI runner can take well over the usual few hundred ms.
     let mut minted = None;
     for _ in 0..300 {
+        // Ask the mint to check the node first, as the checkout page does:
+        // the fake node can report the payment before the mint has stored
+        // the quote, and then only a check finds it.
+        let _ = wallet.check_mint_quote_status(&quote.id).await;
         if let Ok(p) = wallet.mint(&quote.id, SplitTarget::default(), None).await {
             minted = Some(p);
             break;
