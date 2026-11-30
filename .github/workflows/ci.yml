@@ -33,6 +33,19 @@ jobs:
   test:
     name: test + clippy
     runs-on: ubuntu-latest
+    # The ops-database tests (hashu-cli telemetry) run against this; they
+    # skip themselves when HASHU_TEST_OPS_DB is unset, as on a laptop.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      HASHU_TEST_OPS_DB: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
 
@@ -58,6 +71,19 @@ jobs:
 
   coverage:
     runs-on: ubuntu-latest
+    # The ops-database tests (hashu-cli telemetry) run against this; they
+    # skip themselves when HASHU_TEST_OPS_DB is unset, as on a laptop.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      HASHU_TEST_OPS_DB: postgres://postgres:postgres@localhost:5432/postgres
     permissions:
       contents: write # pushes coverage.json to the badges branch (main only)
     steps:

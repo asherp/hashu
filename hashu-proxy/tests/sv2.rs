@@ -29,9 +29,10 @@ use stratum_core::binary_sv2::{
     U256Owned,
 };
 use stratum_core::codec_sv2::MessageFrame;
-use stratum_core::common_messages_sv2::SetupConnectionSuccessOwned;
+use stratum_core::common_messages_sv2::{SetupConnectionErrorOwned, SetupConnectionSuccessOwned};
 use stratum_core::mining_sv2::{
-    NewExtendedMiningJobOwned, OpenExtendedMiningChannelSuccessOwned, SetNewPrevHashOwned,
+    CloseChannelOwned, NewExtendedMiningJobOwned, OpenExtendedMiningChannelSuccessOwned,
+    OpenMiningChannelErrorOwned, SetExtranoncePrefixOwned, SetNewPrevHashOwned, SetTargetOwned,
     SubmitSharesErrorOwned, SubmitSharesExtendedOwned, SubmitSharesSuccessOwned,
 };
 use stratum_core::parsers_sv2::{
@@ -485,4 +486,373 @@ async fn redemption_switches_live_miner_to_sv2_pool() {
         assert!(tokio::time::Instant::now() < deadline, "share not credited");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Write SV1 lines to a dialed SV2 leg.
+async fn sv1(w: &mut (impl tokio::io::AsyncWrite + Unpin), lines: &[Value]) {
+    for l in lines {
+        w.write_all(format!("{l}\n").as_bytes()).await.unwrap();
+    }
+}
+
+/// Dial the pool on `pool_addr` straight through the translator, no proxy.
+async fn dial_leg(
+    port: u16,
+) -> (
+    BufReader<tokio::io::ReadHalf<hashu_proxy::upstream::PoolStream>>,
+    tokio::io::WriteHalf<hashu_proxy::upstream::PoolStream>,
+) {
+    let (pk, _) = keys();
+    let upstream = normalize_upstream(&format!("stratum2+tcp://127.0.0.1:{port}/{pk}")).unwrap();
+    let leg = hashu_proxy::upstream::dial(&upstream).await.unwrap();
+    let (r, w) = tokio::io::split(leg);
+    (BufReader::new(r), w)
+}
+
+/// What the translator answers to SV1 requests it can't pass on: a
+/// submit before authorize, an unknown method, a malformed or mismatched
+/// submit, and repeats once the channel is open.
+#[tokio::test]
+async fn translator_answers_requests_it_cannot_forward() {
+    use serde_json::json;
+    let pool = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = pool.local_addr().unwrap().port();
+    let (tx, _seen) = mpsc::unbounded_channel();
+    tokio::spawn(mock_pool(pool, tx, vec![]));
+    let (mut r, mut w) = dial_leg(port).await;
+    let submit = |id: u64, job: &str, en2: &str, version: Option<&str>| {
+        let mut p = json!(["w", job, en2, "6553f101", "deadbeef"]);
+        if let Some(v) = version {
+            p.as_array_mut().unwrap().push(json!(v));
+        }
+        json!({"id": id, "method": "mining.submit", "params": p})
+    };
+
+    sv1(
+        &mut w,
+        &[
+            json!("not an object"),
+            json!({"id": null, "method": "mining.ping"}),
+            submit(1, "1", "0102030405060708", None),
+            json!({"id": 2, "method": "mining.ping", "params": []}),
+            // No configure: version rolling stays off.
+            json!({"id": 3, "method": "mining.subscribe", "params": ["x"]}),
+            json!({"id": 4, "method": "mining.authorize", "params": ["w", "x,d=512"]}),
+        ],
+    )
+    .await;
+    let not_auth = read_json(&mut r).await;
+    assert_eq!(
+        (not_auth["id"].clone(), not_auth["error"][1].clone()),
+        (json!(1), json!("not authorized"))
+    );
+    let ping = read_json(&mut r).await;
+    assert_eq!(ping["id"], 2);
+    assert!(
+        ping["error"][1].as_str().unwrap().contains("not supported"),
+        "{ping}"
+    );
+    let sub = read_json(&mut r).await;
+    assert_eq!(sub["id"], 3);
+    assert_eq!(sub["result"][1], "aabbccdd");
+    assert_eq!(read_json(&mut r).await["id"], 4);
+    assert_eq!(read_json(&mut r).await["method"], "mining.set_difficulty");
+    assert_eq!(read_json(&mut r).await["method"], "mining.notify");
+
+    sv1(
+        &mut w,
+        &[
+            json!({"id": 5, "method": "mining.authorize", "params": ["w", "x"]}),
+            json!({"id": 6, "method": "mining.subscribe", "params": ["x"]}),
+            json!({"id": 7, "method": "mining.suggest_difficulty", "params": [1024]}),
+            json!({"id": 8, "method": "mining.extranonce.subscribe", "params": []}),
+            json!({"id": 9, "method": "mining.submit", "params": []}),
+            submit(10, "99", "0102030405060708", None),
+            submit(11, "1", "0102", None),
+            submit(12, "1", "0102030405060708", Some("00002000")),
+        ],
+    )
+    .await;
+    let answers: Vec<Value> = [
+        read_json(&mut r).await,
+        read_json(&mut r).await,
+        read_json(&mut r).await,
+        read_json(&mut r).await,
+        read_json(&mut r).await,
+        read_json(&mut r).await,
+        read_json(&mut r).await,
+        read_json(&mut r).await,
+    ]
+    .into();
+    assert_eq!(
+        answers[0]["result"], true,
+        "authorize again: {}",
+        answers[0]
+    );
+    assert_eq!(answers[1]["result"][1], "aabbccdd", "subscribe again");
+    assert_eq!(answers[2]["result"], true);
+    assert_eq!(answers[3]["result"], true);
+    let errors: Vec<&str> = answers[4..]
+        .iter()
+        .map(|a| a["error"][1].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "malformed mining.submit",
+            "job not found",
+            "extranonce2 is 2 bytes, want 8",
+            "version rolling not allowed",
+        ]
+    );
+}
+
+/// How a scripted pool answers `OpenExtendedMiningChannel`.
+enum Script {
+    RefuseSetup,
+    RefuseChannel,
+    /// Open the channel, then send these.
+    Open(Vec<MiningOwned>),
+}
+
+/// One connection: Noise, then `script`; then keep it open a while.
+async fn scripted_pool(listener: TcpListener, script: Script) {
+    let (pk, sk) = keys();
+    let (sock, _) = listener.accept().await.unwrap();
+    let noise = accept_noise_connection(sock, pk, sk, 3600).await.unwrap();
+    let (mut r, mut w) = noise.into_split();
+    let _setup = recv(&mut r).await;
+    if let Script::RefuseSetup = script {
+        send(
+            &mut w,
+            CommonMessagesOwned::SetupConnectionError(SetupConnectionErrorOwned {
+                flags: 0,
+                error_code: Str0255Owned::new(b"unsupported-protocol".to_vec()).unwrap(),
+            }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        return;
+    }
+    send(
+        &mut w,
+        CommonMessagesOwned::SetupConnectionSuccess(SetupConnectionSuccessOwned {
+            used_version: 2,
+            flags: 0,
+        }),
+    )
+    .await;
+    let AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(open)) = recv(&mut r).await
+    else {
+        panic!("expected OpenExtendedMiningChannel");
+    };
+    match script {
+        Script::RefuseSetup => unreachable!(),
+        Script::RefuseChannel => {
+            send(
+                &mut w,
+                MiningOwned::OpenMiningChannelError(OpenMiningChannelErrorOwned {
+                    request_id: open.request_id,
+                    error_code: Str0255Owned::new(b"unknown-user".to_vec()).unwrap(),
+                }),
+            )
+            .await
+        }
+        Script::Open(msgs) => {
+            send(
+                &mut w,
+                MiningOwned::OpenExtendedMiningChannelSuccess(
+                    OpenExtendedMiningChannelSuccessOwned {
+                        request_id: open.request_id,
+                        channel_id: CHANNEL,
+                        target: U256Owned::from(target_for_difficulty_one()),
+                        extranonce_size: EXTRANONCE_SIZE,
+                        extranonce_prefix: B032Owned::new(PREFIX.to_vec()).unwrap(),
+                        group_channel_id: 0,
+                    },
+                ),
+            )
+            .await;
+            for m in msgs {
+                send(&mut w, m).await;
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+}
+
+/// Difficulty 1 target, little endian.
+fn target_for_difficulty_one() -> [u8; 32] {
+    let mut target = [0u8; 32];
+    target[26] = 0xff;
+    target[27] = 0xff;
+    target
+}
+
+fn job(channel_id: u32, job_id: u32, ntime_start: Option<u32>) -> MiningOwned {
+    let (prefix, suffix) = coinbase();
+    MiningOwned::NewExtendedMiningJob(NewExtendedMiningJobOwned {
+        channel_id,
+        job_id,
+        ntime_start: Sv2OptionOwned::new(ntime_start),
+        version: JOB_VERSION,
+        version_rolling_allowed: true,
+        merkle_path: Seq0255Owned::new(Vec::new()).unwrap(),
+        coinbase_tx_prefix: B064KOwned::new(prefix).unwrap(),
+        coinbase_tx_suffix: B064KOwned::new(suffix).unwrap(),
+    })
+}
+
+fn prev_hash(channel_id: u32, job_id: u32) -> MiningOwned {
+    MiningOwned::SetNewPrevHash(SetNewPrevHashOwned {
+        channel_id,
+        job_id,
+        prev_hash: U256Owned::from([0x11u8; 32]),
+        ntime_start: 0x6553_f100,
+        nbits: 0x1d00_ffff,
+    })
+}
+
+async fn spawn_scripted(script: Script) -> u16 {
+    let pool = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = pool.local_addr().unwrap().port();
+    tokio::spawn(scripted_pool(pool, script));
+    port
+}
+
+#[tokio::test]
+async fn refused_setup_fails_the_dial() {
+    let port = spawn_scripted(Script::RefuseSetup).await;
+    let (pk, _) = keys();
+    let upstream = normalize_upstream(&format!("stratum2+tcp://127.0.0.1:{port}/{pk}")).unwrap();
+    let err = hashu_proxy::upstream::dial(&upstream).await.err().unwrap();
+    assert!(
+        err.to_string()
+            .contains("refused SetupConnection: unsupported-protocol"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn bad_sv2_upstreams_fail_the_dial() {
+    let (pk, _) = keys();
+    for (upstream, want) in [
+        ("127.0.0.1:1".to_string(), "not an SV2 upstream"),
+        ("sv2://127.0.0.1:1".to_string(), "no authority key"),
+        (
+            "sv2://127.0.0.1:1/notakey".to_string(),
+            "bad SV2 authority key",
+        ),
+    ] {
+        let err = hashu_proxy::sv2::dial(&upstream).await.err().unwrap();
+        assert!(err.to_string().contains(want), "{upstream}: {err}");
+    }
+    // Nothing listening.
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = dead.local_addr().unwrap().port();
+    drop(dead);
+    assert!(
+        hashu_proxy::sv2::dial(&format!("sv2://127.0.0.1:{port}/{pk}"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn refused_channel_refuses_subscribe_and_authorize() {
+    use serde_json::json;
+    let port = spawn_scripted(Script::RefuseChannel).await;
+    let (mut r, mut w) = dial_leg(port).await;
+    sv1(
+        &mut w,
+        &[
+            json!({"id": 1, "method": "mining.subscribe", "params": []}),
+            json!({"id": 2, "method": "mining.authorize", "params": ["nobody", "x"]}),
+        ],
+    )
+    .await;
+    let sub = read_json(&mut r).await;
+    assert_eq!(sub["id"], 1);
+    assert!(
+        sub["error"][1]
+            .as_str()
+            .unwrap()
+            .contains("refused the channel: unknown-user"),
+        "{sub}"
+    );
+    let auth = read_json(&mut r).await;
+    assert_eq!(
+        (auth["id"].clone(), auth["result"].clone()),
+        (json!(2), json!(false))
+    );
+}
+
+/// Pool messages after the channel opens: a new target, a new extranonce
+/// prefix, jobs on the current tip, jobs for another channel (ignored),
+/// and finally closing the channel, which ends the leg.
+#[tokio::test]
+async fn pool_messages_after_the_channel_reach_the_miner() {
+    use serde_json::json;
+    let mut harder = [0u8; 32];
+    harder[25] = 0xff; // difficulty 256: difficulty one shifted down a byte
+    harder[26] = 0xff;
+    let port = spawn_scripted(Script::Open(vec![
+        MiningOwned::SetTarget(SetTargetOwned {
+            channel_id: CHANNEL,
+            target: U256Owned::from(harder),
+        }),
+        MiningOwned::SetExtranoncePrefix(SetExtranoncePrefixOwned {
+            channel_id: CHANNEL,
+            extranonce_prefix: B032Owned::new(vec![1, 2, 3, 4]).unwrap(),
+        }),
+        // A job and tip for another channel: ignored.
+        job(CHANNEL + 1, 5, None),
+        prev_hash(CHANNEL + 1, 5),
+        // Future job, then its tip: a clean notify.
+        job(CHANNEL, 1, None),
+        prev_hash(CHANNEL, 1),
+        // A job on the current tip: notify, not clean.
+        job(CHANNEL, 2, Some(0x6553_f100)),
+        MiningOwned::CloseChannel(CloseChannelOwned {
+            channel_id: CHANNEL,
+            reason_code: Str0255Owned::new(b"maintenance".to_vec()).unwrap(),
+        }),
+    ]))
+    .await;
+    let (mut r, mut w) = dial_leg(port).await;
+    sv1(
+        &mut w,
+        &[json!({"id": 1, "method": "mining.authorize", "params": ["w", "x"]})],
+    )
+    .await;
+    assert_eq!(read_json(&mut r).await["result"], true);
+    let d1 = read_json(&mut r).await;
+    assert_eq!(d1["method"], "mining.set_difficulty");
+    let d256 = read_json(&mut r).await;
+    assert_eq!(d256["method"], "mining.set_difficulty");
+    assert!(
+        (d256["params"][0].as_f64().unwrap() - 256.0).abs() < 1.0,
+        "{d256}"
+    );
+    let en = read_json(&mut r).await;
+    assert_eq!(en["method"], "mining.set_extranonce");
+    assert_eq!(en["params"], json!(["01020304", EXTRANONCE_SIZE]));
+    let n1 = read_json(&mut r).await;
+    assert_eq!(n1["method"], "mining.notify");
+    assert_eq!(
+        (n1["params"][0].clone(), n1["params"][8].clone()),
+        (json!("1"), json!(true))
+    );
+    let n2 = read_json(&mut r).await;
+    assert_eq!(
+        (n2["params"][0].clone(), n2["params"][8].clone()),
+        (json!("2"), json!(false))
+    );
+    // CloseChannel ends the leg.
+    let mut rest = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut rest))
+        .await
+        .expect("leg should close")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "unexpected {rest}");
 }

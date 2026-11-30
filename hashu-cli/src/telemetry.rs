@@ -440,19 +440,31 @@ mod tests {
         (meter, metrics, router)
     }
 
-    /// Needs a Postgres: `HASHU_TEST_OPS_DB=postgres://...`; skipped
-    /// without one.
+    /// A database of its own for one test, on the server that
+    /// `HASHU_TEST_OPS_DB=postgres://.../<db>` names (CI runs one); `None`
+    /// skips the test without one. Tests run in parallel, so each gets a
+    /// fresh database rather than sharing tables.
+    async fn fresh_db(name: &str) -> Option<String> {
+        let url = std::env::var("HASHU_TEST_OPS_DB").ok()?;
+        let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let db = format!("hashu_test_{name}");
+        // Two statements: neither may run in a (multi-statement) transaction.
+        for sql in [
+            format!("DROP DATABASE IF EXISTS {db}"),
+            format!("CREATE DATABASE {db}"),
+        ] {
+            client.batch_execute(&sql).await.unwrap();
+        }
+        let (base, _) = url.rsplit_once('/').unwrap();
+        Some(format!("{base}/{db}"))
+    }
+
     #[tokio::test]
     async fn rig_sessions_survive_a_restart() {
-        let Ok(url) = std::env::var("HASHU_TEST_OPS_DB") else {
+        let Some(url) = fresh_db("sessions").await else {
             return;
         };
-        {
-            let c = connect(&url).await.unwrap();
-            c.batch_execute("DELETE FROM hashu_rig_sessions; DELETE FROM hashu_state")
-                .await
-                .unwrap();
-        }
         let (meter, metrics, router) = parts();
         let t = Telemetry::open(&url, meter, metrics, router.clone(), Duration::from_secs(5)).await;
         let conn = ConnectionId(1);
@@ -476,5 +488,101 @@ mod tests {
         let (after, since2) = router2.rig_sessions(0);
         assert_eq!(after, before);
         assert_eq!(since2, since, "recording start carried over");
+    }
+
+    /// The chart, counters, rig work and redemption tracks carry over a
+    /// restart; samples past the last hour stay in the database only.
+    #[tokio::test]
+    async fn dashboard_feed_survives_a_restart() {
+        let Some(url) = fresh_db("feed").await else {
+            return;
+        };
+        let now = now_ms();
+        let sample = |t_ms: u64, total: f64| Sample {
+            t_ms,
+            total_hashes: total,
+            hashrate_hs: total / 60.0,
+            rigs: [("alice.rig1".to_string(), total)].into(),
+        };
+        let old = sample(now - 2 * FULL_RES_MS, 1.0);
+        let recent = vec![sample(now - 2_000, 2.0), sample(now - 1_000, 3.0)];
+        let track = |id: &str, completed: Option<u64>| RedemptionTrack {
+            id: id.into(),
+            amount_tih: 1024,
+            target_hashes: 1024.0 * 1_099_511_627_776.0,
+            opened_ms: now - 60_000,
+            completed_ms: completed,
+            points: vec![(now - 60_000, 0.0), (now - 1_000, 5.0)],
+        };
+        let tracks = vec![track("done", Some(now - 1_000)), track("open", None)];
+
+        let (meter, metrics, router) = parts();
+        let mut all = vec![old.clone()];
+        all.extend(recent.clone());
+        meter.restore(all, tracks.clone());
+        let counters = ProxyMetricsSnapshot {
+            connections_accepted: 3,
+            shares_submitted: 10,
+            shares_accepted: 9,
+            shares_rejected: 1,
+            shares_committed: 9,
+            shares_credited: 4,
+        };
+        metrics.restore(&counters, 0.0);
+        router.restore_rig_work(vec![("alice.rig1".into(), 7.0, Duration::from_secs(5))]);
+        let t = Telemetry::open(&url, meter, metrics, router, Duration::from_secs(5)).await;
+        t.flush().await.unwrap();
+        // Nothing new: the second flush writes only state, and the
+        // completed track is not written again.
+        t.flush().await.unwrap();
+        assert!(t.progress.lock().await.done.contains("done"));
+
+        let (meter2, metrics2, router2) = parts();
+        let _t2 = Telemetry::open(
+            &url,
+            meter2.clone(),
+            metrics2.clone(),
+            router2.clone(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(meter2.samples_since(0), recent, "last hour only");
+        let mut back = meter2.tracks();
+        back.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(back, tracks);
+        assert_eq!(metrics2.snapshot(), counters);
+        let work = router2.rig_work();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].0, "alice.rig1");
+        assert!((work[0].1 - 7.0).abs() < 1e-9, "{work:?}");
+
+        let c = connect(&url).await.unwrap();
+        let n: i64 = c
+            .query_one("SELECT COUNT(*) FROM hashu_samples", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 3, "the old sample is still saved");
+    }
+
+    /// Without a database the feed starts empty and each flush fails
+    /// (and is retried next time) instead of stopping the daemon.
+    #[tokio::test]
+    async fn unreachable_database_starts_empty() {
+        let (meter, metrics, router) = parts();
+        let t = Telemetry::open(
+            "postgres://hashu@127.0.0.1:1/none",
+            meter.clone(),
+            metrics,
+            router,
+            Duration::ZERO,
+        )
+        .await;
+        assert!(meter.samples_since(0).is_empty());
+        let err = t.flush().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("connect to the ops database"),
+            "{err:#}"
+        );
     }
 }
