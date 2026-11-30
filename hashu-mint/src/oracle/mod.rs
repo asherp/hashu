@@ -7,3 +7,6 @@
 pub mod esplora;
 pub mod luxor;
 pub mod mrr;
+
+#[cfg(test)]
+mod fake_http;

@@ -3,7 +3,8 @@
 #
 # Badges (README.md), with no external account:
 #   tests     GitHub's own status badge for this workflow on main.
-#   coverage  shields.io "endpoint" badge reading coverage.json from the
+#   coverage  shields.io "endpoint" badges reading coverage.json (total)
+#             and coverage-<crate>.json (per crate) from the
 #             `badges` branch. Only pushes to main update it; the coverage
 #             job creates the branch on its first run on main.
 #
@@ -85,31 +86,52 @@ jobs:
         run: |
           pct=$(jq -r '.data[0].totals.lines.percent' coverage-summary.json)
           printf '%.1f' "$pct" > coverage-pct.txt
+          # Line coverage per crate: "<crate> <percent>" per line.
+          jq -r '
+            [.data[0].files[]
+             | {crate: ((.filename | capture("/(?<c>hashu-[a-z0-9]+)/src/").c) // "other"),
+                count: .summary.lines.count, covered: .summary.lines.covered}]
+            | group_by(.crate)[]
+            | select((map(.count) | add) > 0)
+            | "\(.[0].crate) \((map(.covered) | add) * 100 / (map(.count) | add) * 10 | round / 10)"
+          ' coverage-summary.json > coverage-crates.txt
           {
             echo "### Line coverage: $(cat coverage-pct.txt)%"
+            echo
+            echo '| crate | lines |'
+            echo '|---|---|'
+            awk '{ printf "| %s | %s%% |\n", $1, $2 }' coverage-crates.txt
             echo
             echo '```'
             cat coverage.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish coverage badge
+      - name: Publish coverage badges
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          pct=$(cat coverage-pct.txt)
-          color=$(awk -v p="$pct" 'BEGIN {
-            if (p >= 80) print "brightgreen"; else if (p >= 60) print "green";
-            else if (p >= 40) print "yellow"; else if (p >= 20) print "orange";
-            else print "red" }')
           dir=$(mktemp -d)
-          printf '{"schemaVersion":1,"label":"coverage","message":"%s%%","color":"%s"}\n' \
-            "$pct" "$color" > "$dir/coverage.json"
+          # badge <file> <label> <percent>: a shields.io endpoint file.
+          badge() {
+            color=$(awk -v p="$3" 'BEGIN {
+              if (p >= 80) print "brightgreen"; else if (p >= 60) print "green";
+              else if (p >= 40) print "yellow"; else if (p >= 20) print "orange";
+              else print "red" }')
+            printf '{"schemaVersion":1,"label":"%s","message":"%s%%","color":"%s"}\n' \
+              "$2" "$3" "$color" > "$dir/$1"
+          }
+          pct=$(cat coverage-pct.txt)
+          badge coverage.json coverage "$pct"
+          # coverage-hashu-core.json etc., labelled "core", "mint", ...
+          while read -r crate p; do
+            badge "coverage-$crate.json" "${crate#hashu-}" "$p"
+          done < coverage-crates.txt
           cd "$dir"
           git init -q
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -q -b badges
-          git add coverage.json
+          git add .
           git commit -q -m "coverage ${pct}% at ${GITHUB_SHA::7}"
           # One-commit branch, replaced on every run so it never grows.
           git push -q --force \

@@ -589,3 +589,158 @@ mod tests {
         assert!((50_000.0..70_000.0).contains(&sats_per_ph_day));
     }
 }
+
+/// The client against a fake Esplora on loopback.
+#[cfg(test)]
+mod http_tests {
+    use super::super::fake_http::{eventually, json, serve, Answer, Req};
+    use super::*;
+    use serde_json::json as j;
+
+    fn hash(n: u8) -> String {
+        format!("{:064x}", n)
+    }
+
+    /// A three-block chain: 3 (tip, min difficulty) -> 2 -> 1 (genesis).
+    fn chain(r: &Req) -> Answer {
+        let block = |n: u8, diff: f64, prev: Option<u8>| {
+            json(j!({
+                "id": hash(n), "height": n as u32, "timestamp": 1_700_000_000u32 + n as u32 * 600,
+                "difficulty": diff, "previousblockhash": prev.map(hash),
+            }))
+        };
+        let coinbase =
+            |sats: u64| json(j!([{ "vout": [{ "value": sats - 1000 }, { "value": 1000 }] }]));
+        match r.path.as_str() {
+            "/blocks/tip/hash" => (200, "text/plain", format!("{}\n", hash(3))),
+            "/blocks/tip/height" => (200, "text/plain", "3\n".into()),
+            p if p == format!("/block/{}", hash(3)) => block(3, 1.0, Some(2)),
+            p if p == format!("/block/{}", hash(2)) => block(2, 2e6, Some(1)),
+            p if p == format!("/block/{}", hash(1)) => block(1, 1e6, None),
+            p if p.ends_with("/txs/0") => coinbase(312_500_000 + 50_000),
+            _ => (404, "text/plain", "Block not found".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn walks_the_chain_back_from_the_tip() {
+        let srv = serve(chain).await;
+        let c = EsploraClient::with_base(srv.base.clone());
+        assert_eq!(c.tip_hash().await.unwrap(), hash(3));
+        assert_eq!(c.tip_height().await.unwrap(), 3);
+        let b = c.block(&hash(2)).await.unwrap();
+        assert_eq!(b.height, 2);
+        assert_eq!(b.previousblockhash.as_deref(), Some(hash(1).as_str()));
+        assert_eq!(b.coinbase_total_sats, 312_550_000);
+
+        // A window longer than the chain stops at genesis.
+        let w = fetch_window(&c, 10).await.unwrap();
+        assert_eq!(
+            w.iter().map(|b| b.height).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        let w = fetch_window(&c, 2).await.unwrap();
+        assert_eq!(w.len(), 2);
+        assert!(compute_hashprice(&w).is_some());
+
+        // Real difficulty skips the min-difficulty tip.
+        assert_eq!(fetch_real_difficulty(&c, 5).await.unwrap(), Some((2e6, 2)));
+        assert_eq!(fetch_real_difficulty(&c, 1).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn only_min_difficulty_blocks_is_none() {
+        let srv = serve(|r| match r.path.as_str() {
+            "/blocks/tip/hash" => (200, "text/plain", hash(1)),
+            p if p.ends_with("/txs/0") => json(j!([{ "vout": [{ "value": 1 }] }])),
+            _ => json(
+                j!({ "id": hash(1), "height": 1, "timestamp": 1, "difficulty": 1.0,
+                           "previousblockhash": null }),
+            ),
+        })
+        .await;
+        let c = EsploraClient::with_base(srv.base.clone());
+        assert_eq!(fetch_real_difficulty(&c, 5).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn reports_bad_answers() {
+        let srv = serve(|r| match r.path.as_str() {
+            "/blocks/tip/hash" => (200, "text/plain", "<html>rate limited</html>".into()),
+            "/blocks/tip/height" => (200, "text/plain", "tall".into()),
+            p if p.ends_with("/txs/0") => json(j!([])),
+            p if p.starts_with("/block/") => (
+                200,
+                "application/json",
+                j!({
+                "id": "x", "height": 1, "timestamp": 1, "difficulty": 5.0 })
+                .to_string(),
+            ),
+            _ => (404, "text/plain", "".into()),
+        })
+        .await;
+        let c = EsploraClient::with_base(srv.base.clone());
+        assert!(
+            matches!(c.tip_hash().await, Err(EsploraError::InvalidTip(t)) if t.contains("rate limited"))
+        );
+        assert!(matches!(c.tip_height().await, Err(EsploraError::InvalidTip(t)) if t == "tall"));
+        assert!(matches!(
+            c.block(&hash(1)).await,
+            Err(EsploraError::EmptyBlock)
+        ));
+        assert!(fetch_window(&c, 3).await.is_err());
+
+        let srv = serve(|_| (503, "text/plain", "busy".into())).await;
+        let c = EsploraClient::with_base(srv.base.clone());
+        for e in [
+            c.tip_hash().await.unwrap_err(),
+            c.tip_height().await.unwrap_err(),
+            c.block(&hash(1)).await.unwrap_err(),
+            c.coinbase_total(&hash(1)).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(&e, EsploraError::Status { status, body }
+                if status.as_u16() == 503 && body == "busy"),
+                "{e}"
+            );
+        }
+
+        let srv = serve(|_| (200, "application/json", "{".into())).await;
+        let c = EsploraClient::with_base(srv.base.clone());
+        assert!(matches!(
+            c.block(&hash(1)).await,
+            Err(EsploraError::Http(_))
+        ));
+        assert!(matches!(
+            c.coinbase_total(&hash(1)).await,
+            Err(EsploraError::Http(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn poller_fills_the_oracle() {
+        let srv = serve(chain).await;
+        let o = EsploraOracle::new(8, Duration::from_secs(u32::MAX as u64));
+        let h = o.spawn_poller(
+            EsploraClient::with_base(srv.base.clone()),
+            3,
+            Duration::from_secs(3600),
+        );
+        assert!(eventually(|| o.latest().is_some()).await);
+        let s = o.latest().unwrap();
+        assert!(s.sats_per_ths > 0.0);
+        h.abort();
+
+        // Errors leave it empty without stopping the poller.
+        let srv = serve(|_| (500, "text/plain", "x".into())).await;
+        let o = EsploraOracle::new(8, Duration::from_secs(3600));
+        let h = o.spawn_poller(
+            EsploraClient::with_base(srv.base.clone()),
+            3,
+            Duration::from_millis(20),
+        );
+        assert!(eventually(|| srv.requests().len() >= 2).await);
+        assert!(o.latest().is_none());
+        h.abort();
+    }
+}

@@ -257,3 +257,81 @@ mod tests {
         assert_eq!(format!("{err}"), "missing LUXOR_API_KEY env var");
     }
 }
+
+/// The client against a fake Hashrate Index on loopback.
+#[cfg(test)]
+mod http_tests {
+    use super::super::fake_http::{eventually, json, serve};
+    use super::*;
+    use serde_json::json as j;
+
+    fn current() -> serde_json::Value {
+        j!({ "data": { "priceBTC": 0.00004, "priceUSD": 4.0, "timestamp": "2026-11-29T12:00:00Z" } })
+    }
+
+    #[tokio::test]
+    async fn fetches_the_current_hashprice_with_the_key() {
+        let srv = serve(|_| json(current())).await;
+        let c = LuxorClient::with_base("KEY".into(), srv.base.clone());
+        let s = c.fetch_latest().await.unwrap();
+        let want = HashpriceSample::from_btc_per_ph_per_day(
+            parse_rfc3339("2026-11-29T12:00:00Z").unwrap(),
+            0.00004,
+        );
+        assert_eq!(s.t, want.t);
+        assert!((s.sats_per_ths - want.sats_per_ths).abs() < 1e-12);
+        let r = &srv.requests()[0];
+        assert_eq!(r.path, "/hashrateindex/hashprice/current");
+        assert_eq!(r.query["hashunit"], "PHS");
+        assert_eq!(r.headers["x-hi-api-key"], "KEY");
+    }
+
+    #[tokio::test]
+    async fn reports_bad_answers() {
+        let srv = serve(|_| (401, "application/json", r#"{"error":"bad key"}"#.into())).await;
+        let c = LuxorClient::with_base("k".into(), srv.base.clone());
+        match c.fetch_latest().await {
+            Err(LuxorError::Status { status, body }) => {
+                assert_eq!(status.as_u16(), 401);
+                assert!(body.contains("bad key"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let srv = serve(|_| json(j!({ "data": { "priceUSD": 1.0 } }))).await;
+        let c = LuxorClient::with_base("k".into(), srv.base.clone());
+        assert!(matches!(c.fetch_latest().await, Err(LuxorError::Http(_))));
+
+        let srv = serve(|_| {
+            json(j!({ "data": { "priceBTC": 1.0, "priceUSD": 1.0, "timestamp": "yesterday" } }))
+        })
+        .await;
+        let c = LuxorClient::with_base("k".into(), srv.base.clone());
+        assert!(matches!(
+            c.fetch_latest().await,
+            Err(LuxorError::Timestamp(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn poller_fills_the_oracle() {
+        let srv = serve(|_| json(current())).await;
+        let o = LuxorOracle::new(8, Duration::from_secs(u32::MAX as u64));
+        let h = o.spawn_poller(
+            LuxorClient::with_base("k".into(), srv.base.clone()),
+            Duration::from_secs(3600),
+        );
+        assert!(eventually(|| o.latest().is_some()).await);
+        h.abort();
+
+        let srv = serve(|_| (500, "text/plain", "x".into())).await;
+        let o = LuxorOracle::new(8, Duration::from_secs(3600));
+        let h = o.spawn_poller(
+            LuxorClient::with_base("k".into(), srv.base.clone()),
+            Duration::from_millis(20),
+        );
+        assert!(eventually(|| srv.requests().len() >= 2).await);
+        assert!(o.latest().is_none());
+        h.abort();
+    }
+}
