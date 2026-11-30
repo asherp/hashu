@@ -23,12 +23,15 @@ use hashu_cli::operator::{
 };
 use hashu_cli::operator_auth::OperatorAuth;
 use hashu_cli::orders::OrderBook;
+use hashu_cli::reliability::Reliability;
+use hashu_cli::supply::SupplyHistory;
 use hashu_core::redemption::{Redemption, RedemptionId, RedemptionLedger};
 use hashu_mint::capacity::CapacityBook;
 use hashu_mint::lightning::add_lightning_issuance;
 use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
 use hashu_mint::payment::{tih_unit, TihIssuer};
 use hashu_mint::pricing::{PricingError, TihPricer};
+use hashu_mint::reliability::PublishConfig;
 use hashu_proxy::audit::ShareAudit;
 use hashu_proxy::control::ControlState;
 use hashu_proxy::meter::HashrateMeter;
@@ -90,6 +93,13 @@ async fn answer(r: reqwest::RequestBuilder) -> (StatusCode, Value) {
 /// A whole mint and its operator API on loopback ports. `login` turns the
 /// operator login on; `settings` is where the GUI's settings are saved.
 async fn start(login: bool, settings: Option<&Path>) -> Api {
+    start_with(login, settings, None).await
+}
+
+/// As [`start`], with the reliability record (direct messages, sending
+/// hashes) and supply history on, keeping the record under `records`
+/// and publishing to `relays`.
+async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path, &str)>) -> Api {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
@@ -186,6 +196,23 @@ async fn start(login: bool, settings: Option<&Path>) -> Api {
         None,
     )
     .unwrap();
+    let (reliability, supply) = match records {
+        Some((dir, relays)) => (
+            Some(
+                Reliability::open(
+                    dir,
+                    &mint_url,
+                    PublishConfig::parse(relays, ""),
+                    ledger.clone(),
+                    Arc::new(|_: &str| 0.0),
+                    None,
+                )
+                .unwrap(),
+            ),
+            Some(Arc::new(SupplyHistory::in_memory())),
+        ),
+        None => (None, None),
+    };
     let state = Arc::new(OperatorState {
         mint,
         control: ControlState {
@@ -218,8 +245,8 @@ async fn start(login: bool, settings: Option<&Path>) -> Api {
         mrr,
         auth: Arc::new(auth),
         planner: None,
-        reliability: None,
-        supply: None,
+        reliability,
+        supply,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -525,4 +552,68 @@ async fn mrr_plan_track_and_hashrate_answer_without_their_services() {
     let (code, v) = api.get("/status").await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(v["default_upstream"], "stratum+tcp://home.example:3333");
+}
+
+/// A public key the inbox accepts (the secp256k1 generator, x only).
+const PEER: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+#[tokio::test]
+async fn supply_and_send_hashes_with_the_record_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = start_with(false, None, Some((tmp.path(), ""))).await;
+
+    let (code, v) = api.get("/api/supply").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["tih_per_thh"].as_f64().unwrap() > 0.0, "{v}");
+    assert!(v["rows"].is_array() && v["mined"].is_array(), "{v}");
+    assert!(v.get("live").is_some(), "{v}");
+
+    let (code, v) = api.get("/api/inbox").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+
+    let send = |body: Value| api.post("/api/inbox/send-hashes", body);
+    for (body, says) in [
+        (json!({ "peer": "nobody", "amount_tih": 4 }), "peer"),
+        (json!({ "peer": PEER }), "amount_tih"),
+        (json!({ "peer": PEER, "amount_tih": 0 }), "amount_tih"),
+        (
+            json!({ "peer": PEER, "amount_tih": MAX_TEST_MINT_TIH + 1 }),
+            "amount_tih",
+        ),
+        (
+            json!({ "peer": PEER, "amount_tih": 4, "note": "x".repeat(1001) }),
+            "note",
+        ),
+        // No relays: refused before anything is minted.
+        (json!({ "peer": PEER, "amount_tih": 4 }), "relays"),
+    ] {
+        let (code, v) = send(body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(says), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn send_hashes_hands_back_the_token_when_no_relay_takes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Nothing listens on port 9.
+    let api = start_with(false, None, Some((tmp.path(), "ws://127.0.0.1:9"))).await;
+    for (amount, note) in [(1536, ""), (12, "for the rig")] {
+        let (code, v) = api
+            .post(
+                "/api/inbox/send-hashes",
+                json!({ "peer": PEER, "amount_tih": amount, "note": note }),
+            )
+            .await;
+        assert_eq!(code, StatusCode::BAD_GATEWAY, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("minted"), "{v}");
+        assert_eq!(v["amount_tih"], amount);
+        let token: cdk::nuts::Token = v["token"].as_str().unwrap().parse().unwrap();
+        let memo = token.memo().clone().unwrap();
+        if note.is_empty() {
+            assert!(memo.starts_with("1.5 PiH (1,536 TiH) of hashes"), "{memo}");
+        } else {
+            assert_eq!(memo, note);
+        }
+    }
 }

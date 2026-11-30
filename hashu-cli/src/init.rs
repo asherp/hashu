@@ -72,7 +72,7 @@ pub async fn run(cmd: InitCmd) -> Result<()> {
 
     let interactive = !cmd.no_interactive;
     let (instance_url, profile, oracle, oracle_url, relays) = if interactive {
-        prompt_setup()?
+        prompt_setup(&mut Terminal)?
     } else {
         default_setup()
     };
@@ -109,31 +109,54 @@ fn default_oracle_url(source: &str) -> &'static str {
     }
 }
 
-fn prompt_setup() -> Result<(String, Profile, String, String, Vec<String>)> {
-    let instance_url: String = Input::new()
-        .with_prompt("Instance URL (e.g. https://mint.example.com)")
-        .interact_text()?;
+/// Where the setup questions are asked: the terminal, or a script in tests.
+trait Prompter {
+    /// A line of text; `default` is taken on ENTER, and with `allow_empty`
+    /// a blank answer is allowed.
+    fn text(&mut self, prompt: &str, default: Option<&str>, allow_empty: bool) -> Result<String>;
+    /// The index of the chosen item.
+    fn select(&mut self, prompt: &str, items: &[&str], default: usize) -> Result<usize>;
+    fn confirm(&mut self, prompt: &str, default: bool) -> Result<bool>;
+}
 
-    let name: String = Input::new()
-        .with_prompt("Display name (blank to skip)")
-        .allow_empty(true)
-        .interact_text()?;
-    let about: String = Input::new()
-        .with_prompt("About (blank to skip)")
-        .allow_empty(true)
-        .interact_text()?;
-    let nip05: String = Input::new()
-        .with_prompt("NIP-05 (e.g. op@example.com, blank to skip)")
-        .allow_empty(true)
-        .interact_text()?;
-    let lud16: String = Input::new()
-        .with_prompt("Lightning address (LUD-16, blank to skip)")
-        .allow_empty(true)
-        .interact_text()?;
-    let website: String = Input::new()
-        .with_prompt("Website URL (blank to skip)")
-        .allow_empty(true)
-        .interact_text()?;
+/// The operator's terminal, through dialoguer.
+struct Terminal;
+
+impl Prompter for Terminal {
+    fn text(&mut self, prompt: &str, default: Option<&str>, allow_empty: bool) -> Result<String> {
+        let mut i = Input::<String>::new()
+            .with_prompt(prompt)
+            .allow_empty(allow_empty);
+        if let Some(d) = default {
+            i = i.default(d.to_string());
+        }
+        Ok(i.interact_text()?)
+    }
+
+    fn select(&mut self, prompt: &str, items: &[&str], default: usize) -> Result<usize> {
+        Ok(Select::new()
+            .with_prompt(prompt)
+            .items(items)
+            .default(default)
+            .interact()?)
+    }
+
+    fn confirm(&mut self, prompt: &str, default: bool) -> Result<bool> {
+        Ok(Confirm::new()
+            .with_prompt(prompt)
+            .default(default)
+            .interact()?)
+    }
+}
+
+fn prompt_setup(p: &mut impl Prompter) -> Result<(String, Profile, String, String, Vec<String>)> {
+    let instance_url = p.text("Instance URL (e.g. https://mint.example.com)", None, false)?;
+
+    let name = p.text("Display name (blank to skip)", None, true)?;
+    let about = p.text("About (blank to skip)", None, true)?;
+    let nip05 = p.text("NIP-05 (e.g. op@example.com, blank to skip)", None, true)?;
+    let lud16 = p.text("Lightning address (LUD-16, blank to skip)", None, true)?;
+    let website = p.text("Website URL (blank to skip)", None, true)?;
 
     let profile = Profile {
         name: nonblank(name),
@@ -144,25 +167,20 @@ fn prompt_setup() -> Result<(String, Profile, String, String, Vec<String>)> {
     };
 
     let oracles = ["esplora", "luxor", "mrr"];
-    let oracle_idx = Select::new()
-        .with_prompt("Hashprice oracle")
-        .items(&oracles)
-        .default(0)
-        .interact()?;
-    let oracle = oracles[oracle_idx].to_string();
+    let oracle = oracles[p.select("Hashprice oracle", &oracles, 0)?].to_string();
     let default_url = default_oracle_url(&oracle);
-    let oracle_url: String = Input::new()
-        .with_prompt(format!("Oracle base URL ({oracle})"))
-        .default(default_url.to_string())
-        .interact_text()?;
+    let oracle_url = p.text(
+        &format!("Oracle base URL ({oracle})"),
+        Some(default_url),
+        false,
+    )?;
 
     let default_relay_str = DEFAULT_RELAYS.join(", ");
-    let relays_input: String = Input::new()
-        .with_prompt(format!(
-            "Relays (comma-separated, ENTER for default: {default_relay_str})"
-        ))
-        .allow_empty(true)
-        .interact_text()?;
+    let relays_input = p.text(
+        &format!("Relays (comma-separated, ENTER for default: {default_relay_str})"),
+        None,
+        true,
+    )?;
     let relays: Vec<String> = if relays_input.trim().is_empty() {
         DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect()
     } else {
@@ -173,13 +191,13 @@ fn prompt_setup() -> Result<(String, Profile, String, String, Vec<String>)> {
             .collect()
     };
 
-    let confirm = Confirm::new()
-        .with_prompt(format!(
+    let confirm = p.confirm(
+        &format!(
             "Generate new nostr keypair and write to disk? (instance={instance_url}, oracle={oracle} @ {oracle_url}, {} relay(s))",
             relays.len()
-        ))
-        .default(true)
-        .interact()?;
+        ),
+        true,
+    )?;
     if !confirm {
         bail!("aborted by user");
     }
@@ -224,4 +242,95 @@ pub fn load_keys(data_dir: &Path) -> Result<Keys> {
     let body = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let nsec = body.trim();
     Keys::parse(nsec).with_context(|| format!("parse nsec at {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers in order; an empty text answer takes the default.
+    struct Script(Vec<&'static str>, bool);
+
+    impl Prompter for Script {
+        fn text(&mut self, _: &str, default: Option<&str>, allow_empty: bool) -> Result<String> {
+            let a = self.0.remove(0);
+            match (a, default) {
+                ("", Some(d)) => Ok(d.to_string()),
+                ("", None) if !allow_empty => bail!("an answer is required"),
+                _ => Ok(a.to_string()),
+            }
+        }
+
+        fn select(&mut self, _: &str, items: &[&str], default: usize) -> Result<usize> {
+            let a = self.0.remove(0);
+            Ok(items.iter().position(|i| *i == a).unwrap_or(default))
+        }
+
+        fn confirm(&mut self, _: &str, _: bool) -> Result<bool> {
+            Ok(self.1)
+        }
+    }
+
+    #[test]
+    fn prompts_fill_profile_oracle_and_relays() {
+        let mut p = Script(
+            vec![
+                "https://mine.example",
+                " Hashu ",
+                "",
+                "_@mine.example",
+                "",
+                "https://mine.example",
+                "luxor",
+                "",
+                " wss://a.example, ,wss://b.example ",
+            ],
+            true,
+        );
+        let (url, profile, oracle, oracle_url, relays) = prompt_setup(&mut p).unwrap();
+        assert_eq!(url, "https://mine.example");
+        assert_eq!(profile.name.as_deref(), Some("Hashu"));
+        assert_eq!(profile.about, None);
+        assert_eq!(profile.nip05.as_deref(), Some("_@mine.example"));
+        assert_eq!(profile.lud16, None);
+        assert_eq!(oracle, "luxor");
+        assert_eq!(oracle_url, luxor::DEFAULT_BASE_URL);
+        assert_eq!(relays, ["wss://a.example", "wss://b.example"]);
+    }
+
+    #[test]
+    fn blank_relays_take_the_defaults_and_no_means_abort() {
+        let answers = || {
+            vec![
+                "https://mine.example",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "mrr",
+                "http://127.0.0.1:9/mrr",
+                "",
+            ]
+        };
+        let (.., oracle, url, relays) = prompt_setup(&mut Script(answers(), true)).unwrap();
+        assert_eq!(
+            (oracle.as_str(), url.as_str()),
+            ("mrr", "http://127.0.0.1:9/mrr")
+        );
+        assert_eq!(relays, DEFAULT_RELAYS);
+
+        let err = prompt_setup(&mut Script(answers(), false)).unwrap_err();
+        assert!(err.to_string().contains("aborted"), "{err}");
+        // A blank instance URL is refused.
+        let mut blank = Script(vec![""], true);
+        assert!(prompt_setup(&mut blank).is_err());
+    }
+
+    #[test]
+    fn every_source_has_a_default_url() {
+        assert_eq!(default_oracle_url("esplora"), esplora::DEFAULT_BASE_URL);
+        assert_eq!(default_oracle_url("mrr"), mrr::DEFAULT_BASE_URL);
+        assert_eq!(default_oracle_url("homemade"), "");
+    }
 }

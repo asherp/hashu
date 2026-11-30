@@ -401,3 +401,125 @@ fn all_rails_start_without_their_backends() {
         "no on-chain state file"
     );
 }
+
+/// A public mine as the live one runs: its own URL and supplier domain, a
+/// supplier registered, the waitlist on, and terms served from a file with
+/// every placeholder filled in.
+#[test]
+fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let listen = free_addr();
+    let control = free_addr();
+    let suppliers = dir.path().join("suppliers.json");
+    std::fs::write(
+        &suppliers,
+        serde_json::json!({ "suppliers": { "alice": {
+            "secret_sha256": "ab".repeat(32), "key_sha256": "cd".repeat(32) } } })
+        .to_string(),
+    )
+    .unwrap();
+    let terms = dir.path().join("terms.md");
+    std::fs::write(
+        &terms,
+        "# Terms\n\nSold by {{SELLER_NAME}} ({{SELLER_ENTITY}}), under {{GOVERNING_LAW}}. \
+         Disputes: {{ARBITRATION_RULES}} in {{ARBITRATION_VENUE}}. Contact {{CONTACT}}.\n",
+    )
+    .unwrap();
+    let (suppliers, terms) = (
+        suppliers.to_str().unwrap().to_string(),
+        terms.to_str().unwrap().to_string(),
+    );
+    let args = good_plus(&[
+        "--mint-url",
+        "https://mint.hashu.example",
+        "--supplier-domain",
+        "Hashu.Example.",
+        "--suppliers-file",
+        &suppliers,
+        "--waitlist",
+        "--app-url",
+        "https://app.hashu.example/",
+        "--terms-file",
+        &terms,
+        "--seller-name",
+        "Example Mining",
+        "--seller-entity",
+        "Example Mining, LLC",
+        "--terms-governing-law",
+        "the laws of Texas",
+        "--terms-arbitration-rules",
+        "AAA rules",
+        "--terms-arbitration-venue",
+        "Travis County",
+        "--terms-contact",
+        "terms@hashu.example",
+        "--listen",
+        &listen,
+        "--control-bind",
+        &control,
+    ]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = mint_run(dir.path(), &args).spawn().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let page = loop {
+        if let Some(body) = get(&format!("http://{listen}/terms/")) {
+            break body;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "mint exited ({status}) before serving:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "mint API never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(page.contains("Example Mining, LLC"), "{page}");
+    assert!(page.contains("Travis County"), "{page}");
+    let form = get(&format!("http://{listen}/waitlist/")).expect("waitlist form");
+    assert!(
+        form.contains("hashu.example"),
+        "supplier domain on the form"
+    );
+    assert!(
+        get(&format!("http://{control}/waitlist")).is_some(),
+        "operator's waitlist"
+    );
+
+    let out = terminate(&mut child);
+    assert!(
+        out.status.success(),
+        "mint did not stop cleanly ({}):\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn terms_file_problems_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let terms = dir.path().join("terms.md");
+    std::fs::write(&terms, "Sold by {{SELLER_NAME}}, contact {{CONTACT}}.\n").unwrap();
+    let terms = terms.to_str().unwrap();
+    // The terms name a contact nobody set.
+    refuses_plus(
+        &["--terms-file", terms, "--seller-name", "Example"],
+        "--terms-contact",
+    );
+    // Terms from a file and a URL at once.
+    refuses_plus(
+        &[
+            "--terms-file",
+            terms,
+            "--terms-url",
+            "https://example.com/terms",
+            "--seller-name",
+            "Example",
+            "--terms-contact",
+            "terms@example.com",
+        ],
+        "not both",
+    );
+}
