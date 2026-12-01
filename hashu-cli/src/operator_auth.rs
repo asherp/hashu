@@ -27,15 +27,20 @@
 //!   <token>` on every call and `DELETE /api/session` signs it out. A
 //!   bearer token is never sent by the browser on its own, so requests
 //!   that carry a valid one pass the cross-site check, and with login on
-//!   every response allows any origin (CORS, no credentials). Tokens live
-//!   in memory like sessions.
+//!   every response allows any origin (CORS, no credentials). A token
+//!   lasts [`APP_TOKEN_TTL`] from its last use, so an app in use stays
+//!   signed in. With [`OperatorAuth::with_app_token_file`] the mint keeps
+//!   the SHA-256 of each token (never the token) and its expiry in that
+//!   file, so sign-ins survive restarts and redeploys; a new operator
+//!   password ends them all. Cookie sessions stay in memory only.
 //!
 //! Every response also carries headers that keep the GUI out of frames
 //! and caches.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{FromRequest, Request, State};
@@ -44,13 +49,17 @@ use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::Form;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 /// Session cookie name.
 pub const COOKIE: &str = "hashu_operator";
 /// How long a login lasts.
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
-/// How long an app sign-in (`POST /api/session`) lasts.
-pub const APP_TOKEN_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How long an app sign-in (`POST /api/session`) lasts after its last use.
+pub const APP_TOKEN_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+/// A use extends an app token only once it is this much older, so a
+/// polling app rewrites the token file about once an hour, not per call.
+const APP_TOKEN_RENEW_STEP: Duration = Duration::from_secs(3600);
 /// Wrong passwords a client may send per [`FAILURE_WINDOW`].
 pub const MAX_FAILURES: usize = 5;
 pub const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -75,7 +84,7 @@ struct Login {
     hash: String,
     sessions: Mutex<HashMap<String, Instant>>,
     /// Bearer tokens of the Hashu Operator app, apart from cookie sessions.
-    app_tokens: Mutex<HashMap<String, Instant>>,
+    app_tokens: Mutex<AppTokens>,
     failures: Mutex<HashMap<String, VecDeque<Instant>>>,
     checking: tokio::sync::Semaphore,
 }
@@ -105,16 +114,30 @@ impl OperatorAuth {
         bcrypt::verify("", &hash).map_err(|e| {
             anyhow::anyhow!("operator password hash is not a bcrypt hash ({e}); make one with `caddy hash-password`")
         })?;
+        let app_tokens = Mutex::new(AppTokens::new(&hash));
         Ok(Self {
             login: Some(Login {
                 user,
                 hash,
                 sessions: Mutex::new(HashMap::new()),
-                app_tokens: Mutex::new(HashMap::new()),
+                app_tokens,
                 failures: Mutex::new(HashMap::new()),
                 checking: tokio::sync::Semaphore::new(1),
             }),
         })
+    }
+
+    /// Keep app sign-ins in `path` (hashes and expiries only), loading the
+    /// ones saved there. An unreadable file, or one saved for another
+    /// password, is logged and replaced: the app then asks to sign in again.
+    pub fn with_app_token_file(self, path: PathBuf) -> Self {
+        if let Some(l) = &self.login {
+            l.app_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .load(path, now_ms());
+        }
+        self
     }
 
     pub fn login_enabled(&self) -> bool {
@@ -140,7 +163,11 @@ impl OperatorAuth {
     /// Always false with login off, so the cross-site check stays on there.
     pub fn authed_bearer(&self, headers: &HeaderMap) -> bool {
         match (&self.login, bearer(headers)) {
-            (Some(l), Some(token)) => live(&l.app_tokens, token),
+            (Some(l), Some(token)) => l
+                .app_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(token, now_ms()),
             _ => false,
         }
     }
@@ -177,14 +204,17 @@ impl OperatorAuth {
                 rand::Rng::fill(&mut rand::thread_rng(), &mut b[..]);
                 hex::encode(b)
             };
-            let (map, ttl) = if app {
-                (&l.app_tokens, APP_TOKEN_TTL)
+            if app {
+                l.app_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(&token, now_ms());
             } else {
-                (&l.sessions, SESSION_TTL)
-            };
-            map.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(token.clone(), Instant::now() + ttl);
+                l.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(token.clone(), Instant::now() + SESSION_TTL);
+            }
             LoginResult::Ok(token)
         } else {
             l.fail(client);
@@ -210,6 +240,138 @@ impl OperatorAuth {
                 .remove(token);
         }
     }
+}
+
+/// The app's bearer tokens, by SHA-256 so the file never holds one, with
+/// each expiry in Unix ms (wall clock, so it means the same after a restart).
+struct AppTokens {
+    expiry_ms: HashMap<String, u64>,
+    /// Where they are saved; `None` keeps them in memory only.
+    path: Option<PathBuf>,
+    /// SHA-256 of the operator password hash: a file saved under another
+    /// password is not loaded, so changing the password signs everyone out.
+    password: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AppTokenFile {
+    password: String,
+    tokens: HashMap<String, u64>,
+}
+
+fn sha256_hex(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+const TTL_MS: u64 = APP_TOKEN_TTL.as_millis() as u64;
+const RENEW_MS: u64 = APP_TOKEN_RENEW_STEP.as_millis() as u64;
+
+impl AppTokens {
+    fn new(password_hash: &str) -> Self {
+        Self {
+            expiry_ms: HashMap::new(),
+            path: None,
+            password: sha256_hex(password_hash),
+        }
+    }
+
+    fn load(&mut self, path: PathBuf, now: u64) {
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<AppTokenFile>(&bytes) {
+                Ok(f) if f.password == self.password => {
+                    self.expiry_ms = f.tokens;
+                    self.expiry_ms.retain(|_, exp| *exp > now);
+                    tracing::info!(n = self.expiry_ms.len(), "loaded operator app sign-ins");
+                }
+                Ok(_) => tracing::info!(
+                    path = %path.display(),
+                    "operator password changed: earlier app sign-ins ended"
+                ),
+                Err(e) => tracing::warn!(
+                    path = %path.display(),
+                    "unreadable operator app sign-ins ({e}); starting without them"
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                path = %path.display(),
+                "could not read operator app sign-ins ({e}); starting without them"
+            ),
+        }
+        self.path = Some(path);
+        self.save();
+    }
+
+    fn insert(&mut self, token: &str, now: u64) {
+        self.expiry_ms.retain(|_, exp| *exp > now);
+        self.expiry_ms.insert(sha256_hex(token), now + TTL_MS);
+        self.save();
+    }
+
+    /// Whether `token` is live; a use extends it to [`APP_TOKEN_TTL`] from
+    /// `now` (saved at most once per [`APP_TOKEN_RENEW_STEP`]).
+    fn check(&mut self, token: &str, now: u64) -> bool {
+        let before = self.expiry_ms.len();
+        self.expiry_ms.retain(|_, exp| *exp > now);
+        let mut dirty = self.expiry_ms.len() != before;
+        let live = match self.expiry_ms.get_mut(&sha256_hex(token)) {
+            Some(exp) => {
+                if now + TTL_MS >= *exp + RENEW_MS {
+                    *exp = now + TTL_MS;
+                    dirty = true;
+                }
+                true
+            }
+            None => false,
+        };
+        if dirty {
+            self.save();
+        }
+        live
+    }
+
+    fn remove(&mut self, token: &str) {
+        if self.expiry_ms.remove(&sha256_hex(token)).is_some() {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let f = AppTokenFile {
+            password: self.password.clone(),
+            tokens: self.expiry_ms.clone(),
+        };
+        if let Err(e) = write_private(path, &serde_json::to_vec_pretty(&f).unwrap_or_default()) {
+            tracing::warn!(path = %path.display(), "could not save operator app sign-ins: {e}");
+        }
+    }
+}
+
+/// Write `bytes` to `path` readable by its owner only, via a temp file so a
+/// crash never leaves half a file.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Whether `token` is in `map` and not expired (dropping expired ones).
@@ -846,6 +1008,108 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(send(&app, get).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn app_tokens_slide_with_use() {
+        let mut t = AppTokens::new("hash");
+        let t0 = 1_000_000;
+        t.insert("tok", t0);
+        let exp0 = t.expiry_ms[&sha256_hex("tok")];
+        assert_eq!(exp0, t0 + TTL_MS);
+        assert!(!t.check("other", t0));
+        // A use within the renew step leaves the expiry alone.
+        assert!(t.check("tok", t0 + RENEW_MS - 1));
+        assert_eq!(t.expiry_ms[&sha256_hex("tok")], exp0);
+        // A later use pushes it out a full TTL from then.
+        let t1 = t0 + TTL_MS - 1;
+        assert!(t.check("tok", t1));
+        assert_eq!(t.expiry_ms[&sha256_hex("tok")], t1 + TTL_MS);
+        // Unused for a TTL: gone.
+        assert!(!t.check("tok", t1 + TTL_MS));
+        assert!(t.expiry_ms.is_empty());
+        t.remove("tok"); // no-op
+    }
+
+    #[tokio::test]
+    async fn app_tokens_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("operator-app-tokens.json");
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = OperatorAuth::with_password_hash("operator", &hash)
+            .unwrap()
+            .with_app_token_file(file.clone());
+        let LoginResult::Ok(token) = auth.login_app("1.2.3.4", "operator", "hunter22").await else {
+            panic!("right password refused");
+        };
+        let h = hdrs(&[("authorization", &format!("Bearer {token}"))]);
+        assert!(auth.authed_bearer(&h));
+        // Only the token's hash is on disk, readable by its owner only.
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(!saved.contains(&token));
+        assert!(saved.contains(&sha256_hex(&token)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // "Restart": a new mint with the same password keeps the sign-in.
+        let restarted = || {
+            OperatorAuth::with_password_hash("operator", &hash)
+                .unwrap()
+                .with_app_token_file(file.clone())
+        };
+        let again = restarted();
+        assert!(again.authed_bearer(&h));
+        assert!(!again.authed_bearer(&hdrs(&[("authorization", "Bearer forged")])));
+
+        // Signing out ends it for later restarts too.
+        again.logout_app(&h);
+        assert!(!again.authed_bearer(&h));
+        assert!(!restarted().authed_bearer(&h));
+
+        // A new password ends every earlier sign-in.
+        let LoginResult::Ok(token) = restarted()
+            .login_app("1.2.3.4", "operator", "hunter22")
+            .await
+        else {
+            panic!("right password refused");
+        };
+        let h = hdrs(&[("authorization", &format!("Bearer {token}"))]);
+        assert!(restarted().authed_bearer(&h));
+        let new_hash = bcrypt::hash("hunter23", 4).unwrap();
+        let changed = OperatorAuth::with_password_hash("operator", &new_hash)
+            .unwrap()
+            .with_app_token_file(file.clone());
+        assert!(!changed.authed_bearer(&h));
+        assert!(!restarted().authed_bearer(&h));
+    }
+
+    #[test]
+    fn unreadable_app_token_file_starts_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("operator-app-tokens.json");
+        std::fs::write(&file, "not json").unwrap();
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = OperatorAuth::with_password_hash("operator", &hash)
+            .unwrap()
+            .with_app_token_file(file.clone());
+        assert!(!auth.authed_bearer(&hdrs(&[("authorization", "Bearer x")])));
+        // Rewritten as a valid, empty file.
+        let f: AppTokenFile = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(f.tokens.is_empty());
+
+        // A directory in the way: logged, and the mint still runs.
+        let blocked = dir.path().join("dir");
+        std::fs::create_dir(&blocked).unwrap();
+        let auth = OperatorAuth::with_password_hash("operator", &hash)
+            .unwrap()
+            .with_app_token_file(blocked);
+        assert!(!auth.authed_bearer(&hdrs(&[("authorization", "Bearer x")])));
+        // Login off: nothing to keep.
+        let _ = OperatorAuth::open().with_app_token_file(file);
     }
 
     #[tokio::test]

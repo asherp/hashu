@@ -1700,6 +1700,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             Some(hash) => {
                 crate::operator_auth::OperatorAuth::with_password_hash(&args.operator_user, hash)
                     .context("--operator-password-hash")?
+                    .with_app_token_file(args.data_dir.join("operator-app-tokens.json"))
             }
             None => {
                 anyhow::ensure!(
