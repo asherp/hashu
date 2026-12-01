@@ -74,8 +74,10 @@ section > h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; let
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; min-width: 0; }
 .card h3 { margin: 0 0 6px; font-size: 18px; }
 .card p { margin: 0; color: var(--ink-2); }
-.card.lead { grid-column: 1 / -1; border-color: var(--brand); }
+.card.lead, .card.wide { grid-column: 1 / -1; }
+.card.lead { border-color: var(--brand); }
 .card.lead h3 { color: var(--brand); }
+.sub-h { margin: 28px 0 12px; font-size: 18px; }
 .num { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: var(--brand-fill); color: var(--brand); font-weight: 700; margin-bottom: 10px; }
 .flow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-weight: 600; margin: 4px 0 0; }
 .flow span { background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px; }
@@ -200,8 +202,16 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
     <h2>Who it's for</h2>
     <div class="grid2">
       <div class="card lead"><h3>Miners: earn more than your pool pays</h3><p>Run your rigs through a Hashu mine and set your own ask, above hashprice. While nobody is redeeming, the mine's Stratum proxy passes your hashrate straight through to your usual pool, so it earns what it earns today. When a buyer redeems, the proxy lends your rigs to the buyer's pool, and those hashes were already paid for at your ask, up front, straight to you, by the payment method you choose. Keep your ask above hashprice and every hash you sell earns more than your pool would have paid.</p><a class="waitlist-link" href="/waitlist/" hidden style="display:inline-block;margin-top:10px">Get a hosted mine: join the waitlist</a></div>
-      <div class="card"><h3>Anyone who wants to buy bitcoin privately</h3><p>Buying bitcoin usually means an exchange that ties the coins to your identity. With Hashu you buy hashes instead, with Lightning, USDT or USDC, and redeem them at the pool you choose, which pays freshly mined coins with no transaction history straight to your own bitcoin address. Blind signatures mean the mine can't link who paid to which pool the work went to. A Hashu mine never pays out bitcoin itself, so the coins come from the pool, not from the mine.</p></div>
-      <div class="card"><h3>Lightning node runners: free up inbound, get private coins</h3><p>Paying a Hashu mine's Lightning invoice spends outbound liquidity from your channels and frees up inbound capacity, much like a Loop Out. Point the hashrate you bought at your own pool account and the pool pays you on-chain in freshly mined coins with no transaction history. Blind signatures mean the mine can't link the invoice you paid to the pool the work went to, so those coins aren't tied to your public channels.</p></div>
+      <div class="card wide"><h3>Anyone who wants to buy bitcoin privately</h3><p>Buying bitcoin usually means an exchange that ties the coins to your identity. With Hashu you buy hashes instead, with Lightning, USDT or USDC, and redeem them at the pool you choose, which pays freshly mined coins with no transaction history straight to your own bitcoin address. Blind signatures mean the mine can't link who paid to which pool the work went to. A Hashu mine never pays out bitcoin itself, so the coins come from the pool, not from the mine.</p></div>
+    </div>
+    <h3 class="sub-h">Other applications</h3>
+    <div class="grid2">
+      <div class="card"><h3>Free up Lightning inbound, get private coins</h3><p>Paying a Hashu mine's Lightning invoice spends outbound liquidity from your channels and frees up inbound capacity, much like a Loop Out. Point the hashrate you bought at your own pool account and the pool pays you on-chain in freshly mined coins with no transaction history. Blind signatures mean the mine can't link the invoice you paid to the pool the work went to, so those coins aren't tied to your public channels.</p></div>
+      <div class="card"><h3>Build a reputation as a miner</h3><p>Every hour a Hashu mine signs its hardest shares, posts them on Nostr and timestamps them on Bitcoin. That public <a href="https://mint.hashu.io/reliability/">reliability record</a> lets buyers check how well you deliver before they buy from you.</p></div>
+      <div class="card"><h3>Speculate on hashprice</h3><p>Hashes aren't pegged to sats: what they mine moves with difficulty and the price of bitcoin. Vouchers don't expire, so you can buy when you think hashes are cheap and redeem when you choose.</p></div>
+      <div class="card"><h3>Sell future hashrate in advance</h3><p>Plan the hashrate you'll run in coming difficulty epochs and sell those epochs now, against the plan. The work is delivered once each epoch starts, and buyers can compare your plan with what each past epoch delivered.</p></div>
+      <div class="card"><h3>Lock in future hashprice</h3><p>Buy vouchers for a coming difficulty epoch at today's price. Their work is delivered once that epoch starts, whatever hashprice has done by then.</p></div>
+      <div class="card"><h3>Earn sats from home mining</h3><p>A Bitaxe or other small rig can sell its hashes too. It keeps mining solo or at your own pool while nobody is redeeming, and earns your ask whenever a buyer's redemption borrows it.</p></div>
     </div>
     <p class="unit" style="margin-top:20px"><b>Good to know:</b> what your pool pays depends on network difficulty, pool luck and pool fees, so it isn't a fixed rate. How fast the work is delivered depends on the mine, so check the mine's estimated delivery time. Pools pay out once your balance passes their payout threshold. At low volume, a purchase and a redemption close together in time can still hint that they're linked. <b>Miners:</b> your ask is a fixed price in sats and vouchers don't expire, so hashes you've already sold are delivered at the price they sold for even if hashprice rises later. Raise your ask when hashprice moves.</p>
   </section>
