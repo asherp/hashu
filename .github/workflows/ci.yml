@@ -192,3 +192,69 @@ jobs:
           git push -q --force \
             "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" \
             badges
+
+  # The mine against the Cashu spec (https://github.com/cashubtc/nuts):
+  # conformance/ starts it as the live one runs (epochs on, fake
+  # Lightning) and checks every NUT it declares in its info, with an
+  # independent client (cashu-ts). What it doesn't declare (bolt11 melt:
+  # Hashu never pays out sats) is skipped, not failed.
+  conformance:
+    name: NUT conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc (cdk-signatory build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: conformance
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: conformance/package-lock.json
+
+      - name: Build the mine
+        run: cargo build -p hashu --bin hashu --locked
+
+      - name: Install the conformance client
+        working-directory: conformance
+        run: npm ci
+
+      - name: Check the mine against the NUTs it declares
+        run: conformance/run.sh target/debug/hashu
+
+      - name: Job summary
+        if: always()
+        run: |
+          [ -f conformance/conformance.xml ] || exit 0
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import xml.etree.ElementTree as ET
+          root = ET.parse("conformance/conformance.xml").getroot()
+          print("### NUT conformance\n\n| NUT | check | result |\n|---|---|---|")
+          for suite in root.iter("testsuite"):
+              for case in suite.findall("testcase"):
+                  skip, fail = case.find("skipped"), case.find("failure")
+                  if skip is not None and skip.get("type") == "todo":
+                      result = "known deviation: " + (skip.get("message") or "")
+                  elif fail is not None:
+                      result = "**fail**"
+                  elif skip is not None:
+                      result = "skipped: " + (skip.get("message") or "")
+                  else:
+                      result = "pass"
+                  print(f"| {suite.get('name')} | {case.get('name')} | {result} |")
+          PY
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nut-conformance
+          path: conformance/conformance.xml
+          if-no-files-found: ignore
