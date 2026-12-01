@@ -14,10 +14,20 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_hashu");
 
-/// A loopback address nothing listens on yet.
+/// A loopback address nothing listens on yet, and not handed to another
+/// test in this run: tests run in parallel, and the kernel may give a port
+/// freed here to the next `bind(0)` before the mint binds it.
 fn free_addr() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+    static ISSUED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    loop {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut issued = ISSUED.lock().unwrap_or_else(|e| e.into_inner());
+        if !issued.contains(&addr.port()) {
+            issued.push(addr.port());
+            return addr.to_string();
+        }
+    }
 }
 
 /// `hashu mint run` with only `PATH` from this environment (no HASHU_* or
@@ -72,7 +82,16 @@ fn exits(mut c: Command) -> Output {
 /// Starting with `extra` fails, and the error names `needle`.
 fn refuses(extra: &[&str], needle: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let out = exits(mint_run(dir.path(), extra));
+    let mut out = exits(mint_run(dir.path(), extra));
+    // Something outside this run took a port between picking and binding:
+    // try again on fresh ports, unless the test is about that port.
+    for _ in 0..3 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if needle.contains("in use") || !err.contains("Address already in use") {
+            break;
+        }
+        out = exits(mint_run(dir.path(), extra));
+    }
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
