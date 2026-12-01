@@ -1,0 +1,16 @@
+{
+  "name": "hashu-conformance",
+  "private": true,
+  "description": "Checks a running Hashu mine against the Cashu NUTs it declares, with an independent client (cashu-ts).",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=conformance.xml nuts.test.mjs"
+  },
+  "dependencies": {
+    "@cashu/cashu-ts": "4.13.0",
+    "@noble/hashes": "2.4.0"
+  }
+}
