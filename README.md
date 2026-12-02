@@ -75,12 +75,12 @@ cleanly and lose nothing.
 | [Hashu wallet](https://github.com/asherp/hashu.me) | main @ `1a65a77` | 2026-12-02 | Yes | Yes, scaled (TiH, PiH, THh) | Yes | Yes | Not tested | Not tested ¹ | Not tested | Yes, held and sent within their epoch | Not offered | Yes |
 | [Cashu.me](https://github.com/cashubtc/cashu.me) | `6939b91` (cashu-ts 4.13) | 2026-12-01 ² | Yes | Partly: `TIH 2,048.00` ³ | Yes | Yes | Not tested | Not tested | Yes, 1:1 | Refused in plain words until the epoch starts, then received | Yes | No |
 | [blindsig](https://github.com/Random21m/blindsig) | 1.26.4 @ `01a49f3` (cashu-ts 4.14) | 2026-12-02 | Yes | Yes: `2,048 tih` ⁴ | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused in plain words, "Receive later" parks the token, one tap claims it once the epoch starts | Yes | No |
+| [cdk-cli](https://github.com/cashubtc/cdk) | 0.18.4 | 2026-12-02 | Yes, with `--unit tih` ⁶ | Yes: `2048 tih` | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused with the mine's text, behind "Unknown error response"; keep the token and receive it again once the epoch starts | Yes | No ⁷ |
 | Minibits | — | — | Not yet tested | | | | | | | | | |
 | Nutstash | — | — | Not yet tested | | | | | | | | | |
 | eNuts | — | — | Not yet tested | | | | | | | | | |
 | Macadamia | — | — | Not yet tested | | | | | | | | | |
 | Zeus (Cashu) | — | — | Not yet tested ⁵ | | | | | | | | | |
-| cdk-cli | — | — | Not yet tested | | | | | | | | | |
 
 All tests ran against a local Hashu mine with epochs on and a fake
 Lightning backend, not against the live mine. "Epoch change" means
@@ -108,6 +108,12 @@ which starts at block X … Keep the token and receive it then."
 5. A source read on 2026-11-06 suggested Zeus's Cashu wallet only holds
    `sat`, and that Minibits only knows a fixed list of units. Neither has
    been tried against a Hashu mine.
+6. cdk-cli's default unit is `sat`, and a mine with no `sat` unit answers
+   that with "Unknown Keyset", so every command needs `--unit tih`. An
+   order under the minimum shows "Amount must be between `0` and `0` is
+   `0`": cdk-cli drops the mine's numbers from the error.
+7. `cdk-cli melt --method` only takes `bolt11`, `bolt12`, `bip353` and
+   `onchain`, so the `hashrate` and `epoch` methods can't be reached.
 
 Stock wallets don't check the mine's 1,024 TiH minimum before asking for
 an invoice, so an order under it shows the mine's raw range error.
