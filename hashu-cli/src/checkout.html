@@ -624,7 +624,7 @@ const POOLS = [
   { id: 'f2pool', name: 'F2Pool', url: 'stratum+tcp://btc.f2pool.com:1314', worker: 'account.hashu', hint: 'Your F2Pool account name, then .hashu. Check the spelling: F2Pool accepts unknown names.' },
   { id: 'foundry', name: 'Foundry USA', url: 'stratum+tcp://btc.foundryusapool.com:3333', worker: 'account.hashu', hint: 'Your Foundry account, then .hashu. Take the exact URL from your Foundry portal.' },
   { id: 'ckpool-solo', name: 'solo.ckpool.org (solo, lottery)', url: 'stratum+tcp://solo.ckpool.org:3333', worker: 'bc1q….hashu', hint: 'Your BTC address, plus an optional .label. Pays only if a block is found.' },
-  { id: 'public-pool', name: 'public-pool.io (solo, lottery)', url: 'stratum+tcp://public-pool.io:21496', worker: 'bc1q….hashu', hint: 'Your BTC address, plus an optional .label. Pays only if a block is found.' },
+  { id: 'public-pool', name: 'public-pool.io (solo, lottery)', url: 'stratum+ssl://public-pool.io:4333', worker: 'bc1q….hashu', hint: 'Your BTC address, plus an optional .label. Pays only if a block is found.' },
 ]
 const POOL_NOTE = $('r-pool-note').innerHTML
 for (const p of POOLS) $('r-pool-pick').add(new Option(p.name, p.id))
