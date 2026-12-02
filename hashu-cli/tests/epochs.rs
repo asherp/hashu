@@ -517,6 +517,63 @@ async fn vouchers_follow_the_epochs() {
             "{detail}"
         );
     }
+    // Paying a redemption request with them gets the same plain refusal,
+    // and spends nothing.
+    let checkout = {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let meter = Arc::new(hashu_proxy::meter::HashrateMeter::new(
+            Arc::new(hashu_proxy::ProxyMetrics::default()),
+            ledger.clone(),
+            Duration::from_secs(60),
+        ));
+        let state = Arc::new(
+            hashu_cli::checkout::CheckoutState::new(
+                h.url.clone(),
+                h.url.clone(),
+                Arc::new(hashu_cli::operator::MintControls::new(0)),
+                None,
+                None,
+                vec![],
+                1,
+                1 << 20,
+                ledger,
+                h.mint.clone(),
+                meter,
+                Arc::new(hashu_cli::orders::OrderBook::new()),
+            )
+            .with_epochs(Some(h.epochs.clone())),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = hashu_cli::checkout::router(state);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    };
+    let created: serde_json::Value = h
+        .http
+        .post(format!("{checkout}/checkout/api/redeem-request"))
+        .json(&serde_json::json!({ "pool_url": "stratum+tcp://pool.example:3333", "worker_name": "w", "amount_tih": 2048 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let r = h
+        .http
+        .post(format!("{checkout}/checkout/api/redeem-request/{id}/pay"))
+        .json(&serde_json::json!({ "id": id, "unit": "tih", "proofs": bought }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let e: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(e["code"], hashu_cli::epochs::FUTURE_EPOCH_CODE, "{e}");
+    assert!(e["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("These hashes are dated to epoch 15"));
     // Current-epoch inputs pass the guard to cdk as before.
     let spendable = buy(&h.wallet().await, 1024).await;
     let ok = h
