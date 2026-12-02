@@ -541,18 +541,211 @@ async fn future_mint(
     }
 }
 
-/// Refuse the standard `POST /v1/mint/{method}` for a future-epoch quote:
-/// it would sign the live keyset for TiH sold against a later epoch.
+/// NUT-00 error code for vouchers dated to an epoch that hasn't started.
+/// Hashu's own, among the input errors (11xxx) and outside the keyset
+/// range (12xxx): wallets built on cashu-ts read any 12xxx code as "my
+/// keysets are stale", reload, retry, and then show their own internal
+/// message instead of the mint's. With this code the mint's words reach the
+/// user ("Error receiving tokens: These hashes are dated to epoch …").
+pub const FUTURE_EPOCH_CODE: u32 = 11099;
+
+/// Why inputs from keysets `ids` can't be spent yet, if any of them is
+/// dated to an epoch that hasn't started: the earliest such epoch and the
+/// message for the wallet.
+pub fn future_inputs_refusal<'a>(
+    epochs: &Epochs,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Option<(u64, String)> {
+    let clock = epochs.clock()?;
+    let known = epochs.keysets();
+    // Keysets cdk already has (current, expired) are fine; only the rest
+    // can be future ones, and deriving those is the slow part.
+    let unknown: Vec<&str> = ids
+        .into_iter()
+        .filter(|id| !known.contains_key(*id))
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    let epoch = epochs.future_epochs().find(|e| {
+        epochs
+            .keyset_for(*e)
+            .is_some_and(|k| unknown.contains(&k.id.to_string().as_str()))
+    })?;
+    Some((epoch, future_epoch_message(&clock, epoch)))
+}
+
+/// "These hashes are dated to epoch 461, which starts at block 929,376
+/// (in about 3 days). Keep the token and receive it then."
+pub fn future_epoch_message(clock: &EpochClock, epoch: u64) -> String {
+    let hours = clock.hours_until(epoch);
+    let when = if hours < 1.5 {
+        "within the hour".to_string()
+    } else if hours < 48.0 {
+        format!("in about {} hours", hours.round() as u64)
+    } else {
+        format!("in about {} days", (hours / 24.0).round() as u64)
+    };
+    format!(
+        "These hashes are dated to epoch {epoch}, which starts at block {} ({when}). \
+         Keep the token and receive it then.",
+        group_thousands(start_height(epoch))
+    )
+}
+
+fn group_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// State of [`guard`]: the mint's epochs and the cdk mint whose database
+/// records future-epoch swaps.
+#[derive(Clone)]
+pub struct Guard {
+    pub epochs: Arc<Epochs>,
+    pub mint: Arc<Mint>,
+}
+
+/// A swap that stays inside one future epoch (every input and output names
+/// its keyset): the mine checks and signs it itself, since cdk doesn't
+/// know that keyset yet, and records it in cdk's database like its own
+/// swaps, so the inputs stay spent once the epoch starts and cdk takes
+/// over. This is how future vouchers change hands before their epoch:
+/// wallets that keep the inputs' keyset for the outputs (Hashu's) can send
+/// and receive them; a wallet that asks for the live keyset gets the
+/// plain refusal instead. `None` when the request is not such a swap.
+async fn future_swap(g: &Guard, v: &Value) -> Option<Response> {
+    let ids = |key: &str, field: &str| -> Option<Vec<cdk::nuts::Id>> {
+        v[key]
+            .as_array()?
+            .iter()
+            .map(|x| x[field].as_str()?.parse().ok())
+            .collect()
+    };
+    let epoch = g
+        .epochs
+        .future_swap_epoch(&ids("inputs", "id")?, &ids("outputs", "id")?)?;
+    let refuse = |code: u32, detail: String| {
+        Some(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "detail": detail, "code": code })),
+            )
+                .into_response(),
+        )
+    };
+    let request: cdk::nuts::SwapRequest = match serde_json::from_value(v.clone()) {
+        Ok(r) => r,
+        Err(e) => return refuse(10000, format!("invalid swap request: {e}")),
+    };
+    let sigs = match g.epochs.swap_future(epoch, &request) {
+        Ok(s) => s,
+        Err(e) => return refuse(11000, e),
+    };
+    match record_future_swap(&g.mint, &request, &sigs).await {
+        Ok(()) => {
+            tracing::info!(
+                epoch,
+                inputs = request.inputs().len(),
+                "swapped vouchers inside a future epoch"
+            );
+            Some(Json(json!({ "signatures": sigs })).into_response())
+        }
+        Err((code, detail)) => refuse(code, detail),
+    }
+}
+
+/// Record a future-epoch swap in cdk's database in one transaction, as
+/// cdk records its own: inputs spent, outputs and their signatures stored
+/// (so NUT-07 reports the inputs spent and NUT-09 restores the outputs).
+/// cdk refuses an input it has already seen, which is the double-spend
+/// check, and an output it has already signed.
+async fn record_future_swap(
+    mint: &Mint,
+    request: &cdk::nuts::SwapRequest,
+    sigs: &[cdk::nuts::BlindSignature],
+) -> Result<(), (u32, String)> {
+    use cdk::cdk_database::Error as DbError;
+    use cdk_common::mint::{Operation, OperationKind};
+    let db_err = |e: DbError| (10000, format!("database: {e}"));
+    let total = |a: u64| cdk::Amount::from(a);
+    let issued: u64 = request.outputs().iter().map(|o| u64::from(o.amount)).sum();
+    let redeemed: u64 = request.inputs().iter().map(|p| u64::from(p.amount)).sum();
+    let operation = Operation::new(
+        uuid::Uuid::new_v4(),
+        OperationKind::Swap,
+        total(issued),
+        total(redeemed),
+        total(redeemed - issued),
+        None,
+        None,
+    );
+    let db = mint.localstore();
+    let mut tx = db.begin_transaction().await.map_err(db_err)?;
+    let mut proofs = match tx
+        .add_proofs(request.inputs().clone(), None, &operation)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(match e {
+                DbError::AttemptUpdateSpentProof => (11001, "Token already spent".into()),
+                DbError::Duplicate => (11002, "Token is pending".into()),
+                e => db_err(e),
+            });
+        }
+    };
+    if let Err(e) = Mint::update_proofs_state(&mut tx, &mut proofs, cdk::nuts::State::Spent).await {
+        let _ = tx.rollback().await;
+        return Err((11001, e.to_string()));
+    }
+    if let Err(e) = tx
+        .add_blinded_messages(None, request.outputs(), &operation)
+        .await
+    {
+        let _ = tx.rollback().await;
+        return Err(match e {
+            DbError::Duplicate => (11005, "Duplicate outputs".into()),
+            e => db_err(e),
+        });
+    }
+    let secrets: Vec<_> = request.outputs().iter().map(|o| o.blinded_secret).collect();
+    if let Err(e) = tx.add_blind_signatures(&secrets, sigs, None).await {
+        let _ = tx.rollback().await;
+        return Err(db_err(e));
+    }
+    tx.commit().await.map_err(db_err)
+}
+
+/// Guard the standard endpoints against what epochs add:
+/// - `POST /v1/mint/{method}` for a future-epoch quote: it would sign the
+///   live keyset for TiH sold against a later epoch.
+/// - `POST /v1/swap` and `POST /v1/melt/{method}` with inputs dated to an
+///   epoch that hasn't started: cdk doesn't know that keyset yet and would
+///   answer "Unknown Keyset", which wallets misread as stale keysets. Say
+///   plainly when the vouchers can be spent instead ([`FUTURE_EPOCH_CODE`]).
 pub async fn guard(
-    State(epochs): State<Arc<Epochs>>,
+    State(g): State<Guard>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let epochs = &g.epochs;
     let path = req.uri().path();
-    let is_mint = req.method() == axum::http::Method::POST
-        && path.starts_with("/v1/mint/")
-        && !path.starts_with("/v1/mint/quote");
-    if !is_mint || epochs.purchases().is_empty() {
+    let post = req.method() == axum::http::Method::POST;
+    let is_mint = post && path.starts_with("/v1/mint/") && !path.starts_with("/v1/mint/quote");
+    let spends = post
+        && (path == "/v1/swap"
+            || (path.starts_with("/v1/melt/") && !path.starts_with("/v1/melt/quote")));
+    let check_mint = is_mint && !epochs.purchases().is_empty();
+    if !check_mint && !spends {
         return next.run(req).await;
     }
     let (parts, body) = req.into_parts();
@@ -560,18 +753,47 @@ pub async fn guard(
         return error(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
     };
     if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-        let mut ids: Vec<&str> = v["quote"].as_str().into_iter().collect();
-        if let Some(qs) = v["quotes"].as_array() {
-            ids.extend(
-                qs.iter()
-                    .filter_map(|q| q.as_str().or_else(|| q["quote"].as_str())),
-            );
+        if check_mint {
+            let mut ids: Vec<&str> = v["quote"].as_str().into_iter().collect();
+            if let Some(qs) = v["quotes"].as_array() {
+                ids.extend(
+                    qs.iter()
+                        .filter_map(|q| q.as_str().or_else(|| q["quote"].as_str())),
+                );
+            }
+            if let Some(id) = ids.into_iter().find(|id| epochs.purchase(id).is_some()) {
+                return with_cors(error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "quote {id} buys a future epoch; issue it at /v1/hashu/epochs/mint/{id}"
+                    ),
+                ));
+            }
         }
-        if let Some(id) = ids.into_iter().find(|id| epochs.purchase(id).is_some()) {
-            return with_cors(error(
-                StatusCode::BAD_REQUEST,
-                format!("quote {id} buys a future epoch; issue it at /v1/hashu/epochs/mint/{id}"),
-            ));
+        if spends {
+            let mut ids: Vec<&str> = v["inputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["id"].as_str())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if parts.uri.path() == "/v1/swap" {
+                if let Some(res) = future_swap(&g, &v).await {
+                    return with_cors(res);
+                }
+            }
+            if let Some((epoch, detail)) = future_inputs_refusal(epochs, ids) {
+                tracing::debug!(epoch, path = %parts.uri.path(), "refused future-epoch inputs");
+                return with_cors(
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "detail": detail, "code": FUTURE_EPOCH_CODE })),
+                    )
+                        .into_response(),
+                );
+            }
         }
     }
     next.run(axum::extract::Request::from_parts(
@@ -584,8 +806,8 @@ pub async fn guard(
 /// List the future epochs the horizon reaches as inactive keysets in
 /// `GET /v1/keysets`, and serve their keys at `GET /v1/keys/{id}`, so
 /// wallets can recognise a future-epoch voucher. cdk itself still does not
-/// know them, so the mint refuses to swap or redeem them until their epoch
-/// starts.
+/// know them: until their epoch starts the mint swaps them only into the
+/// same epoch ([`guard`]) and refuses to redeem them.
 pub async fn list_future_keysets(
     State(epochs): State<Arc<Epochs>>,
     req: axum::extract::Request,
@@ -643,4 +865,43 @@ pub async fn list_future_keysets(
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thousands_are_grouped() {
+        assert_eq!(group_thousands(0), "0");
+        assert_eq!(group_thousands(999), "999");
+        assert_eq!(group_thousands(1_000), "1,000");
+        assert_eq!(group_thousands(929_376), "929,376");
+        assert_eq!(group_thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn the_message_says_when_the_epoch_starts() {
+        // 100 blocks into epoch 10: epoch 11 starts in 1,916 blocks.
+        let clock = EpochClock::new(10 * 2016 + 100);
+        let m = future_epoch_message(&clock, 11);
+        assert!(m.starts_with("These hashes are dated to epoch 11, which starts at block 22,176 (in about 13 days)."), "{m}");
+        assert!(m.ends_with("Keep the token and receive it then."), "{m}");
+        // Near the boundary: hours, then "within the hour".
+        let m = future_epoch_message(&EpochClock::new(11 * 2016 - 20), 11);
+        assert!(m.contains("(in about 3 hours)"), "{m}");
+        let m = future_epoch_message(&EpochClock::new(11 * 2016 - 2), 11);
+        assert!(m.contains("(within the hour)"), "{m}");
+    }
+
+    #[test]
+    fn only_future_keysets_are_refused() {
+        let epochs = Epochs::open(&[7u8; 32], (0..8).map(|i| 1u64 << i).collect(), None).unwrap();
+        // No clock yet: nothing to say.
+        assert_eq!(future_inputs_refusal(&epochs, ["00ab"]), None);
+        epochs.set_clock(EpochClock::new(10 * 2016 + 100));
+        // No inputs, or none the mint lacks: nothing refused.
+        assert_eq!(future_inputs_refusal(&epochs, []), None);
+        assert_eq!(future_inputs_refusal(&epochs, ["00deadbeefdeadbe"]), None);
+    }
 }
