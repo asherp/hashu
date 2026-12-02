@@ -294,6 +294,11 @@ pub struct CheckoutState {
     pub router: std::sync::OnceLock<Arc<hashu_proxy::router::Router>>,
     /// The on-chain rail, when on: where each order's payment stands.
     pub onchain: Option<OnchainPayments>,
+    /// The mine's epochs, when on: payment requests refuse vouchers dated
+    /// to an epoch that hasn't started with the plain refusal.
+    pub epochs: Option<Arc<hashu_mint::epoch::Epochs>>,
+    /// Redemption payment requests (NUT-18) waiting for TiH.
+    pub(crate) redeem_requests: crate::redeem_request::RequestBook,
     checkouts: Mutex<HashMap<String, Arc<Mutex<Checkout>>>>,
 }
 
@@ -333,6 +338,8 @@ impl CheckoutState {
             rigs: None,
             router: std::sync::OnceLock::new(),
             onchain: None,
+            epochs: None,
+            redeem_requests: Default::default(),
             checkouts: Mutex::new(HashMap::new()),
         }
     }
@@ -363,6 +370,11 @@ impl CheckoutState {
 
     pub fn with_onchain(mut self, onchain: Option<OnchainPayments>) -> Self {
         self.onchain = onchain;
+        self
+    }
+
+    pub fn with_epochs(mut self, epochs: Option<Arc<hashu_mint::epoch::Epochs>>) -> Self {
+        self.epochs = epochs;
         self
     }
 
@@ -427,6 +439,7 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
                 .layer(from_fn(allow_any_origin)),
         )
         .route("/api/redeem", post(paid_redeem))
+        .merge(crate::redeem_request::routes())
         .route("/checkout/order/{id}", get(page))
         .route("/checkout/api/order/{id}", get(order))
         .route("/checkout/api/order/{id}/stop", post(stop_order))
@@ -437,7 +450,7 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
 /// the public, read-only checkout APIs: price and limits, and a
 /// redemption's progress by its id. Plain GETs need no preflight. The
 /// Cashu `/v1` API gets the same header from cdk-axum.
-async fn allow_any_origin(req: axum::extract::Request, next: Next) -> Response {
+pub(crate) async fn allow_any_origin(req: axum::extract::Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     res.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -449,7 +462,7 @@ async fn allow_any_origin(req: axum::extract::Request, next: Next) -> Response {
 /// CORS preflight for the redeemer's stop, pause and resume: a wallet on
 /// another origin posts JSON there. Anyone may ask; only the holder of the
 /// stop secret gets anything done.
-async fn preflight() -> Response {
+pub(crate) async fn preflight() -> Response {
     (
         StatusCode::NO_CONTENT,
         [
@@ -572,11 +585,11 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn err(code: StatusCode, msg: impl ToString) -> Response {
+pub(crate) fn err(code: StatusCode, msg: impl ToString) -> Response {
     (code, Json(json!({ "error": msg.to_string() }))).into_response()
 }
 
-async fn fresh_wallet(url: &str) -> anyhow::Result<Wallet> {
+pub(crate) async fn fresh_wallet(url: &str) -> anyhow::Result<Wallet> {
     let seed: [u8; 64] = std::array::from_fn(|_| rand::random());
     let db = cdk_sqlite::wallet::memory::empty().await?;
     Ok(Wallet::new(
@@ -590,7 +603,7 @@ async fn fresh_wallet(url: &str) -> anyhow::Result<Wallet> {
 
 /// A QR code as a compact SVG: one path, each row's dark runs as
 /// rectangles, so an animated token QR stays a few KB per frame.
-fn qr_svg(data: &str) -> Option<String> {
+pub(crate) fn qr_svg(data: &str) -> Option<String> {
     let code =
         qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L).ok()?;
     let w = code.width();
@@ -996,7 +1009,7 @@ const MAX_BLANKS: usize = 64;
 /// redeemer's own wallet (the checkout page makes them in the browser).
 /// The mint signs the redemption's change on them, so only their maker can
 /// unblind it. Without them, an early settle returns nothing.
-fn blank_outputs(v: &Value) -> Result<Option<Vec<cdk::nuts::BlindedMessage>>, Response> {
+pub(crate) fn blank_outputs(v: &Value) -> Result<Option<Vec<cdk::nuts::BlindedMessage>>, Response> {
     match &v["outputs"] {
         Value::Null => Ok(None),
         o => {
@@ -1017,7 +1030,7 @@ fn blank_outputs(v: &Value) -> Result<Option<Vec<cdk::nuts::BlindedMessage>>, Re
 /// only the redeemer knows (the checkout page derives it from the key in
 /// the order link's `#fragment`). Showing the secret to
 /// `POST /checkout/api/order/{id}/stop` stops the redemption early.
-fn stop_hash(v: &Value) -> Result<Option<String>, Response> {
+pub(crate) fn stop_hash(v: &Value) -> Result<Option<String>, Response> {
     match &v["stop_hash"] {
         Value::Null => Ok(None),
         Value::String(h)
@@ -1142,7 +1155,7 @@ impl RedeemTarget {
     /// worker_name, worker_password? }`; entries with an empty URL are
     /// skipped.
     #[allow(clippy::result_large_err)]
-    fn from_json(v: &Value) -> Result<Self, Response> {
+    pub(crate) fn from_json(v: &Value) -> Result<Self, Response> {
         let mut t = Self::primary_from_json(v)?;
         let list = match &v["fallback_pools"] {
             Value::Null => Vec::new(),
@@ -1216,6 +1229,22 @@ async fn spend_for_hashrate(
     blanks: Option<Vec<cdk::nuts::BlindedMessage>>,
     stop_hash: Option<String>,
 ) -> Response {
+    match open_redemption(s, wallet, checked, target, blanks, stop_hash).await {
+        Ok(v) => Json(v).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// [`spend_for_hashrate`], answering with the opened order as JSON
+/// (`redemption_id`, `amount_tih`, `status_url`, `order_id`, `order_path`).
+pub(crate) async fn open_redemption(
+    s: &CheckoutState,
+    wallet: &Wallet,
+    checked: CheckedToken,
+    target: &RedeemTarget,
+    blanks: Option<Vec<cdk::nuts::BlindedMessage>>,
+    stop_hash: Option<String>,
+) -> Result<Value, Response> {
     let amount = checked.unspent_tih;
     let pool_url = &target.pool_url;
     let mut request = json!({
@@ -1239,11 +1268,16 @@ async fn spend_for_hashrate(
         .await
     {
         Ok(q) => q,
-        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("redeem quote failed: {e}")),
+        Err(e) => {
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                format!("redeem quote failed: {e}"),
+            ))
+        }
     };
     let quote_id = match cdk::mint::QuoteId::from_str(&quote.id) {
         Ok(q) => q,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e)),
     };
     // Melt the token's unspent proofs as they are, with the redeemer's
     // blanks. Nothing passes through a server-side wallet, so the server
@@ -1252,12 +1286,12 @@ async fn spend_for_hashrate(
     let with_change = blanks.is_some();
     let melt = cdk::nuts::MeltRequest::new(quote_id, checked.unspent, blanks);
     if let Err(e) = s.mint.melt(&melt).await {
-        return err(
+        return Err(err(
             StatusCode::BAD_REQUEST,
             format!(
                 "redeem failed: {e}. If your wallet already spent this token, send a fresh one"
             ),
-        );
+        ));
     }
     let order_id = new_order_id();
     s.orders.insert(Order {
@@ -1270,14 +1304,13 @@ async fn spend_for_hashrate(
         stop_hash,
     });
     tracing::info!(redemption = %rid, amount_tih = amount, %pool_url, with_change, "checkout redemption opened");
-    Json(json!({
+    Ok(json!({
         "redemption_id": rid.to_string(),
         "amount_tih": amount,
         "status_url": format!("/checkout/api/redemption/{rid}"),
         "order_id": order_id,
         "order_path": format!("/checkout/order/{order_id}"),
     }))
-    .into_response()
 }
 
 /// Why a pasted token can't be redeemed. `code` is stable for the page;
@@ -1575,7 +1608,7 @@ async fn redemption(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>)
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

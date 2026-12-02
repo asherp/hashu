@@ -1410,7 +1410,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .with_encrypted_pools_only(args.encrypted_pools_only)
         .with_stratum(stratum.clone())
         .with_rigs(rigs.clone())
-        .with_onchain(onchain_rail.clone()),
+        .with_onchain(onchain_rail.clone())
+        .with_epochs(epochs.clone()),
     );
 
     let waitlist = if args.waitlist {

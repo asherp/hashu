@@ -905,3 +905,218 @@ async fn operator_pause_blocks_resume_and_waives_the_floor() {
     assert_eq!(v["state"], "settled");
     assert_eq!(paid_state(&h, &quote_id).await, MeltQuoteState::Paid);
 }
+
+/// The mint and the checkout on one listener, as `hashu mint run` serves
+/// them, so a payment request's POST target (under the public URL) reaches
+/// the checkout. Returns the shared URL and the checkout state.
+async fn serve_mine(h: &Harness) -> (String, Arc<CheckoutState>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let meter = Arc::new(HashrateMeter::new(
+        Arc::new(ProxyMetrics::default()),
+        h.ledger.clone(),
+        Duration::from_secs(60),
+    ));
+    let state = Arc::new(CheckoutState::new(
+        h.url.clone(),
+        url.clone(),
+        Arc::new(MintControls::new(0)),
+        None,
+        None,
+        vec!["bolt11".into()],
+        2,
+        1000,
+        h.ledger.clone(),
+        h.mint.clone(),
+        meter,
+        Arc::new(OrderBook::new()),
+    ));
+    let app = cdk_axum::create_mint_router(h.mint.clone(), vec![HASHRATE.to_string()])
+        .await
+        .unwrap()
+        .merge(hashu_cli::checkout::router(state.clone()));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, state)
+}
+
+async fn post_raw(url: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let r = reqwest::Client::new()
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let code = r.status().as_u16();
+    (code, r.json().await.unwrap_or_default())
+}
+
+/// Whether the mint still counts every proof in `proofs` as unspent.
+async fn all_unspent(h: &Harness, proofs: &cdk::nuts::Proofs) -> bool {
+    let state = h
+        .mint
+        .check_state(&cdk::nuts::CheckStateRequest {
+            ys: proofs.ys().unwrap(),
+        })
+        .await
+        .unwrap();
+    state
+        .states
+        .iter()
+        .all(|s| s.state == cdk::nuts::State::Unspent)
+}
+
+/// A stock cdk wallet redeems by paying the mine's NUT-18 request: it
+/// knows nothing of the `hashrate` melt, it just pays a `creqA` over HTTP
+/// POST. The mine melts the TiH as hashrate to the pool stored with the
+/// request, with the blanks the page made for change.
+#[tokio::test(flavor = "multi_thread")]
+async fn stock_wallet_redeems_by_paying_a_payment_request() {
+    use cdk::nuts::nut18::{PaymentRequest, TransportType};
+    let h = harness(10).await;
+    let (mine, _) = serve_mine(&h).await;
+    let api = format!("{mine}/checkout/api/redeem-request");
+
+    // Refusals before anything is stored.
+    let pool = |extra: serde_json::Value| {
+        let mut v = serde_json::json!({
+            "pool_url": "stratum+tcp://pool.example:3333",
+            "worker_name": "bob.rig1",
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    for (body, needle) in [
+        (pool(serde_json::json!({})), "positive whole number"),
+        (pool(serde_json::json!({ "amount_tih": 1 })), "at least 2"),
+        (
+            pool(serde_json::json!({ "amount_tih": 1001 })),
+            "at most 1000",
+        ),
+        (
+            pool(serde_json::json!({ "amount_tih": 2.5 })),
+            "positive whole number",
+        ),
+        (
+            serde_json::json!({ "pool_url": "http://x", "worker_name": "w", "amount_tih": 8 }),
+            "pool must be",
+        ),
+    ] {
+        let (code, v) = post_raw(&api, body).await;
+        assert_eq!(code, 400, "{v}");
+        assert!(
+            v["error"].as_str().unwrap().contains(needle),
+            "{needle}: {v}"
+        );
+    }
+
+    // The page's blanks for change, as on a pasted-token redemption.
+    let keyset = h
+        .mint
+        .keysets()
+        .keysets
+        .into_iter()
+        .find(|k| k.unit == tih_unit() && k.active)
+        .unwrap();
+    let blanks = PreMintSecrets::blank(keyset.id, Amount::from(8)).unwrap();
+    let created = post_json(
+        &api,
+        pool(serde_json::json!({ "amount_tih": 8, "outputs": blanks.blinded_messages() })),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_string();
+    assert!(created["qr"].as_str().unwrap().starts_with("<svg"));
+    let req = PaymentRequest::from_str(created["request"].as_str().unwrap()).unwrap();
+    assert_eq!(req.payment_id.as_deref(), Some(id.as_str()));
+    assert_eq!(req.amount.map(u64::from), Some(8));
+    assert_eq!(req.unit, Some(CurrencyUnit::Custom("tih".into())));
+    assert_eq!(req.mints, vec![MintUrl::from_str(&mine).unwrap()]);
+    assert_eq!(req.transports[0]._type, TransportType::HttpPost);
+    assert_eq!(
+        req.transports[0].target,
+        format!("{mine}/checkout/api/redeem-request/{id}/pay")
+    );
+    let status_url = format!("{api}/{id}");
+    assert_eq!(get_json(&status_url).await["state"], "unpaid");
+
+    // The stock wallet pays it.
+    h.wallet.pay_request(req.clone(), None).await.unwrap();
+    assert_eq!(u64::from(h.wallet.total_balance().await.unwrap()), 2);
+    let paid = get_json(&status_url).await;
+    assert_eq!(paid["state"], "paid", "{paid}");
+    assert_eq!(paid["amount_tih"], 8);
+    let rid: hashu_core::redemption::RedemptionId =
+        paid["redemption_id"].as_str().unwrap().parse().unwrap();
+    let r = opened(&h.ledger, &rid).await;
+    assert_eq!(r.pool_url, "stratum+tcp://pool.example:3333");
+    assert_eq!(r.worker_name, "bob.rig1");
+    assert_eq!(r.amount_tih, 8);
+    let order = get_json(&format!(
+        "{mine}/checkout/api/order/{}",
+        paid["order_id"].as_str().unwrap()
+    ))
+    .await;
+    assert_eq!(order["change"]["state"], "open", "{order}");
+
+    // Paid once: another payment is refused and spends nothing.
+    let left = h.wallet.get_unspent_proofs().await.unwrap();
+    let payload =
+        |id: &str| serde_json::json!({ "id": id, "mint": mine, "unit": "tih", "proofs": left });
+    let (code, v) = post_raw(&format!("{api}/{id}/pay"), payload(&id)).await;
+    assert_eq!(code, 409, "{v}");
+    assert!(all_unspent(&h, &left).await);
+
+    // Too little for a request: refused, nothing spent, and it stays payable.
+    let small = post_json(&api, pool(serde_json::json!({ "amount_tih": 4 }))).await;
+    let small_id = small["id"].as_str().unwrap();
+    let (code, v) = post_raw(&format!("{api}/{small_id}/pay"), payload(small_id)).await;
+    assert_eq!(code, 400, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("holds 2 unspent"),
+        "{v}"
+    );
+    assert!(all_unspent(&h, &left).await);
+    assert_eq!(
+        get_json(&format!("{api}/{small_id}")).await["state"],
+        "unpaid"
+    );
+
+    // Payloads that don't fit the request.
+    let (code, v) = post_raw(&format!("{api}/{small_id}/pay"), payload(&id)).await;
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("another payment request"));
+    let mut sat = payload(small_id);
+    sat["unit"] = "sat".into();
+    let (code, _) = post_raw(&format!("{api}/{small_id}/pay"), sat).await;
+    assert_eq!(code, 400);
+    let mut empty = payload(small_id);
+    empty["proofs"] = serde_json::json!([]);
+    let (code, _) = post_raw(&format!("{api}/{small_id}/pay"), empty).await;
+    assert_eq!(code, 400);
+    let (code, _) = post_raw(
+        &format!("{api}/{small_id}/pay"),
+        serde_json::json!({ "x": 1 }),
+    )
+    .await;
+    assert_eq!(code, 400);
+    for bad in ["nope", &"0".repeat(32)] {
+        let (code, _) = post_raw(&format!("{api}/{bad}/pay"), payload(bad)).await;
+        assert_eq!(code, 404, "{bad}");
+        let r = reqwest::get(format!("{api}/{bad}")).await.unwrap();
+        assert_eq!(r.status(), 404);
+    }
+    assert!(all_unspent(&h, &left).await);
+
+    // Browsers on other origins may post the payment (Cashu.me does).
+    let pre = reqwest::Client::new()
+        .request(reqwest::Method::OPTIONS, format!("{api}/{small_id}/pay"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre.status(), 204);
+    assert_eq!(pre.headers()["access-control-allow-origin"], "*");
+}

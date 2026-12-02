@@ -177,6 +177,13 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
   <!-- 4. redeem -->
   <section class="card" id="s-redeem">
     <h2>Redeem TiH as hashrate</h2>
+    <div class="row"><div class="seg" id="r-mode" role="tablist"><button type="button" data-m="token" class="on">Paste a token</button><button type="button" data-m="request">Pay from a wallet</button></div></div>
+    <div id="r-req-amount-box" hidden style="display:flex;flex-direction:column;gap:8px">
+      <label class="f">How much to redeem (TiH)
+        <input type="number" id="r-req-amount" min="1" step="1" inputmode="numeric">
+      </label>
+      <p class="note" id="r-req-amount-note">Fill in your pool below and get a payment request. Pay it from any Cashu wallet that pays requests over HTTP (Cashu.me, cdk-cli <code>pay-request</code>), and mining starts when the TiH arrive. Nothing leaves your wallet until you pay.</p>
+    </div>
     <div class="tok" id="r-token-card" hidden>
       <div><div class="amt" id="r-token-amt"></div><div class="sub" id="r-token-sub"></div></div>
       <button type="button" id="btn-change-token">Change token</button>
@@ -221,6 +228,13 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
     <p class="tok-msg" id="r-check" hidden></p>
     <p class="note seller" id="seller-redeem" hidden></p>
     <button class="act primary" id="btn-redeem">Send me the hashrate</button>
+    <div id="r-req" hidden style="display:flex;flex-direction:column;gap:8px">
+      <h3 style="margin:8px 0 0;font-size:16px">Pay this request from your wallet</h3>
+      <div class="qr" id="r-req-qr"></div>
+      <textarea id="r-req-text" readonly></textarea>
+      <div class="row"><button class="act primary" id="btn-copy-req">Copy request</button><a class="act" id="btn-open-req" target="_blank" rel="noopener" style="text-decoration:none;color:inherit">Open in wallet</a><button class="act" id="btn-cancel-req">Start over</button></div>
+      <p class="tok-msg busy" id="r-req-msg">Waiting for your wallet to pay…</p>
+    </div>
     <p class="note">The mine's miners switch to your pool and mine under your worker name until the TiH in the token is delivered.</p>
   </section>
 
@@ -729,6 +743,7 @@ $('btn-redeem').disabled = true
 // before the token is spent. A failure or a plain stratum+tcp link is
 // shown, and a second click sends anyway.
 const REDEEM_LABEL = $('btn-redeem').textContent
+let REDEEM_LABEL_NOW = null
 const poolKey = () => [$('r-pool').value.trim(), $('r-worker').value.trim(), $('r-password').value].join('\n')
 function checkMsg (m, bad) {
   const el = $('r-check')
@@ -737,7 +752,7 @@ function checkMsg (m, bad) {
   el.className = 'tok-msg' + (bad ? ' bad' : '')
 }
 for (const id of ['r-pool', 'r-worker', 'r-password', 'r-pool-pick']) {
-  $(id).addEventListener('input', () => { st.poolAck = null; checkMsg(''); $('btn-redeem').textContent = REDEEM_LABEL })
+  $(id).addEventListener('input', () => { st.poolAck = null; checkMsg(''); $('btn-redeem').textContent = REDEEM_LABEL_NOW || REDEEM_LABEL })
 }
 async function poolCheckPasses () {
   const key = poolKey()
@@ -747,11 +762,11 @@ async function poolCheckPasses () {
   try {
     c = await post('api/pool-check', { pool_url: $('r-pool').value, worker_name: $('r-worker').value, worker_password: $('r-password').value })
   } catch (e) {
-    $('btn-redeem').textContent = REDEEM_LABEL
+    $('btn-redeem').textContent = REDEEM_LABEL_NOW || REDEEM_LABEL
     if (e.body && e.body.error) { checkMsg(e.body.error, true); return false }
     return true // An older mint, or the check itself failed: don't block.
   }
-  $('btn-redeem').textContent = REDEEM_LABEL
+  $('btn-redeem').textContent = REDEEM_LABEL_NOW || REDEEM_LABEL
   if (c.refused) { checkMsg(c.refusal, true); return false }
   if (c.ok && c.encrypted) { checkMsg(`Pool connected and accepted your worker (${c.transport === 'sv2' ? 'Stratum V2' : 'TLS'}).`); return true }
   const parts = []
@@ -763,8 +778,100 @@ async function poolCheckPasses () {
   $('btn-redeem').textContent = 'Send anyway'
   return false
 }
+// Redeem by paying a NUT-18 payment request from any wallet: the page
+// makes the change blanks as for a pasted token, the mine stores them with
+// the pool and hands back a creqA request; once a wallet pays it, the
+// order page opens with the blanks' key, as after a pasted token.
+const REQ_KEY = 'hashu.checkout.redeemRequest'
+function reqSaved () { try { return JSON.parse(localStorage.getItem(REQ_KEY) || 'null') } catch { return null } }
+function reqSave (v) { try { v ? localStorage.setItem(REQ_KEY, JSON.stringify(v)) : localStorage.removeItem(REQ_KEY) } catch {} }
+function reqAmount () { const n = Number($('r-req-amount').value); return Number.isInteger(n) && n > 0 ? n : 0 }
+function setMode (m) {
+  st.mode = m
+  for (const b of $('r-mode').children) b.classList.toggle('on', b.dataset.m === m)
+  const req = m === 'request'
+  $('r-req-amount-box').hidden = !req
+  $('r-req-amount-box').style.display = req ? 'flex' : 'none'
+  $('r-token-entry').style.display = req ? 'none' : ($('r-token-card').hidden ? 'flex' : 'none')
+  if (req) $('r-token-card').hidden = true
+  else if (st.tokenOk) showTokenCard(true)
+  REDEEM_LABEL_NOW = req ? 'Get a payment request' : REDEEM_LABEL
+  $('btn-redeem').textContent = REDEEM_LABEL_NOW
+  updateRedeemButton()
+}
+function updateRedeemButton () {
+  if (st.mode === 'request') {
+    const min = (st.info && st.info.min_redeem_tih) || 1
+    $('btn-redeem').disabled = !!st.reqPolling || reqAmount() < min
+  } else $('btn-redeem').disabled = !st.tokenOk
+}
+for (const b of $('r-mode').children) b.addEventListener('click', () => setMode(b.dataset.m))
+$('r-req-amount').addEventListener('input', updateRedeemButton)
+function showRequest (r) {
+  $('r-req').hidden = false
+  $('r-req').style.display = 'flex'
+  $('r-req-qr').innerHTML = r.qr || ''
+  $('r-req-qr').hidden = !r.qr
+  $('r-req-text').value = r.request
+  $('btn-open-req').href = `cashu:${r.request}`
+  $('btn-redeem').hidden = true
+  $('r-req-msg').className = 'tok-msg busy'
+  $('r-req-msg').textContent = `Waiting for your wallet to pay ${Number(r.amount_tih).toLocaleString()} TiH…`
+}
+function hideRequest () {
+  clearTimeout(st.reqPolling); st.reqPolling = null
+  reqSave(null)
+  $('r-req').hidden = true
+  $('r-req').style.display = 'none'
+  $('btn-redeem').hidden = false
+  updateRedeemButton()
+}
+async function pollRequest (saved) {
+  try {
+    const r = await api(`api/redeem-request/${saved.id}`)
+    if (r.state === 'paid' && r.order_id) {
+      reqSave(null)
+      location.href = `order/${r.order_id}#k=${saved.key}&n=${saved.n}&i=${saved.ks}`
+      return
+    }
+  } catch (e) {
+    if (e.body && e.body.error && /No such payment request/.test(e.body.error)) {
+      $('r-req-msg').className = 'tok-msg bad'
+      $('r-req-msg').textContent = e.body.error
+      reqSave(null)
+      st.reqPolling = null
+      return
+    }
+  }
+  st.reqPolling = setTimeout(() => pollRequest(saved), 2000)
+}
+$('btn-copy-req').addEventListener('click', () => copy($('r-req-text').value, $('btn-copy-req')))
+$('btn-cancel-req').addEventListener('click', hideRequest)
+async function createRequest () {
+  if (!(await poolCheckPasses())) return
+  const amount = reqAmount()
+  const C = await loadChange()
+  const ks = ((await mintApi('v1/keysets')).keysets || []).find((k) => k.active && String(k.unit).toLowerCase() === 'tih')
+  if (!ks) throw new Error('The mine has no active TiH keyset.')
+  const key = C.newKey(), n = C.blankCount(amount)
+  const outputs = C.blanks(key, n, ks.id)
+  const fallback_pools = $('r-backup-pool').value.trim()
+    ? [{ pool_url: $('r-backup-pool').value, worker_name: $('r-backup-worker').value, worker_password: $('r-backup-password').value }]
+    : []
+  const r = await post('api/redeem-request', { amount_tih: amount, pool_url: $('r-pool').value, worker_name: $('r-worker').value, worker_password: $('r-password').value, fallback_pools, outputs, stop_hash: C.stopHash(key) })
+  const saved = { id: r.id, key, n, ks: ks.id, request: r.request, qr: r.qr, amount_tih: r.amount_tih, expires_ms: r.expires_ms }
+  reqSave(saved)
+  alertMsg('')
+  showRequest(saved)
+  st.reqPolling = setTimeout(() => pollRequest(saved), 2000)
+}
 $('btn-redeem').addEventListener('click', async () => {
   if (!agreed('seller-redeem')) return
+  if (st.mode === 'request') {
+    $('btn-redeem').disabled = true
+    try { await createRequest() } catch (e) { alertMsg(e.message) } finally { updateRedeemButton() }
+    return
+  }
   $('btn-redeem').disabled = true
   try {
     if (!(await poolCheckPasses())) return
@@ -1013,6 +1120,11 @@ if (ORDER) {
   for (const id of ['steps', 's-buy', 's-pay', 's-token', 's-redeem']) $(id).hidden = true
   pollRedemption()
 } else loadInfo().then(() => {
+  if (!$('r-req-amount').value && st.info) { $('r-req-amount').min = st.info.min_redeem_tih; $('r-req-amount').value = st.info.min_redeem_tih }
+  updateRedeemButton()
+  const saved = reqSaved()
+  if (saved && saved.expires_ms > Date.now() && !h.get('buy') && !h.get('token')) { setMode('request'); showRequest(saved); step('redeem'); pollRequest(saved); return }
+  if (h.has('pay')) { history.replaceState(null, '', location.pathname); setMode('request'); step('redeem'); $('s-redeem').scrollIntoView({ behavior: 'smooth' }); $('r-req-amount').focus(); return }
   if (h.get('buy')) { st.checkout = { id: h.get('buy') }; api(`api/buy/${encodeURIComponent(h.get('buy'))}`).then((c) => { st.checkout = c; showPay(); if (c.token) showToken(); else pollBuy() }).catch((e) => alertMsg(e.message)) }
   else if (h.get('token')) { $('r-token').value = h.get('token'); history.replaceState(null, '', location.pathname); step('redeem'); checkToken(); $('s-redeem').scrollIntoView({ behavior: 'smooth' }) }
   else if (h.get('redemption')) { st.redemption = h.get('redemption'); step('redeem'); pollRedemption() }
