@@ -61,6 +61,57 @@ Over 350 tests across the workspace, including a loopback end-to-end test
 for the proxy that asserts an accepted share gets committed to the
 per-connection share tree (and a rejected one does not).
 
+## Wallet compatibility
+
+Hashu vouchers are ordinary Cashu tokens in the unit `tih`, so any Cashu
+wallet that handles a custom unit can hold them. Only a Hashu-aware
+wallet can redeem them for hashrate, because redemption uses the custom
+NUT-05 `hashrate` method. The mine never pays out sats, so a wallet that
+tries to pay a Lightning invoice from a Hashu mine should be refused
+cleanly and lose nothing.
+
+| Wallet | Version tested | Date | Add mine | Unit display | Buy (Lightning) | Send / receive | P2PK (NUT-11) | HTLC (NUT-14) | Epoch change | Future-epoch vouchers | Lightning payout refused | Redeem hashrate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| [Hashu wallet](https://github.com/asherp/hashu.me) | main @ `1a65a77` | 2026-12-02 | Yes | Yes, scaled (TiH, PiH, THh) | Yes | Yes | Not tested | Not tested ¹ | Not tested | Yes, held and sent within their epoch | Not offered | Yes |
+| [Cashu.me](https://github.com/cashubtc/cashu.me) | `6939b91` (cashu-ts 4.13) | 2026-12-01 ² | Yes | Partly: `TIH 2,048.00` ³ | Yes | Yes | Not tested | Not tested | Yes, 1:1 | Refused in plain words until the epoch starts, then received | Yes | No |
+| [blindsig](https://github.com/Random21m/blindsig) | 1.26.4 @ `01a49f3` (cashu-ts 4.14) | 2026-12-02 | Yes | Yes: `2,048 tih` ⁴ | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused in plain words, "Receive later" parks the token, one tap claims it once the epoch starts | Yes | No |
+| Minibits | — | — | Not yet tested | | | | | | | | | |
+| Nutstash | — | — | Not yet tested | | | | | | | | | |
+| eNuts | — | — | Not yet tested | | | | | | | | | |
+| Macadamia | — | — | Not yet tested | | | | | | | | | |
+| Zeus (Cashu) | — | — | Not yet tested ⁵ | | | | | | | | | |
+| cdk-cli | — | — | Not yet tested | | | | | | | | | |
+
+All tests ran against a local Hashu mine with epochs on and a fake
+Lightning backend, not against the live mine. "Epoch change" means
+vouchers from an expired epoch still count, still send, and swap 1:1
+into the current epoch. "Future-epoch vouchers" are vouchers dated to an
+epoch that hasn't started; the mine refuses to swap them across epochs
+with error code 11099 and the text "These hashes are dated to epoch N,
+which starts at block X … Keep the token and receive it then."
+
+1. The Hashu wallet builds HTLC locks only to answer a NUT-18 payment
+   request that asks for one. The mine passes the NUT-11 and NUT-14
+   checks in [`conformance/`](conformance/).
+2. Cashu.me is pinned to `6939b91` and tested on every hashu.me pull
+   request (`stock-cashu-me` job in hashu.me), plus nightly against
+   upstream main. The future-epoch row reflects the mine's plain-words
+   refusal added on 2026-12-02; before that, Cashu.me showed cashu-ts's
+   internal `StaleKeysetError` text.
+3. Cashu.me formats any three-letter unit as a currency: upper case, two
+   decimal places and no PiH or THh scaling. All epochs add up to one
+   total.
+4. blindsig's mint list shows "0 sat" for a mine that only has the `tih`
+   unit while a sat mint is active (it falls back to `sat` instead of the
+   mine's own unit). The balance elsewhere is correct. It also can't use
+   the mint auditor, which only audits sat mints over Lightning.
+5. A source read on 2026-11-06 suggested Zeus's Cashu wallet only holds
+   `sat`, and that Minibits only knows a fixed list of units. Neither has
+   been tried against a Hashu mine.
+
+Stock wallets don't check the mine's 1,024 TiH minimum before asking for
+an invoice, so an order under it shows the mine's raw range error.
+
 ## Build
 
 You need a recent stable Rust toolchain plus `protoc` on `PATH` (the
