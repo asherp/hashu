@@ -474,6 +474,66 @@ async fn vouchers_follow_the_epochs() {
     eprintln!("stock wallet receiving a future-epoch voucher: {refused:?}");
     assert!(refused.is_err());
     assert_eq!(u64::from(stock.total_balance().await.unwrap()), 0);
+    // The refusal says when, in an error wallets show as it is: an input
+    // error (11xxx), not a keyset one (12xxx), which cashu-ts wallets read
+    // as stale keysets and replace with their own message.
+    let outputs = PreMintSecrets::random(
+        h.active(),
+        Amount::from(2048),
+        &SplitTarget::default(),
+        &(0, denoms()).into(),
+    )
+    .unwrap();
+    for (path, body) in [
+        (
+            "/v1/swap",
+            serde_json::json!({ "inputs": bought, "outputs": outputs.blinded_messages() }),
+        ),
+        (
+            "/v1/melt/hashrate",
+            serde_json::json!({ "quote": "00000000-0000-0000-0000-000000000000", "inputs": bought }),
+        ),
+    ] {
+        let r = h.http.post(url(path)).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 400, "{path}");
+        assert_eq!(r.headers()["access-control-allow-origin"], "*", "{path}");
+        let e: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(
+            e["code"],
+            hashu_cli::epochs::FUTURE_EPOCH_CODE,
+            "{path}: {e}"
+        );
+        let detail = e["detail"].as_str().unwrap();
+        assert!(
+            detail
+                .starts_with("These hashes are dated to epoch 15, which starts at block 30,240 ("),
+            "{path}: {detail}"
+        );
+        assert!(
+            detail.ends_with("Keep the token and receive it then."),
+            "{detail}"
+        );
+    }
+    // Current-epoch inputs pass the guard to cdk as before.
+    let spendable = buy(&h.wallet().await, 1024).await;
+    let ok = h
+        .http
+        .post(url("/v1/swap"))
+        .json(&serde_json::json!({
+            "inputs": spendable,
+            "outputs": PreMintSecrets::random(
+                h.active(),
+                Amount::from(1024),
+                &SplitTarget::default(),
+                &(0, denoms()).into(),
+            )
+            .unwrap()
+            .blinded_messages(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ok.status().is_success(), "{}", ok.text().await.unwrap());
     h.epochs.set_clock(tip_in(15));
     h.sync().await;
     h.mint.verify_proofs(bought.clone()).await.unwrap();
