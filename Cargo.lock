@@ -1953,6 +1953,7 @@ dependencies = [
  "bitcoin",
  "cdk",
  "cdk-axum",
+ "cdk-common",
  "cdk-fake-wallet",
  "cdk-sqlite",
  "ciborium",
@@ -1980,6 +1981,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

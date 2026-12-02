@@ -1615,7 +1615,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .unwrap_or_default(),
             )
             .layer(axum::middleware::from_fn_with_state(
-                e.clone(),
+                crate::epochs::Guard {
+                    epochs: e.clone(),
+                    mint: mint.clone(),
+                },
                 crate::epochs::guard,
             ))
             .layer(axum::middleware::from_fn_with_state(

@@ -535,7 +535,10 @@ impl Tenants {
                 .merge(crate::epochs::router(e.clone(), mint.clone()))
                 .merge(crate::planner::public_router(p.clone()))
                 .layer(axum::middleware::from_fn_with_state(
-                    e.clone(),
+                    crate::epochs::Guard {
+                        epochs: e.clone(),
+                        mint: mint.clone(),
+                    },
                     crate::epochs::guard,
                 ))
                 .layer(axum::middleware::from_fn_with_state(

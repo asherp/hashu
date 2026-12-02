@@ -128,7 +128,10 @@ async fn harness() -> Harness {
         .unwrap()
         .merge(hashu_cli::epochs::router(epochs.clone(), mint.clone()))
         .layer(axum::middleware::from_fn_with_state(
-            epochs.clone(),
+            hashu_cli::epochs::Guard {
+                epochs: epochs.clone(),
+                mint: mint.clone(),
+            },
             hashu_cli::epochs::guard,
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -534,13 +537,132 @@ async fn vouchers_follow_the_epochs() {
         .await
         .unwrap();
     assert!(ok.status().is_success(), "{}", ok.text().await.unwrap());
+
+    // Before epoch 15 the vouchers can still change hands: a swap whose
+    // inputs and outputs all name epoch 15's keyset is signed by the mine
+    // itself, and stays in epoch 15.
+    let swap15 = |inputs: &cdk::nuts::Proofs, outputs: &PreMintSecrets| {
+        h.http.post(url("/v1/swap")).json(&serde_json::json!({
+            "inputs": inputs,
+            "outputs": outputs.blinded_messages(),
+        }))
+    };
+    let in15 = |tih: u64| {
+        PreMintSecrets::random(
+            k15.id,
+            Amount::from(tih),
+            &SplitTarget::default(),
+            &(0, denoms()).into(),
+        )
+        .unwrap()
+    };
+    let out = in15(2048);
+    let r = swap15(&bought, &out).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    let sigs: Vec<BlindSignature> =
+        serde_json::from_value(r.json::<serde_json::Value>().await.unwrap()["signatures"].clone())
+            .unwrap();
+    assert!(sigs.iter().all(|s| s.keyset_id == k15.id));
+    let moved = cdk::dhke::construct_proofs(sigs, out.rs(), out.secrets(), &keys).unwrap();
+    // The old vouchers are spent: again, and to anyone, they are refused,
+    // and NUT-07 says so.
+    let again = swap15(&bought, &in15(2048)).send().await.unwrap();
+    assert_eq!(again.status(), 400);
+    let e: serde_json::Value = again.json().await.unwrap();
+    assert_eq!(e["code"], 11001, "{e}");
+    let ys: Vec<String> = bought.iter().map(|p| p.y().unwrap().to_hex()).collect();
+    let states: serde_json::Value = h
+        .http
+        .post(url("/v1/checkstate"))
+        .json(&serde_json::json!({ "Ys": ys }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        states["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["state"] == "SPENT"),
+        "{states}"
+    );
+    // NUT-09 gives the new signatures back to a wallet restoring its seed.
+    let restored: serde_json::Value = h
+        .http
+        .post(url("/v1/restore"))
+        .json(&serde_json::json!({ "outputs": out.blinded_messages() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        restored["signatures"].as_array().unwrap().len(),
+        out.blinded_messages().len(),
+        "{restored}"
+    );
+    // A forged voucher, an unbalanced swap and outputs already signed are
+    // refused like cdk refuses them.
+    let mut forged = moved.clone();
+    forged[0].c = cdk::nuts::SecretKey::generate().public_key();
+    for (what, r) in [
+        ("forged", swap15(&forged, &in15(2048))),
+        ("unbalanced", swap15(&moved, &in15(4096))),
+        ("signed outputs", swap15(&moved, &out)),
+    ] {
+        let r = r.send().await.unwrap();
+        assert_eq!(r.status(), 400, "{what}");
+    }
+    // Spending conditions hold inside a future epoch too: a voucher locked
+    // to a key (NUT-11) needs that key's signature.
+    let key = cdk::nuts::SecretKey::generate();
+    let locked_out = PreMintSecrets::with_conditions(
+        k15.id,
+        Amount::from(2048),
+        &SplitTarget::default(),
+        &cdk::nuts::SpendingConditions::new_p2pk(key.public_key(), None),
+        &(0, denoms()).into(),
+    )
+    .unwrap();
+    let r = swap15(&moved, &locked_out).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let sigs: Vec<BlindSignature> =
+        serde_json::from_value(r.json::<serde_json::Value>().await.unwrap()["signatures"].clone())
+            .unwrap();
+    let locked =
+        cdk::dhke::construct_proofs(sigs, locked_out.rs(), locked_out.secrets(), &keys).unwrap();
+    let r = swap15(&locked, &in15(2048)).send().await.unwrap();
+    assert_eq!(r.status(), 400, "unsigned P2PK input");
+    let mut signed = locked.clone();
+    for p in signed.iter_mut() {
+        p.sign_p2pk(key.clone()).unwrap();
+    }
+    let unlocked_out = in15(2048);
+    let r = swap15(&signed, &unlocked_out).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let sigs: Vec<BlindSignature> =
+        serde_json::from_value(r.json::<serde_json::Value>().await.unwrap()["signatures"].clone())
+            .unwrap();
+    let held = cdk::dhke::construct_proofs(sigs, unlocked_out.rs(), unlocked_out.secrets(), &keys)
+        .unwrap();
+
     h.epochs.set_clock(tip_in(15));
     h.sync().await;
-    h.mint.verify_proofs(bought.clone()).await.unwrap();
-    // From epoch 15 on they are ordinary TiH to any wallet.
+    h.mint.verify_proofs(held.clone()).await.unwrap();
+    // From epoch 15 on they are ordinary TiH to any wallet, and what was
+    // spent before stays spent.
     stock.refresh_keysets().await.unwrap();
-    stock
+    assert!(stock
         .receive_proofs(bought, Default::default(), None, None)
+        .await
+        .is_err());
+    stock
+        .receive_proofs(held, Default::default(), None, None)
         .await
         .unwrap();
     assert_eq!(u64::from(stock.total_balance().await.unwrap()), 2048);

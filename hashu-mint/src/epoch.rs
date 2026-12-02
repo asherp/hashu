@@ -13,6 +13,12 @@
 //!   them from the seed the same way cdk will when the epoch arrives.
 //!   Vouchers dated to a future epoch are signed with that key here, and
 //!   cdk accepts them once it rotates to it: not before the epoch starts.
+//! - **Swaps before the epoch.** Future keysets stay inactive, so no
+//!   wallet issues into one by accident. A swap whose inputs and outputs
+//!   all name the same future keyset is checked and signed here
+//!   ([`Epochs::swap_future`]): future vouchers can change hands before
+//!   their epoch, between wallets that keep the inputs' keyset (Hashu's),
+//!   and never leave their epoch.
 //! - **Conversion.** Melt method [`METHOD`] spends vouchers (cdk checks and
 //!   marks the proofs) and reserves the same TiH in a target epoch:
 //!   `auto` is the current epoch if it has room and otherwise the next
@@ -44,6 +50,7 @@ use cdk::cdk_payment::{
 use cdk::nuts::nut02::KeySetVersion;
 use cdk::nuts::{
     BlindSignature, BlindedMessage, CurrencyUnit, Id, KeySet, MeltQuoteState, MintKeySet,
+    SpendingConditionVerification, SwapRequest,
 };
 use cdk::Amount;
 use futures::stream::{self, BoxStream};
@@ -693,33 +700,124 @@ impl Epochs {
         if keyset.id.to_string() != c.keyset_id {
             return Err("epoch keyset changed; contact the operator".into());
         }
-        let mut sigs = Vec::with_capacity(outputs.len());
-        for o in outputs {
-            if o.keyset_id != keyset.id {
-                return Err(format!(
-                    "outputs must use epoch {}'s keyset {}",
-                    c.epoch, keyset.id
-                ));
-            }
+        if outputs.iter().any(|o| o.keyset_id != keyset.id) {
+            return Err(format!(
+                "outputs must use epoch {}'s keyset {}",
+                c.epoch, keyset.id
+            ));
+        }
+        blind_sign(&keyset, outputs)
+    }
+
+    /// The future epoch whose keyset every input and every output of a
+    /// swap names, if there is one: a swap that stays inside one epoch
+    /// that hasn't started, which the mint signs itself ([`Self::swap_future`]).
+    pub fn future_swap_epoch(&self, inputs: &[Id], outputs: &[Id]) -> Option<u64> {
+        let first = inputs.first()?;
+        if !inputs.iter().chain(outputs).all(|id| id == first) || outputs.is_empty() {
+            return None;
+        }
+        if self
+            .inner
+            .lock()
+            .unwrap()
+            .keysets
+            .contains_key(&first.to_string())
+        {
+            return None;
+        }
+        self.future_epochs()
+            .find(|e| self.keyset_for(*e).is_some_and(|k| k.id == *first))
+    }
+
+    /// Check and sign a swap inside future epoch `epoch` (see
+    /// [`Self::future_swap_epoch`]): every input carries a valid signature
+    /// of that epoch's key and meets its spending conditions (NUT-10/11/14,
+    /// SIG_ALL included), inputs and outputs are distinct and balance, and
+    /// every output names the same keyset. Says nothing about whether the
+    /// inputs are spent: the caller records them in cdk's database, which
+    /// refuses a proof it has seen, before handing the signatures out.
+    pub fn swap_future(
+        &self,
+        epoch: u64,
+        request: &SwapRequest,
+    ) -> Result<Vec<BlindSignature>, String> {
+        let keyset = self
+            .keyset_for(epoch)
+            .ok_or("epochs are not anchored yet")?;
+        let inputs = request.inputs();
+        let outputs = request.outputs();
+        if inputs.is_empty() || outputs.is_empty() {
+            return Err("a swap needs inputs and outputs".into());
+        }
+        if let Some(p) = inputs.iter().find(|p| p.keyset_id != keyset.id) {
+            return Err(format!(
+                "input from keyset {} in a swap inside epoch {epoch}",
+                p.keyset_id
+            ));
+        }
+        if let Some(o) = outputs.iter().find(|o| o.keyset_id != keyset.id) {
+            return Err(format!(
+                "outputs must use epoch {epoch}'s keyset {}, not {}",
+                keyset.id, o.keyset_id
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !inputs.iter().all(|p| seen.insert(p.secret.to_string())) {
+            return Err("duplicate inputs".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !outputs.iter().all(|o| seen.insert(o.blinded_secret)) {
+            return Err("duplicate outputs".into());
+        }
+        let total_in: u64 = inputs.iter().map(|p| u64::from(p.amount)).sum();
+        let total_out: u64 = outputs.iter().map(|o| u64::from(o.amount)).sum();
+        let fee = (inputs.len() as u64 * keyset.input_fee_ppk).div_ceil(1000);
+        if total_in != total_out + fee {
+            return Err(format!(
+                "inputs ({total_in} TiH) and outputs ({total_out} TiH) don't balance"
+            ));
+        }
+        for p in inputs {
             let pair = keyset
                 .keys
-                .get(&o.amount)
-                .ok_or_else(|| format!("no key for amount {}", o.amount))?;
-            let c_ = cdk::dhke::sign_message(&pair.secret_key, &o.blinded_secret)
-                .map_err(|e| e.to_string())?;
-            sigs.push(
-                BlindSignature::new(
-                    o.amount,
-                    c_,
-                    keyset.id,
-                    &o.blinded_secret,
-                    pair.secret_key.clone(),
-                )
-                .map_err(|e| e.to_string())?,
-            );
+                .get(&p.amount)
+                .ok_or_else(|| format!("no key for amount {}", p.amount))?;
+            cdk::dhke::verify_message(&pair.secret_key, p.c, p.secret.as_bytes())
+                .map_err(|_| "a voucher's signature is not valid".to_string())?;
         }
-        Ok(sigs)
+        request
+            .verify_spending_conditions()
+            .map_err(|e| format!("spending conditions not met: {e}"))?;
+        blind_sign(&keyset, outputs)
     }
+}
+
+/// Blind-sign `outputs` with `keyset`'s keys.
+fn blind_sign(
+    keyset: &MintKeySet,
+    outputs: &[BlindedMessage],
+) -> Result<Vec<BlindSignature>, String> {
+    let mut sigs = Vec::with_capacity(outputs.len());
+    for o in outputs {
+        let pair = keyset
+            .keys
+            .get(&o.amount)
+            .ok_or_else(|| format!("no key for amount {}", o.amount))?;
+        let c_ = cdk::dhke::sign_message(&pair.secret_key, &o.blinded_secret)
+            .map_err(|e| e.to_string())?;
+        sigs.push(
+            BlindSignature::new(
+                o.amount,
+                c_,
+                keyset.id,
+                &o.blinded_secret,
+                pair.secret_key.clone(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(sigs)
 }
 
 /// The public half of a keyset, as `/v1/keys` serves it.

@@ -40,6 +40,8 @@ hex = { workspace = true }
 sha2 = { workspace = true }
 cdk = { version = "0.16", default-features = false, features = ["mint", "wallet"] }
 cdk-axum = "0.16"
+cdk-common = "0.16"
+uuid = { version = "1", features = ["v4"] }
 cdk-sqlite = "0.16"
 # Operator dashboard telemetry in the ops database (src/telemetry.rs).
 tokio-postgres = "0.7"
