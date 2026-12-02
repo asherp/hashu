@@ -65,15 +65,19 @@ per-connection share tree (and a rejected one does not).
 
 Hashu vouchers are ordinary Cashu tokens in the unit `tih`, so any Cashu
 wallet that handles a custom unit can hold them. Only a Hashu-aware
-wallet can redeem them for hashrate, because redemption uses the custom
-NUT-05 `hashrate` method. The mine never pays out sats, so a wallet that
+wallet can melt them for hashrate itself, because that uses the custom
+NUT-05 `hashrate` method. Any other wallet that pays NUT-18 payment
+requests over HTTP can still redeem: set the pool on the mine's
+`/checkout/` page under **Pay from a wallet** (or `POST
+/checkout/api/redeem-request`), and pay the `creqA…` request it shows.
+The mine melts the TiH it receives as hashrate to that pool. The mine never pays out sats, so a wallet that
 tries to pay a Lightning invoice from a Hashu mine should be refused
 cleanly and lose nothing.
 
 | Wallet | Version tested | Date | Add mine | Unit display | Buy (Lightning) | Send / receive | P2PK (NUT-11) | HTLC (NUT-14) | Epoch change | Future-epoch vouchers | Lightning payout refused | Redeem hashrate |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | [Hashu wallet](https://github.com/asherp/hashu.me) | main @ `1a65a77` | 2026-12-02 | Yes | Yes, scaled (TiH, PiH, THh) | Yes | Yes | Not tested | Not tested ¹ | Not tested | Yes, held and sent within their epoch | Not offered | Yes |
-| [Cashu.me](https://github.com/cashubtc/cashu.me) | `6939b91` (cashu-ts 4.13) | 2026-12-01 ² | Yes | Partly: `TIH 2,048.00` ³ | Yes | Yes | Not tested | Not tested | Yes, 1:1 | Refused in plain words until the epoch starts, then received | Yes | No |
+| [Cashu.me](https://github.com/cashubtc/cashu.me) | `6939b91` (cashu-ts 4.13) | 2026-12-01 ² | Yes | Partly: `TIH 2,048.00` ³ | Yes | Yes | Not tested | Not tested | Yes, 1:1 | Refused in plain words until the epoch starts, then received | Yes | Yes, by paying the mine's payment request ⁶ |
 | [blindsig](https://github.com/Random21m/blindsig) | 1.26.4 @ `01a49f3` (cashu-ts 4.14) | 2026-12-02 | Yes | Yes: `2,048 tih` ⁴ | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused in plain words, "Receive later" parks the token, one tap claims it once the epoch starts | Yes | No |
 | Minibits | — | — | Not yet tested | | | | | | | | | |
 | Nutstash | — | — | Not yet tested | | | | | | | | | |
@@ -108,6 +112,10 @@ which starts at block X … Keep the token and receive it then."
 5. A source read on 2026-11-06 suggested Zeus's Cashu wallet only holds
    `sat`, and that Minibits only knows a fixed list of units. Neither has
    been tried against a Hashu mine.
+6. Tested 2026-12-02: Cashu.me opens the `creqA…` request as "Payment
+   request via HTTP" with the amount fixed, and Pay posts the TiH to the
+   mine, which opens the redemption. cdk-cli 0.18.4 `pay-request` does the
+   same. Wallets that only pay requests over Nostr can't pay these yet.
 
 Stock wallets don't check the mine's 1,024 TiH minimum before asking for
 an invoice, so an order under it shows the mine's raw range error.
