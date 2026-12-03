@@ -93,6 +93,17 @@ pub fn transport_of(pool_url: &str) -> Option<Transport> {
 /// Dial `pool_url`, subscribe and authorize `worker`. Never errors: a
 /// failure is a [`PoolCheck`] with `ok: false`.
 pub async fn check_pool(pool_url: &str, worker: &str, password: Option<&str>) -> PoolCheck {
+    check_pool_reach(pool_url, worker, password, upstream::Reach::Any).await
+}
+
+/// [`check_pool`] dialing only what `reach` allows: a check anyone can
+/// ask for uses [`upstream::Reach::PublicOnly`].
+pub async fn check_pool_reach(
+    pool_url: &str,
+    worker: &str,
+    password: Option<&str>,
+    reach: upstream::Reach,
+) -> PoolCheck {
     let start = Instant::now();
     let Some(transport) = transport_of(pool_url) else {
         return PoolCheck {
@@ -105,7 +116,7 @@ pub async fn check_pool(pool_url: &str, worker: &str, password: Option<&str>) ->
             elapsed_ms: 0,
         };
     };
-    let outcome = tokio::time::timeout(CHECK_TIMEOUT, handshake(pool_url, worker, password))
+    let outcome = tokio::time::timeout(CHECK_TIMEOUT, handshake(pool_url, worker, password, reach))
         .await
         .unwrap_or_else(|_| {
             Err((
@@ -132,9 +143,10 @@ async fn handshake(
     pool_url: &str,
     worker: &str,
     password: Option<&str>,
+    reach: upstream::Reach,
 ) -> Result<(), (Stage, String)> {
     let up = normalize_upstream(pool_url).ok_or((Stage::Url, "bad pool URL".to_string()))?;
-    let stream = upstream::dial(&up)
+    let stream = upstream::dial_reach(&up, reach)
         .await
         .map_err(|e| (Stage::Connect, format!("could not connect: {e}")))?;
     let (r, mut w) = tokio::io::split(stream);
@@ -248,6 +260,23 @@ mod tests {
             }
         });
         format!("stratum+tcp://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_public_only_check_never_dials_a_private_pool() {
+        let c = check_pool_reach(
+            "stratum+tcp://127.0.0.1:3333",
+            "w",
+            None,
+            upstream::Reach::PublicOnly,
+        )
+        .await;
+        assert!(!c.ok);
+        assert_eq!(c.stage, Some(Stage::Connect));
+        assert!(
+            c.error.as_deref().unwrap().contains("not a public address"),
+            "{c:?}"
+        );
     }
 
     #[tokio::test]

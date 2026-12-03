@@ -387,7 +387,11 @@ async fn setup(redeemer: PoolCfg) -> Setup {
     let default_pool = fake_pool(default_cfg(), tx.clone()).await;
     let redeemer = fake_pool(redeemer, tx).await;
     let ledger = Arc::new(RedemptionLedger::new());
-    let router = Arc::new(Router::new(default_pool, ledger.clone()));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true),
+    );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let (proxy, metrics) = spawn_proxy(router, Some(credit)).await;
     Setup {
@@ -620,12 +624,15 @@ async fn home_pool_miner_idles_at_home_and_is_borrowed_for_redemptions() {
     let redeemer = fake_pool(redeemer_cfg(), tx).await;
     let ledger = Arc::new(RedemptionLedger::new());
     let router = Arc::new(
-        Router::new(default_pool, ledger.clone()).with_home_pools(HomeConfig {
-            solo_upstream: None,
-            allowed_hosts: vec!["127.0.0.1".into()],
-            operator_secret_sha256: None,
-            operator_worker: None,
-        }),
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_home_pools(HomeConfig {
+                solo_upstream: None,
+                allowed_hosts: vec!["127.0.0.1".into()],
+                operator_secret_sha256: None,
+                operator_worker: None,
+            }),
     );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let (proxy, _metrics) = spawn_proxy(router.clone(), Some(credit)).await;
@@ -700,8 +707,12 @@ async fn account_miner_still_uses_the_default_pool_with_home_pools_on() {
     let (tx, mut seen) = mpsc::unbounded_channel();
     let default_pool = fake_pool(default_cfg(), tx).await;
     let ledger = Arc::new(RedemptionLedger::new());
-    let router =
-        Arc::new(Router::new(default_pool, ledger.clone()).with_home_pools(HomeConfig::default()));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_home_pools(HomeConfig::default()),
+    );
     let (proxy, _metrics) = spawn_proxy(router, None).await;
     let mut m = Miner::connect(&proxy, None, false).await;
     assert_eq!(recv(&mut seen).await, auth("default", "miner.1"));
@@ -775,10 +786,13 @@ async fn account_miner_without_home_idles_on_the_default_pool() {
     let default_pool = fake_pool(default_cfg(), tx).await;
     let ledger = Arc::new(RedemptionLedger::new());
     let router = Arc::new(
-        Router::new(default_pool, ledger).with_home_pools(HomeConfig {
-            operator_secret_sha256: Some(secret_hash("op-secret")),
-            ..HomeConfig::default()
-        }),
+        Router::new(default_pool, ledger)
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_home_pools(HomeConfig {
+                operator_secret_sha256: Some(secret_hash("op-secret")),
+                ..HomeConfig::default()
+            }),
     );
     let (proxy, _metrics) = spawn_proxy(router, None).await;
 
@@ -817,6 +831,8 @@ async fn supplier_order_is_filled_by_that_suppliers_rig_only() {
     let ledger = Arc::new(RedemptionLedger::new());
     let router = Arc::new(
         Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
             .with_home_pools(HomeConfig {
                 solo_upstream: None,
                 allowed_hosts: vec!["127.0.0.1".into()],

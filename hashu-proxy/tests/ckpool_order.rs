@@ -63,7 +63,11 @@ async fn read(br: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Value {
 #[tokio::test]
 async fn work_is_held_until_authorize_result() {
     let pool = ckpool_like().await;
-    let router = Arc::new(Router::new(pool, Arc::new(RedemptionLedger::new())));
+    let router = Arc::new(
+        Router::new(pool, Arc::new(RedemptionLedger::new()))
+            // Test pools run on loopback.
+            .with_private_pools(true),
+    );
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = l.local_addr().unwrap();
     drop(l);

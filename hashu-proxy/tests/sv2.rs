@@ -388,7 +388,11 @@ async fn redemption_switches_live_miner_to_sv2_pool() {
     let (pk, _) = keys();
 
     let ledger = Arc::new(RedemptionLedger::new());
-    let router = Arc::new(Router::new(sv1_default_pool().await, ledger.clone()));
+    let router = Arc::new(
+        Router::new(sv1_default_pool().await, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true),
+    );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = probe.local_addr().unwrap();

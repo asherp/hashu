@@ -529,25 +529,16 @@ fn validate(s: Submission) -> Result<Entry, Refusal> {
     })
 }
 
-/// The sender as Caddy reports it. Caddy overwrites `X-Forwarded-For` with
-/// the peer address for untrusted clients, and the mint port is not
-/// published outside the compose network, so the first entry is the
-/// client. Without the header everyone shares one bucket.
-fn client_of(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "unknown".into())
-}
-
 fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
-async fn submit(State(w): State<Arc<Waitlist>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn submit(
+    State(w): State<Arc<Waitlist>>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let form: Submission = if headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -560,7 +551,13 @@ async fn submit(State(w): State<Arc<Waitlist>>, headers: HeaderMap, body: Bytes)
     } else {
         return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send application/json");
     };
-    match w.submit(&client_of(&headers), form) {
+    // Caddy's X-Forwarded-For names the sender; a public peer that reached
+    // the mint directly counts as itself (see `operator_auth::client_of`).
+    let peer = ext
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let client = crate::operator_auth::client_of(&headers, peer);
+    match w.submit(&client, form) {
         Ok(Outcome::Added | Outcome::Ignored) => Json(json!({ "ok": true })).into_response(),
         Ok(Outcome::Duplicate) => Json(json!({ "ok": true, "already": true })).into_response(),
         Err(Refusal::Invalid(m)) => err(StatusCode::BAD_REQUEST, &m),

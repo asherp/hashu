@@ -489,7 +489,7 @@ static POOL_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8
 /// carries `warning` for a plain `stratum+tcp://` pool and `refused` when
 /// this mint takes only encrypted pools (`HASHU_ENCRYPTED_POOLS_ONLY`).
 async fn pool_check(State(s): State<Arc<CheckoutState>>, Json(v): Json<Value>) -> Response {
-    use hashu_proxy::pool_check::{check_pool, transport_of};
+    use hashu_proxy::pool_check::{check_pool_reach, transport_of};
     let field = |k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
     let pool_url = field("pool_url");
     let worker = field("worker_name");
@@ -514,7 +514,15 @@ async fn pool_check(State(s): State<Arc<CheckoutState>>, Json(v): Json<Value>) -
             "too many pool checks right now; try again in a few seconds",
         );
     };
-    let check = check_pool(&pool_url, &worker, password.as_deref()).await;
+    // Dial only public addresses, and the one checked above resolves to
+    // again at dial time: a DNS answer that changed since is refused.
+    let check = check_pool_reach(
+        &pool_url,
+        &worker,
+        password.as_deref(),
+        hashu_proxy::upstream::Reach::PublicOnly,
+    )
+    .await;
     tracing::info!(pool_url = %pool_url, ok = check.ok, transport = ?check.transport, error = ?check.error, "pool check");
     let mut out = serde_json::to_value(&check).unwrap_or_default();
     let refused = s.encrypted_pools_only && !check.encrypted;
@@ -551,60 +559,7 @@ async fn public_pool_host(pool_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Not loopback, private, link-local, shared (CGNAT), multicast,
-/// documentation or unspecified.
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)
-                || (o[0] == 198 && (o[1] & 0xfe) == 18)
-                || o[0] >= 240)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            let v4_in = |hi: u16, lo: u16| {
-                is_public_ip(IpAddr::V4(std::net::Ipv4Addr::from(
-                    (u32::from(hi) << 16) | u32::from(lo),
-                )))
-            };
-            // An IPv4 address carried inside IPv6 (IPv4-compatible ::a.b.c.d,
-            // NAT64 64:ff9b::/96, 6to4 2002::/16) is judged as that address.
-            if s[..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified() {
-                return v4_in(s[6], s[7]);
-            }
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return v4_in(s[6], s[7]);
-            }
-            if s[0] == 0x2002 {
-                return v4_in(s[1], s[2]);
-            }
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                // Deprecated site-local, and NAT64 local-use 64:ff9b:1::/48.
-                || (s[0] & 0xffc0) == 0xfec0
-                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
-                // Discard-only 100::/64.
-                || (s[0] == 0x100 && s[1..4] == [0; 3])
-                || (s[0] == 0x2001 && s[1] == 0x0db8))
-        }
-    }
-}
+use hashu_proxy::upstream::is_public_ip;
 
 pub(crate) fn err(code: StatusCode, msg: impl ToString) -> Response {
     (code, Json(json!({ "error": msg.to_string() }))).into_response()

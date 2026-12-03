@@ -108,6 +108,8 @@ fn run_args(upstream: &str, bind: SocketAddr) -> RunArgs {
         metrics_interval: 0,
         control_bind: None,
         control_allow_open: false,
+        // Test pools run on loopback.
+        allow_private_pools: true,
         home: HomePoolArgs {
             home_pools_off: true,
             ..home()
