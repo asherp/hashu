@@ -1657,4 +1657,30 @@ mod tests {
         assert_ne!(s, StatusCode::OK, "{body}");
         t.stop_all().await;
     }
+
+    /// A supplier router outliving the operator's tenants (during a
+    /// shutdown) answers 503, not a panic.
+    #[tokio::test]
+    async fn supplier_routes_without_tenants_are_unavailable() {
+        let app = supplier_router(SupplierCtx {
+            name: "alice".into(),
+            tenants: std::sync::Weak::new(),
+        });
+        let settings = serde_json::to_value(SupplierSettings::default()).unwrap();
+        for (method, path, body) in [
+            ("GET", "/api/supplier", None),
+            ("GET", "/api/settings", None),
+            ("POST", "/api/settings", Some(settings)),
+            ("POST", "/api/restock", None),
+            ("GET", "/api/plan", None),
+            (
+                "POST",
+                "/api/plan",
+                Some(serde_json::json!({ "epochs": {} })),
+            ),
+        ] {
+            let (s, _) = send(&app, method, "alice.mint.example.com", path, None, body).await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        }
+    }
 }
