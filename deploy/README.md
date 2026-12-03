@@ -507,6 +507,13 @@ Bitaxe-class rig (≈ 1.1 TiH/s) 1,024 TiH is about 15 minutes of hashing. Three
   stands until it sells, so delivery slows rather than the stock vanishing.
   API: `{"live_horizon_hours": 24}`, `null` turns it off,
   `{"restock_live": true}` restocks now.
+  Hashrate bought on a marketplace (NiceHash, Braiins Hashpower) arrives
+  as one large connection that wants a high difficulty from the start
+  (NiceHash: 500,000). Give it the password
+  `pw=<operator secret>,mindiff=1048576`: the proxy never hands that
+  connection less than 1,048,576, tells each pool `d=1048576` and
+  `mining.suggest_difficulty` so it starts there, and still credits
+  shares at the pool's own difficulty.
 - **By hand**, through the API only (the GUI no longer adds manual
   rentals; it lists any left over so you can remove them):
 
