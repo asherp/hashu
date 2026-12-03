@@ -299,4 +299,44 @@ mod tests {
         .await;
         assert_eq!(e["reason"], "could not create an invoice right now");
     }
+
+    /// With phoenixd and a public mint URL, the mint's own tip jar is
+    /// served and its watcher started; the jar's node is asked about paid
+    /// invoices on each tick.
+    #[tokio::test]
+    async fn on_with_phoenixd_serves_the_mint_tip_jar() {
+        // Only this test reads the phoenixd settings in this binary.
+        std::env::set_var("PHOENIXD_URL", "http://127.0.0.1:9");
+        std::env::set_var("PHOENIXD_PASSWORD", "pw");
+        std::env::set_var("PHOENIXD_WEBSOCKET", "off");
+        let dir = tempfile::tempdir().unwrap();
+        let (tip, routes) = setup(
+            &TipsSetting::On,
+            true,
+            Some(" https://mint.example "),
+            dir.path(),
+            vec![],
+        )
+        .unwrap();
+        assert!(tip.unwrap().value.contains("mint.example"));
+        let (_, pay) = get(&routes.unwrap(), LNURLP_PATH).await;
+        assert_eq!(pay["tag"], "payRequest");
+        for k in ["PHOENIXD_URL", "PHOENIXD_PASSWORD", "PHOENIXD_WEBSOCKET"] {
+            std::env::remove_var(k);
+        }
+
+        let jar = TipJar::open(
+            Box::new(Node(true)),
+            nostr::Keys::generate(),
+            "https://mint.example",
+            vec![],
+            dir.path(),
+        )
+        .unwrap();
+        let app = router(Arc::new(jar));
+        let (_, inv) = get(&app, &format!("{CALLBACK_PATH}?amount=21000")).await;
+        assert_eq!(inv["pr"], "lnbc21000fake");
+        use hashu_mint::tips::TipNode;
+        assert!(Node(true).paid(&[1; 32]).await.unwrap().is_none());
+    }
 }
