@@ -617,3 +617,103 @@ async fn send_hashes_hands_back_the_token_when_no_relay_takes_it() {
         }
     }
 }
+
+#[tokio::test]
+async fn send_hashes_delivers_through_a_relay() {
+    let relay = hashu_mint::testing::FakeRelay::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let api = start_with(false, None, Some((tmp.path(), relay.url.as_str()))).await;
+    let (code, v) = api
+        .post(
+            "/api/inbox/send-hashes",
+            json!({ "peer": PEER, "amount_tih": 8, "note": "thanks" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["amount_tih"], 8);
+    assert!(v["token"].as_str().unwrap().starts_with("cashuB"));
+    assert_eq!(relay.events().len(), 1, "one gift wrap");
+    // The sent message is in the conversation.
+    let (_, inbox) = api.get("/api/inbox").await;
+    assert_eq!(inbox["conversations"][0]["peer"], PEER, "{inbox}");
+}
+
+#[tokio::test]
+async fn the_page_the_control_fallback_and_mrr_edges() {
+    let api = start(false, None).await;
+    let page = api.http.get(format!("{}/", api.url)).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.text().await.unwrap().contains("<html"));
+    // Anything else goes to the proxy's control API.
+    let (code, _) = api.get("/no-such-route").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    // A filter change with no running key, and keys MRR turns down.
+    for body in [
+        json!({ "rental_ids": "1,2" }),
+        json!({ "rental_ids": [1, "2"] }),
+        json!({ "rental_ids": 5 }),
+        json!({}),
+        json!({ "key": "k", "secret": "s" }),
+    ] {
+        let (code, v) = api.post("/api/mrr", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let bad_json = api
+        .req(reqwest::Method::POST, "/api/mrr")
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+    // Capacity: every input checked.
+    for body in [
+        json!({ "rentals": "lots" }),
+        json!({ "rentals": [{ "ths": -1, "hours": 1 }] }),
+        json!({ "limit": "yes" }),
+        json!({ "live_horizon_hours": "soon" }),
+        json!({ "live_horizon_hours": 0.01 }),
+    ] {
+        let (code, v) = api.post("/api/capacity", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let (code, v) = api
+        .post(
+            "/api/capacity",
+            json!({ "rentals": [{ "ths": 2, "hours": 3, "label": "r" }], "limit": null, "live_horizon_hours": 24, "restock_live": true }),
+        )
+        .await;
+    assert!(
+        code == StatusCode::OK || code == StatusCode::BAD_REQUEST,
+        "{code}: {v}"
+    );
+}
+
+#[tokio::test]
+async fn saved_settings_that_no_longer_make_sense_are_ignored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("operator-settings.json");
+    std::fs::write(
+        &path,
+        json!({
+            "issuance_paused": true,
+            "markup_bps": -5,
+            "heat_j_per_th": -1.0,
+            "fixed_msat_per_pih": -3.0,
+            "price_source": "astrology",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let api = start(false, Some(&path)).await;
+    assert!(api.controls.issuance_paused());
+    assert_eq!(api.controls.fixed_msat_per_pih(), None);
+
+    // Unreadable or unparsable settings are an error at startup.
+    let controls = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
+    std::fs::write(&path, "not json").unwrap();
+    assert!(controls.persist_to(path.clone()).is_err());
+    assert!(controls.persist_to(tmp.path().to_path_buf()).is_err());
+}

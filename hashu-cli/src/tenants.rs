@@ -1335,6 +1335,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restock_plan_and_sign_up_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tenants_on(dir.path(), 1.0, true, None);
+        let app = app(&t);
+        let alice = "alice.mint.example.com";
+        let op = "mint.example.com";
+
+        // Restock needs the key; without a price set there's nothing to sell.
+        let (s, _) = send(&app, "POST", alice, "/api/restock", Some("nope"), None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, body) = send(&app, "POST", alice, "/api/restock", Some("k3y"), None).await;
+        assert!(
+            s == StatusCode::OK || s == StatusCode::SERVICE_UNAVAILABLE,
+            "{s}: {body}"
+        );
+        // No epochs: no planner.
+        let (s, body) = send(&app, "GET", alice, "/api/plan", None, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("HASHU_EPOCHS"));
+        let plan = json!({"epochs": {"11": 5.0}});
+        let (s, _) = send(&app, "POST", alice, "/api/plan", Some("k3y"), Some(plan)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // Bad settings are refused.
+        let bad = json!({"ask_sats_per_eih": 0, "horizon_hours": 0});
+        let (s, _) = send(&app, "POST", alice, "/api/settings", Some("k3y"), Some(bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(&app, "GET", alice, "/api/settings", Some("nope"), None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        // A browser's preflight is answered without the key.
+        let (s, _) = send(&app, "OPTIONS", alice, "/api/settings", None, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // Sign-up: every field it needs, a free name, and not too many.
+        let join = |v: serde_json::Value| send(&app, "POST", op, "/api/join", None, Some(v));
+        let (s, body) =
+            join(json!({"name": "carol", "ask_sats_per_eih": 600, "horizon_hours": 24})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Lightning address"));
+        let (s, body) = join(
+            json!({"name": "carol", "lightning_address": "x@wallet.example", "horizon_hours": 24}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        let (s, _) = join(json!({"name": "Not A Name!", "lightning_address": "x@wallet.example", "ask_sats_per_eih": 600, "horizon_hours": 24})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = join(json!({"name": "alice", "lightning_address": "x@wallet.example", "ask_sats_per_eih": 600, "horizon_hours": 24})).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        // A wallet without LUD-21 can't take payments here.
+        let (s, body) = join(json!({"name": "dave", "lightning_address": "x@other.example", "ask_sats_per_eih": 600, "horizon_hours": 24})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        let mut last = StatusCode::OK;
+        for i in 0..JOINS_PER_HOUR + 1 {
+            last = join(json!({"name": format!("eve{i}"), "lightning_address": "x@wallet.example", "ask_sats_per_eih": 600, "horizon_hours": 24})).await.0;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn join_on_the_supplier_domain() {
         let dir = tempfile::tempdir().unwrap();
         let t = tenants_on(dir.path(), 0.0, false, Some("example.com"));

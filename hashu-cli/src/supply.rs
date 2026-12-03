@@ -314,6 +314,69 @@ mod tests {
         assert_eq!(p["held_tih"], 200);
     }
 
+    #[tokio::test]
+    async fn saved_rows_reload_and_are_served() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("supply.jsonl");
+        let book = CapacityBook::new();
+        let hour = MS_PER_HOUR;
+        let rental =
+            hashu_mint::capacity::rental_from_json(&json!({ "ths": 10.0, "end_ms": 48 * hour }), 0)
+                .unwrap();
+        book.set_manual_at(vec![rental], 0);
+        let h = SupplyHistory::load(path.clone());
+        assert!(h.observe(&snap(&book, 10), Counts::default(), 10));
+        assert!(h.observe(&snap(&book, hour), Counts::default(), hour));
+        // A bad line is skipped on reload.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("not a row\n");
+        std::fs::write(&path, text).unwrap();
+        let again = Arc::new(SupplyHistory::load(path.clone()));
+        assert_eq!(again.rows().len(), 2);
+
+        let res = router(again)
+            .oneshot(
+                axum::http::Request::get("/v1/hashu/supply")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), 2);
+
+        // A file that can't be written to is logged; the row is kept.
+        let h = SupplyHistory::load(dir.path().to_path_buf());
+        assert!(h.observe(&snap(&book, 2 * hour), Counts::default(), 2 * hour));
+        assert_eq!(h.rows().len(), 1);
+    }
+
+    #[test]
+    fn keeps_only_the_last_two_weeks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("supply.jsonl");
+        let row = Row {
+            at_ms: 0,
+            window_hours: 1.0,
+            supply_tih: 1.0,
+            redeeming_tih: 0.0,
+            held_tih: 0.0,
+            available_tih: 1.0,
+            open_redemptions: 0,
+            sold_total_tih: 0.0,
+            delivered_total_tih: 0.0,
+        };
+        let line = serde_json::to_string(&row).unwrap();
+        std::fs::write(&path, format!("{line}\n").repeat(KEEP_ROWS + 5)).unwrap();
+        assert_eq!(SupplyHistory::load(path).rows().len(), KEEP_ROWS);
+    }
+
     #[test]
     fn no_window_records_nothing() {
         let book = CapacityBook::new();

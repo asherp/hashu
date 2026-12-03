@@ -113,7 +113,7 @@ jobs:
           # as tests are added, never lower it.
           cargo llvm-cov --workspace --all-targets --locked \
             --json --summary-only --output-path coverage-summary.json \
-            --fail-under-lines 90
+            --fail-under-lines 93
           cargo llvm-cov report --summary-only | tee coverage.txt
 
       - name: Job summary

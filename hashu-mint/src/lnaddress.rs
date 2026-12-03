@@ -823,6 +823,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wrong_preimage_or_a_failing_verify_is_not_a_payment() {
+        let server = MockServer::start().await;
+        let hash = wallet(&server, true, 21_000).await;
+        let rail = LnAddressRail::at(url(&server), None)
+            .unwrap()
+            .with_poll_interval(Duration::from_millis(20));
+        assert!(format!("{rail:?}").contains("lnurlp_url"));
+        let r = rail
+            .create_incoming_payment_request(bolt11(21))
+            .await
+            .unwrap();
+        // "Settled", with a preimage that isn't this invoice's.
+        Mock::given(method("GET"))
+            .and(path(format!("/verify/{}", hex::encode(hash))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "OK", "settled": true, "preimage": "00".repeat(32), "pr": "",
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        assert!(rail
+            .check_incoming_payment_status(&r.request_lookup_id)
+            .await
+            .unwrap()
+            .is_empty());
+        // The verify URL breaks: still not paid.
+        Mock::given(method("GET"))
+            .and(path(format!("/verify/{}", hex::encode(hash))))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        assert!(rail
+            .check_incoming_payment_status(&r.request_lookup_id)
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        // Waiting can be cancelled, and the stream ends.
+        let mut events = rail.wait_payment_event().await.unwrap();
+        assert!(rail.is_wait_invoice_active());
+        rail.cancel_wait_invoice();
+        let end = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap();
+        assert!(end.is_none());
+        assert!(!rail.is_wait_invoice_active());
+    }
+
+    #[tokio::test]
     async fn refuses_wallets_without_verify() {
         let server = MockServer::start().await;
         wallet(&server, false, 1000).await;

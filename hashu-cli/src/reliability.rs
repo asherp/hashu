@@ -741,6 +741,110 @@ mod tests {
     const H: u64 = 1_800_000_000; // an hour boundary
 
     #[tokio::test]
+    async fn serves_hours_proofs_and_the_key_document() {
+        use axum::body::Body;
+        use axum::http::Request;
+        let dir = tempfile::tempdir().unwrap();
+        let r = rel(dir.path(), Arc::new(RedemptionLedger::new()));
+        let app = router(r.clone(), "");
+        let get = |uri: &str| {
+            let app = app.clone();
+            let uri = uri.to_string();
+            async move {
+                let res = app
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let ct = res
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .map(|v| v.to_str().unwrap().to_string());
+                (status, ct)
+            }
+        };
+        assert_eq!(
+            get("/v1/hashu/reliability/key").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/v1/hashu/reliability/key.ots").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/v1/hashu/reliability/abc").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/v1/hashu/reliability/5.json").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/v1/hashu/reliability/5.ots").await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        r.step(H + 60, true).await;
+        r.recorder().record("", H + 130, 256.0, &[0; 80]);
+        r.step(H + 3600 + 5, false).await;
+        r.operator
+            .ensure_key_document(vec!["00aa".into()], H)
+            .await
+            .unwrap();
+        let (st, ct) = get(&format!("/v1/hashu/reliability/{H}.json")).await;
+        assert_eq!(
+            (st, ct.as_deref()),
+            (StatusCode::OK, Some("application/json"))
+        );
+        assert_eq!(
+            get(&format!("/v1/hashu/reliability/{H}")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(get("/v1/hashu/reliability/key").await.0, StatusCode::OK);
+        // Proofs, once a calendar has answered.
+        let dirr = r.operator.dir().to_path_buf();
+        std::fs::write(dirr.join("hours").join(format!("{H}.ots")), b"proof").unwrap();
+        std::fs::write(dirr.join("key.ots"), b"proof").unwrap();
+        for uri in [
+            format!("/v1/hashu/reliability/{H}.ots"),
+            "/v1/hashu/reliability/key.ots".into(),
+        ] {
+            let (st, ct) = get(&uri).await;
+            assert_eq!(
+                (st, ct.as_deref()),
+                (StatusCode::OK, Some("application/vnd.opentimestamps.v1"))
+            );
+        }
+        // A mint this daemon doesn't run.
+        let other = router(r.clone(), "nobody");
+        for uri in [
+            "/v1/hashu/reliability/1",
+            "/v1/hashu/reliability/key",
+            "/v1/hashu/reliability/key.ots",
+        ] {
+            let res = other
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runs_every_minute_and_maintains_now_and_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = rel(dir.path(), Arc::new(RedemptionLedger::new()));
+        let run = tokio::spawn(r.clone().run());
+        for _ in 0..3 {
+            tokio::time::advance(TICK).await;
+            tokio::task::yield_now().await;
+        }
+        run.abort();
+        assert!(dir.path().join("reliability/buckets.json").exists());
+    }
+
+    #[tokio::test]
     async fn publishes_each_hour_it_ran_with_work_and_stats() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Arc::new(RedemptionLedger::new());

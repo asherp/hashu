@@ -402,6 +402,110 @@ mod tests {
     use nostr::{EventBuilder, Keys, ToBech32};
     use tower::ServiceExt;
 
+    fn open_with(dir: &std::path::Path, relays: Vec<String>) -> Arc<Reliability> {
+        Reliability::open(
+            dir,
+            "https://mint.example",
+            PublishConfig {
+                relays,
+                calendars: vec![],
+            },
+            Arc::new(RedemptionLedger::new()),
+            Arc::new(|_: &str| 0.0),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn listens_live_and_replies_on_the_senders_inbox_relays() {
+        use hashu_mint::testing::FakeRelay;
+        let relay = FakeRelay::start().await;
+        let theirs = FakeRelay::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let rel = open_with(dir.path(), vec![relay.url.clone()]);
+        let (store, inbox) = rel.inbox("").unwrap();
+        let mint_key = store.keys().public_key();
+        let wallet = Keys::generate();
+        let mut changes = rel.inbox_changes();
+        let listener = tokio::spawn(rel.clone().run_inbox());
+
+        // A message published after the subscription arrives at once; a
+        // wrap to someone else and junk are ignored.
+        let wrap = EventBuilder::private_msg(&wallet, mint_key, "hello mint", [])
+            .await
+            .unwrap();
+        let stranger = EventBuilder::private_msg(&wallet, Keys::generate().public_key(), "x", [])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        relay.insert(stranger);
+        relay.insert(wrap);
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .expect("the message arrives")
+            .unwrap();
+        assert_eq!(inbox.unread(), 1);
+        // A forged wrap that names the mint but can't be opened is skipped.
+        let forged = EventBuilder::new(Kind::GiftWrap, "garbage")
+            .tag(nostr::Tag::public_key(mint_key))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        relay.insert(forged);
+
+        // The wallet reads DMs on its own relay (kind 10050): the reply goes
+        // there too.
+        let inbox_list = EventBuilder::new(Kind::InboxRelays, "")
+            .tag(nostr::Tag::custom(
+                nostr::TagKind::Relay,
+                [theirs.url.replace("ws://", "wss://")],
+            ))
+            .tag(nostr::Tag::custom(
+                nostr::TagKind::Relay,
+                ["http://not-a-relay"],
+            ))
+            .sign_with_keys(&wallet)
+            .unwrap();
+        relay.insert(inbox_list);
+        let msg = rel
+            .send_reply("", &wallet.public_key().to_hex(), "hi back")
+            .await
+            .unwrap();
+        assert_eq!(msg.text, "hi back");
+        let wraps: Vec<_> = relay
+            .events()
+            .into_iter()
+            .filter(|e| e.kind == Kind::GiftWrap)
+            .collect();
+        // Two from the wallet's side, the forged one, and the reply.
+        assert_eq!(wraps.len(), 4);
+        listener.abort();
+
+        // Every relay refuses: the reply is an error, not a lost message.
+        relay.refuse(true);
+        let err = rel
+            .send_reply("", &wallet.public_key().to_hex(), "again")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no relay took the reply"));
+        assert!(rel.send_reply("nope", "x", "y").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn listening_needs_relays() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = open_with(dir.path(), vec![]);
+        // Returns at once instead of waiting forever.
+        tokio::time::timeout(Duration::from_secs(2), rel.clone().run_inbox())
+            .await
+            .unwrap();
+        // A relay that isn't a URL is logged and skipped.
+        let rel = open_with(dir.path(), vec!["not a relay".into()]);
+        let run = tokio::spawn(rel.run_inbox());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        run.abort();
+    }
+
     #[tokio::test]
     async fn inbox_routes_list_dms_and_check_the_dashboard_key() {
         let dir = tempfile::tempdir().unwrap();

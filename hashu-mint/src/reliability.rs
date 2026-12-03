@@ -953,6 +953,132 @@ mod tests {
         assert!(second.content.contains("renamed"));
     }
 
+    /// A calendar that answers every digest with a pending attestation.
+    async fn calendar(ok: bool) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, Request, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/digest"))
+            .respond_with(move |req: &Request| {
+                if !ok {
+                    return ResponseTemplate::new(503);
+                }
+                let mut t = Timestamp::new(req.body.clone());
+                t.attestations.push(hashu_core::ots::Attestation::Pending {
+                    // Not https: never followed for upgrades.
+                    uri: "http://calendar.example".into(),
+                });
+                // And one that is followed but can't be reached.
+                let mut child =
+                    Timestamp::new(hashu_core::ots::Op::Append(vec![1]).apply(&req.body));
+                child
+                    .attestations
+                    .push(hashu_core::ots::Attestation::Pending {
+                        uri: "https://127.0.0.1:9".into(),
+                    });
+                t.ops.push((hashu_core::ots::Op::Append(vec![1]), child));
+                ResponseTemplate::new(200).set_body_bytes(t.serialize().unwrap())
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn posts_to_relays_stamps_and_retries_what_failed() {
+        let relay = crate::testing::FakeRelay::start().await;
+        let down = calendar(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PublishConfig {
+            relays: vec![relay.url.clone()],
+            calendars: vec![down.uri()],
+        };
+        let store = RecordStore::open(dir.path(), "https://m.example", cfg).unwrap();
+
+        // The relay refuses and the calendar is down: stored, not proven.
+        relay.refuse(true);
+        store.publish(record(3600), 7300).await.unwrap();
+        let s = &store.summaries(1)[0];
+        assert_eq!((s.ots, s.relays), (ProofStatus::None, 0));
+        store
+            .ensure_key_document(vec!["00aa".into()], 7300)
+            .await
+            .unwrap();
+        assert!(store.key_document().unwrap().1.is_none());
+
+        // Both come back: maintenance stamps and re-posts.
+        relay.refuse(false);
+        let up = calendar(true).await;
+        let cfg = PublishConfig {
+            relays: vec![relay.url.clone()],
+            calendars: vec![up.uri()],
+        };
+        drop(store);
+        let store = RecordStore::open(dir.path(), "https://m.example", cfg).unwrap();
+        store.maintain(7400).await;
+        let s = &store.summaries(1)[0];
+        assert_eq!((s.ots, s.relays), (ProofStatus::Pending, 1));
+        assert_eq!(relay.events().len(), 1);
+        // The key document is stamped on the next check.
+        store
+            .ensure_key_document(vec!["00aa".into()], 7400)
+            .await
+            .unwrap();
+        assert!(store.key_document().unwrap().1.is_some());
+
+        // A new hour goes straight to the relay and the calendar.
+        store.publish(record(7200), 10_900).await.unwrap();
+        let s = &store.summaries(1)[0];
+        assert_eq!((s.ots, s.relays), (ProofStatus::Pending, 1));
+        // Pending proofs ask their https calendar, which isn't there.
+        store.maintain(11_000).await;
+        assert_eq!(store.summaries(1)[0].ots, ProofStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn a_bad_relay_url_is_logged_not_fatal_and_bitcoin_proofs_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PublishConfig {
+            relays: vec!["not a relay".into()],
+            calendars: vec![],
+        };
+        let store = RecordStore::open(dir.path(), "https://m.example", cfg.clone()).unwrap();
+        store.publish(record(3600), 7300).await.unwrap();
+        assert_eq!(store.summaries(1)[0].relays, 0);
+        // Re-posting fails the same way and changes nothing.
+        store.maintain(7400).await;
+        assert_eq!(store.summaries(1)[0].relays, 0);
+
+        // A finished proof (a Bitcoin attestation) reads as such on reload.
+        let ev = Event::from_json(store.event_json(3600).unwrap()).unwrap();
+        let mut d = DetachedTimestamp::for_digest(ev.id.to_bytes());
+        d.timestamp
+            .attestations
+            .push(hashu_core::ots::Attestation::Bitcoin { height: 900_000 });
+        std::fs::write(store.hour_path(3600, "ots"), d.to_bytes().unwrap()).unwrap();
+        // Junk in the hours folder is skipped.
+        std::fs::write(dir.path().join("hours/x.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("hours/9.json"), "not an event").unwrap();
+        drop(store);
+        let store = RecordStore::open(dir.path(), "https://m.example", cfg).unwrap();
+        let s = &store.summaries(1)[0];
+        assert_eq!((s.ots, s.ots_height), (ProofStatus::Bitcoin, Some(900_000)));
+        assert_eq!(store.relays(), ["not a relay"]);
+        assert!(store.npub().starts_with("npub1"));
+        assert_eq!(store.url(), "https://m.example");
+        assert_eq!(store.work_between(0, 10_000).1, 1);
+    }
+
+    #[test]
+    fn a_damaged_receipt_key_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("receipt.nsec"), "nonsense").unwrap();
+        assert!(
+            RecordStore::open(dir.path(), "https://m.example", PublishConfig::default()).is_err()
+        );
+    }
+
     #[test]
     fn parses_lists() {
         let c = PublishConfig::parse("wss://a, wss://b/", " https://c.example ");
