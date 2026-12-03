@@ -316,6 +316,13 @@ pub fn median_and_worst(mut minutes: Vec<u64>) -> (Option<u64>, Option<u64>) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn header_time_reads_ntime() {
+        let g = hex::decode(GENESIS).unwrap();
+        assert_eq!(header_time(&g), Some(1_231_006_505));
+        assert_eq!(header_time(&g[..70]), None);
+    }
     use super::*;
 
     /// Bitcoin's genesis block header.

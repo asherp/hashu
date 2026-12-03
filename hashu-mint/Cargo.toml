@@ -45,6 +45,10 @@ bitcoin = "0.32"
 # our scripts locally; peers never learn our addresses).
 bip157 = "0.9"
 
+[features]
+# A fake Nostr relay for tests in this and other workspace crates.
+testing = []
+
 [dev-dependencies]
 cdk-sqlite = "0.16"
 cdk-fake-wallet = "0.16"

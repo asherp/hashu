@@ -68,6 +68,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn debug_says_whether_it_is_set() {
+        let d = RigsDown::new();
+        assert!(format!("{d:?}").contains("false"));
+        d.set(Arc::new(|_: Option<&str>| None));
+        assert!(format!("{d:?}").contains("true"));
+    }
+
+    #[test]
     fn nothing_is_down_until_set() {
         let d = RigsDown::new();
         assert_eq!(d.down_since(None), None);

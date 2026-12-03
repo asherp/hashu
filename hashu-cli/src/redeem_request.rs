@@ -548,4 +548,40 @@ mod tests {
         book.insert("new".into(), pending(now_ms()));
         assert_eq!(book.0.lock().unwrap().len(), 1);
     }
+
+    #[test]
+    fn a_full_book_drops_its_oldest_unpaid_request() {
+        let book = RequestBook::default();
+        let now = now_ms();
+        {
+            let mut m = book.0.lock().unwrap();
+            for i in 0..MAX_REQUESTS {
+                m.insert(format!("r{i}"), pending(now + i as u64));
+            }
+            // A payment in flight is never dropped, however old.
+            let mut paying = pending(1);
+            paying.stage = Stage::Paying;
+            m.insert("r0".into(), paying);
+        }
+        book.insert("new".into(), pending(now + MAX_REQUESTS as u64));
+        let m = book.0.lock().unwrap();
+        assert_eq!(m.len(), MAX_REQUESTS);
+        assert!(m.contains_key("r0") && m.contains_key("new"));
+        assert!(!m.contains_key("r1"));
+    }
+
+    #[test]
+    fn a_book_of_payments_in_flight_still_takes_a_new_request() {
+        let book = RequestBook::default();
+        {
+            let mut m = book.0.lock().unwrap();
+            for i in 0..MAX_REQUESTS {
+                let mut p = pending(now_ms());
+                p.stage = Stage::Paying;
+                m.insert(format!("r{i}"), p);
+            }
+        }
+        book.insert("new".into(), pending(now_ms()));
+        assert_eq!(book.0.lock().unwrap().len(), MAX_REQUESTS + 1);
+    }
 }

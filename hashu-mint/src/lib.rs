@@ -22,5 +22,8 @@ pub mod planner;
 pub mod pricing;
 pub mod reliability;
 pub mod stock;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 pub mod tether;
 pub mod tips;

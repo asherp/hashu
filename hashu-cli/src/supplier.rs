@@ -301,7 +301,7 @@ impl SupplierPricer {
     fn horizon(&self) -> f64 {
         self.settings
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .horizon_hours
     }
 
@@ -315,7 +315,10 @@ impl SupplierPricer {
     pub fn refresh(&self, owed_tih: f64, sold_tih: f64, now_ms: u64, force: bool) -> bool {
         let horizon = self.horizon();
         let ths = self.measured_ths();
-        let mut b = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self
+            .book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         b.owed_tih = owed_tih.max(0.0);
         b.sold_tih = sold_tih.max(0.0);
         b.counted = true;
@@ -348,7 +351,10 @@ impl SupplierPricer {
     /// Refused until owed and sold have been counted.
     pub fn restock_now(&self, now_ms: u64) -> Result<SupplierCapacity, String> {
         let (owed, sold, counted) = {
-            let b = self.book.lock().unwrap_or_else(|e| e.into_inner());
+            let b = self
+                .book
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (b.owed_tih, b.sold_tih, b.counted)
         };
         if !counted {
@@ -363,7 +369,10 @@ impl SupplierPricer {
     /// stocks at the new horizon.
     pub fn horizon_changed(&self, now_ms: u64) {
         let horizon = self.horizon();
-        let mut b = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self
+            .book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !b.counted || b.stock.ewma.ths.is_none() {
             return;
         }
@@ -376,7 +385,10 @@ impl SupplierPricer {
     /// With epochs on: the current epoch and the hours left in it. The
     /// stock then sells only that epoch.
     pub fn set_epoch(&self, epoch: u64, hours_left: f64) {
-        self.book.lock().unwrap_or_else(|e| e.into_inner()).epoch = Some((epoch, hours_left));
+        self.book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .epoch = Some((epoch, hours_left));
     }
 
     /// The live hashrate average the stock is sized from, in TH/s (`None`
@@ -384,7 +396,7 @@ impl SupplierPricer {
     pub fn average_ths(&self) -> Option<f64> {
         self.book
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stock
             .ewma
             .ths
@@ -398,7 +410,10 @@ impl SupplierPricer {
     pub fn capacity(&self) -> SupplierCapacity {
         let horizon_hours = self.horizon();
         let hashrate_ths = self.measured_ths();
-        let b = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let b = self
+            .book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stock = b.stock.view(horizon_hours, b.sold_tih);
         let left = if b.counted { stock.left_tih } else { 0.0 };
         let below_min = left > 0.0 && left < MIN_PURCHASE_TIH as f64;
@@ -429,7 +444,7 @@ impl TihPricer for SupplierPricer {
         let ask = self
             .settings
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ask_sats_per_eih
             .ok_or(PricingError::NoPrice)?;
         // A future-epoch purchase sells against that epoch's capacity,
@@ -716,6 +731,34 @@ mod tests {
         ] {
             assert!(bad.validated().is_err());
         }
+    }
+
+    /// Files that can't be read or written are errors; a pricer reports
+    /// its settings and refuses a zero amount.
+    #[test]
+    fn unreadable_files_and_small_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file should be.
+        std::fs::create_dir(SupplierSettings::path(dir.path())).unwrap();
+        assert!(SupplierSettings::load(dir.path()).is_err());
+        assert!(SupplierSettings::default()
+            .save(&dir.path().join("missing"))
+            .is_err());
+        std::fs::create_dir(dir.path().join("stock.json")).unwrap();
+        assert!(SupplierBook::load(dir.path()).is_err());
+        let bad = tempfile::tempdir().unwrap();
+        std::fs::write(bad.path().join("stock.json"), "{").unwrap();
+        assert!(SupplierBook::load(bad.path()).is_err());
+
+        let p = live_pricer(Arc::new(Mutex::new(1.0)), Some(600), 24.0);
+        assert!(format!("{p:?}").contains("alice"));
+        assert_eq!(p.horizon_hours(), 24.0);
+        assert_eq!(p.average_ths(), None);
+        // Nothing counted yet: a new horizon has nothing to resize.
+        p.horizon_changed(0);
+        assert!(matches!(p.price(0), Err(PricingError::ZeroAmount)));
+        let no_ask = live_pricer(Arc::new(Mutex::new(1.0)), None, 24.0);
+        assert!(matches!(no_ask.price(1), Err(PricingError::NoPrice)));
     }
 }
 

@@ -1040,7 +1040,9 @@ impl Router {
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, SessionLog> {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record an accepted share of bdiff `difficulty` from `conn`, on any
@@ -1437,7 +1439,9 @@ impl Router {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1848,6 +1852,14 @@ pub struct SupplierView {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_new_router_has_no_rigs_and_no_home_pools() {
+        let r = Router::new("pool:1", Arc::new(RedemptionLedger::new()));
+        assert!(r.home_config().allowed_hosts.is_empty());
+        assert_eq!(r.down_since(None), None);
+        let _ = r.rig_queue(None);
+    }
     use super::*;
 
     fn rid(n: u8) -> RedemptionId {

@@ -102,7 +102,9 @@ impl OrderBook {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Order>> {
-        self.orders.lock().unwrap_or_else(|e| e.into_inner())
+        self.orders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn save(&self, orders: &HashMap<String, Order>) {

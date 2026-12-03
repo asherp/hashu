@@ -872,6 +872,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_plan_sells_against_live_hashrate_and_running_rentals() {
+        let book = Arc::new(CapacityBook::new());
+        let inputs = plan_inputs(book.clone());
+        let empty = inputs();
+        assert!(empty.supply.is_empty());
+        assert_eq!(
+            empty.horizon_hours,
+            hashu_mint::capacity::EPOCH_DEFAULT_HORIZON_HOURS
+        );
+        book.set_live_source(Arc::new(|| 2.0));
+        book.set_owed(0.0, 0);
+        book.set_sold(0.0);
+        book.set_epoch(10, 100.0);
+        book.refresh_live(now_ms());
+        let end = now_ms() + 3_600_000;
+        book.set_manual(vec![
+            hashu_mint::capacity::Rental {
+                id: "r".into(),
+                label: String::new(),
+                ths: 5.0,
+                end_ms: end,
+            },
+            // Already over: left out.
+            hashu_mint::capacity::Rental {
+                id: "old".into(),
+                label: String::new(),
+                ths: 9.0,
+                end_ms: 1,
+            },
+        ]);
+        let p = inputs();
+        assert_eq!(p.supply.len(), 2, "live + one running rental");
+        assert_eq!(p.supply[0].hours_left, None);
+        assert_eq!(p.supply[1].ths, 5.0);
+    }
+
+    #[tokio::test]
+    async fn the_chain_clock_follows_the_tip_and_survives_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("20260"))
+            .mount(&server)
+            .await;
+        let mut feed = chain_clock(EsploraClient::with_base(server.uri()));
+        tokio::time::timeout(Duration::from_secs(5), feed.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(feed.borrow().unwrap().current(), 10);
+
+        // A failing Esplora is logged; the feed keeps its last reading.
+        let down = MockServer::start().await;
+        let feed = chain_clock(EsploraClient::with_base(down.uri()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(feed.borrow().is_none());
+        drop(feed);
+    }
+
+    #[test]
     fn thousands_are_grouped() {
         assert_eq!(group_thousands(0), "0");
         assert_eq!(group_thousands(999), "999");

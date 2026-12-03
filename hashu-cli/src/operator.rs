@@ -1760,4 +1760,39 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// The controlled oracle follows the market in market mode, with the
+    /// fixed price covering while the market has no sample, and only the
+    /// fixed price in fixed mode.
+    #[test]
+    fn controlled_oracle_follows_the_mode() {
+        let controls = Arc::new(MintControls::new(0));
+        let oracle = ControlledOracle(controls.clone());
+        assert!(oracle.latest().is_none());
+        let mut market =
+            hashu_core::hashprice::SampleBuffer::new(4, std::time::Duration::from_secs(600));
+        market.push(HashpriceSample::from_sats_per_ths(SystemTime::now(), 50.0));
+        let source = MarketSource {
+            name: "test",
+            oracle: Arc::new(market),
+        };
+        assert!(format!("{source:?}").contains("test"));
+        controls.set_market(source);
+        assert_eq!(controls.market_name(), Some("test"));
+        assert!(controls.market_msat_per_pih().is_some());
+        assert_eq!(oracle.latest().unwrap().sats_per_ths, 50.0);
+
+        // No fixed price yet: fixed mode can't be chosen.
+        assert!(controls.set_price(Some(PriceMode::Fixed), None).is_err());
+        controls
+            .set_price(Some(PriceMode::Fixed), Some(600.0))
+            .unwrap();
+        let fixed = oracle.latest().unwrap().sats_per_ths;
+        assert!((fixed - 600.0 / msat_per_pih_from_sats_per_ths(1.0)).abs() < 1e-9);
+        controls.set_price(Some(PriceMode::Market), None).unwrap();
+        assert_eq!(oracle.latest().unwrap().sats_per_ths, 50.0);
+
+        let pricer = ControlledPricer::new(Arc::new(Flat(1)), controls);
+        assert!(format!("{pricer:?}").contains("ControlledPricer"));
+    }
 }

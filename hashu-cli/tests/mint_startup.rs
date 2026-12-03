@@ -38,7 +38,8 @@ fn mint_run(data_dir: &Path, extra: &[&str]) -> Command {
     c.env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", data_dir)
-        .env("RUST_LOG", "warn")
+        // Info, so startup logging runs too (it stays well under a pipe buffer).
+        .env("RUST_LOG", "info")
         // Coverage runs set these; keep them so the child writes its profile.
         .envs(
             std::env::vars()
@@ -46,10 +47,12 @@ fn mint_run(data_dir: &Path, extra: &[&str]) -> Command {
         )
         .args(["mint", "run", "--data-dir"])
         .arg(data_dir)
-        .args(["--stratum-bind", &free_addr()])
         .args(["--nostr-relays", ""]);
     // Defaults for the ports `extra` does not set.
     let sets = |flag: &str| extra.iter().any(|a| a.split('=').next() == Some(flag));
+    if !sets("--stratum-bind") {
+        c.args(["--stratum-bind", &free_addr()]);
+    }
     if !sets("--listen") {
         c.args(["--listen", &free_addr()]);
     }
@@ -333,6 +336,35 @@ fn bad_rail_settings_are_refused() {
     refuses(&args, "no public Esplora for regtest");
 }
 
+/// On-chain settings that can't work are refused before anything starts.
+#[test]
+fn bad_onchain_settings_are_refused() {
+    for (flag, value, needle) in [
+        (
+            "--onchain-confirmations",
+            "0",
+            "HASHU_ONCHAIN_CONFIRMATIONS",
+        ),
+        ("--onchain-max-open", "0", "HASHU_ONCHAIN_MAX_OPEN"),
+        ("--onchain-backend", "electrum", "HASHU_ONCHAIN_BACKEND"),
+        (
+            "--onchain-address-type",
+            "p2wsh",
+            "HASHU_ONCHAIN_ADDRESS_TYPE",
+        ),
+        ("--onchain-network", "moon", "HASHU_ONCHAIN_NETWORK"),
+        ("--onchain-proxy", "not-an-addr", "HASHU_ONCHAIN_PROXY"),
+        (
+            "--onchain-checkpoint",
+            "garbage",
+            "HASHU_ONCHAIN_CHECKPOINT",
+        ),
+    ] {
+        let flag_value = format!("{flag}={value}");
+        refuses_plus(&["--onchain-xpub", ZPUB, &flag_value], needle);
+    }
+}
+
 /// The on-chain rail's default light client asks Esplora for a starting
 /// block unless one is given; with Esplora unreachable the mint refuses.
 #[test]
@@ -361,10 +393,11 @@ fn all_rails_start_without_their_backends() {
     std::fs::write(&suppliers, "{}").unwrap();
     let suppliers = suppliers.to_str().unwrap().to_string();
     let ops_db = std::env::var("HASHU_TEST_OPS_DB").unwrap_or_default();
+    let esplora = fake_esplora("900000");
     let mut args = good_plus(&[
         "--epochs",
         "--epoch-esplora",
-        "http://127.0.0.1:9",
+        &esplora,
         "--usdt-deposit",
         DEPOSIT,
         "--usdt-rpc",
@@ -467,7 +500,11 @@ fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
         suppliers.to_str().unwrap().to_string(),
         terms.to_str().unwrap().to_string(),
     );
+    let esplora = fake_esplora("900000");
     let args = good_plus(&[
+        "--epochs",
+        "--epoch-esplora",
+        &esplora,
         "--mint-url",
         "https://mint.hashu.example",
         "--supplier-domain",
@@ -525,6 +562,30 @@ fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
         get(&format!("http://{control}/waitlist")).is_some(),
         "operator's waitlist"
     );
+    // Alice's own mine, on her host: started on first use, with its own
+    // epochs and plan.
+    let at_alice = |path: &str| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let r = reqwest::Client::new()
+                .get(format!("http://{listen}{path}"))
+                .header("host", "alice.hashu.example")
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        })
+    };
+    let (status, info) = at_alice("/v1/info");
+    assert_eq!(status, 200, "{info}");
+    assert!(info.contains("alice"), "{info}");
+    let (status, plan) = at_alice("/v1/hashu/plan");
+    assert_eq!(status, 200, "{plan}");
+    let (status, keysets) = at_alice("/v1/keysets");
+    assert_eq!(status, 200, "{keysets}");
 
     let out = terminate(&mut child);
     assert!(
@@ -559,5 +620,194 @@ fn terms_file_problems_are_refused() {
             "terms@example.com",
         ],
         "not both",
+    );
+}
+
+/// Starting with `extra` in a data directory `prepare` set up fails, and
+/// the error names `needle`.
+fn refuses_in(prepare: impl Fn(&Path), extra: &[&str], needle: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    prepare(dir.path());
+    let out = exits(mint_run(dir.path(), extra));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "should not start; stderr:\n{err}");
+    assert!(
+        err.contains(needle),
+        "expected {needle:?} in stderr:\n{err}"
+    );
+}
+
+/// Damaged files in the data directory, a taken Stratum port and a
+/// Lightning node with no settings stop the mint before it serves.
+#[test]
+fn damaged_files_taken_ports_and_missing_node_settings_are_refused() {
+    let write = |name: &'static str, body: &'static str| {
+        move |d: &Path| std::fs::write(d.join(name), body).unwrap()
+    };
+    refuses_in(write("seed.hex", "zz"), GOOD, "decode");
+    refuses_in(write("seed.hex", "abcd"), GOOD, "must hold 64");
+    refuses_in(write("capacity.json", "{"), GOOD, "capacity.json");
+
+    // Something else holds the Stratum port.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().to_string();
+    refuses_in(
+        |_| {},
+        &good_plus(&["--stratum-bind", &port])
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        "bind Stratum",
+    );
+
+    // phoenixd asked for, with no URL or password in the environment.
+    let args = good_with("--lightning", "phoenixd");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    refuses(&args, "phoenixd");
+}
+
+/// A market price whose source is down at startup, on every interface,
+/// with a dollar-priced stablecoin rail and the light client: the mine
+/// still serves (quotes wait for a price), logs its metrics, and stops
+/// cleanly.
+#[test]
+fn a_market_price_that_is_down_at_startup_still_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_addr().rsplit_once(':').unwrap().1.to_string();
+    let listen = format!("0.0.0.0:{port}");
+    let args = [
+        "--upstream",
+        "stratum+tcp://127.0.0.1:9",
+        "--price",
+        "mrr",
+        "--mrr-api-base",
+        "http://127.0.0.1:9",
+        "--markup-bps",
+        "100",
+        "--lightning",
+        "fake",
+        "--metrics-interval",
+        "1",
+        "--listen",
+        &listen,
+        // A stablecoin rail priced from the market price and a dollar rate.
+        "--usdt-deposit",
+        DEPOSIT,
+        "--usdt-rpc",
+        "http://127.0.0.1:9",
+        "--usd-per-btc",
+        "100000",
+        // The light client from a given block, through pinned peers and a
+        // proxy that aren't there: it starts and keeps trying.
+        "--onchain-xpub",
+        ZPUB,
+        "--onchain-checkpoint",
+        "840000:0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5",
+        "--onchain-peers",
+        "127.0.0.1:1",
+        "--onchain-proxy",
+        "127.0.0.1:2",
+    ];
+    let mut child = mint_run(dir.path(), &args).spawn().unwrap();
+    let info_url = format!("http://127.0.0.1:{port}/v1/info");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while get(&info_url).is_none() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "mint exited ({status}) before serving:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "mint API never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Long enough for one metrics line.
+    std::thread::sleep(Duration::from_millis(2500));
+    let out = terminate(&mut child);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}:\n{err}", out.status);
+    assert!(err.contains("mrr fetch failed"), "{err}");
+    assert!(err.contains("HASHU_MINT_URL is not set"), "{err}");
+    assert!(err.contains("proxy metrics"), "{err}");
+}
+
+/// An Esplora that answers every request with `body` (the chain tip
+/// height is all the epoch clock asks). Runs until the test ends.
+fn fake_esplora(body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// Epochs on, with the chain tip known: the mine dates vouchers to the
+/// current epoch, lists its epochs and plan, and the dashboard's supply
+/// shows the future epochs on sale.
+#[test]
+fn epochs_follow_the_chain_into_the_dashboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let listen = free_addr();
+    let control = free_addr();
+    let esplora = fake_esplora("900000");
+    let args = good_plus(&[
+        "--epochs",
+        "--epoch-esplora",
+        &esplora,
+        "--listen",
+        &listen,
+        "--control-bind",
+        &control,
+    ]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = mint_run(dir.path(), &args).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let supply = loop {
+        if let Some(body) = get(&format!("http://{control}/api/supply")) {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if v["epochs"].as_array().is_some_and(|e| !e.is_empty()) {
+                break v;
+            }
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "mint exited ({status}):\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "no future epochs on sale");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // 900000 is in epoch 446; the ones after it are on sale.
+    assert!(
+        supply["epochs"][0]["epoch"].as_u64().unwrap() > 446,
+        "{supply}"
+    );
+    let epochs = get(&format!("http://{listen}/v1/hashu/epochs")).expect("epochs");
+    assert!(epochs.contains("446"), "{epochs}");
+    let plan = get(&format!("http://{listen}/v1/hashu/plan")).expect("plan");
+    assert!(plan.contains("upcoming"), "{plan}");
+    let plan = get(&format!("http://{control}/api/plan")).expect("operator plan");
+    assert!(plan.contains("upcoming"), "{plan}");
+
+    let out = terminate(&mut child);
+    assert!(
+        out.status.success(),
+        "{}:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
 }

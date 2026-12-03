@@ -72,7 +72,10 @@ impl Journal {
             f.write_all(&buf)?;
             f.sync_all()?;
         }
-        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         fs::rename(&tmp, &self.path)?;
         *guard = OpenOptions::new().append(true).open(&self.path)?;
         Ok(())
@@ -85,7 +88,7 @@ impl Journal {
         line.push(b'\n');
         self.file
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .write_all(&line)
     }
 

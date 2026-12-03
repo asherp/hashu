@@ -470,4 +470,82 @@ mod tests {
             assert_eq!(Reader { b: &out, i: 0 }.varuint().unwrap(), v);
         }
     }
+
+    /// Every op kind and an unknown attestation survive a round trip; a
+    /// merge keeps attestations once.
+    #[test]
+    fn all_ops_and_unknown_attestations_round_trip() {
+        let digest = [3u8; 32];
+        let mut body = Vec::new();
+        body.push(0xff);
+        write_attestation(
+            &Attestation::Unknown {
+                tag: [1; 8],
+                payload: vec![4, 5],
+            },
+            &mut body,
+        );
+        for op in [Op::Sha1, Op::Ripemd160, Op::Reverse, Op::Prepend(vec![1])] {
+            write_op(&op, &mut body);
+        }
+        write_attestation(&Attestation::Bitcoin { height: 1 }, &mut body);
+        let t = Timestamp::parse(&digest, &body).unwrap();
+        assert_eq!(t.attestations.len(), 1);
+        let mut d = DetachedTimestamp::for_digest(digest);
+        d.timestamp.merge(t.clone());
+        d.timestamp.merge(t);
+        assert_eq!(d.timestamp.attestations.len(), 1);
+        assert_eq!(d.digest(), &digest);
+        let back = DetachedTimestamp::from_bytes(&d.to_bytes().unwrap()).unwrap();
+        assert_eq!(back, d);
+        assert!(back.timestamp.is_complete());
+    }
+
+    #[test]
+    fn rejects_bad_files_and_nodes() {
+        // Nothing to write.
+        assert_eq!(
+            DetachedTimestamp::for_digest([0; 32])
+                .to_bytes()
+                .unwrap_err(),
+            OtsError::Empty
+        );
+        let header = |version: u8, op: u8| {
+            let mut b = HEADER_MAGIC.to_vec();
+            b.extend([version, op]);
+            b.extend([0u8; 32]);
+            b
+        };
+        assert_eq!(
+            DetachedTimestamp::from_bytes(&header(2, OP_SHA256)).unwrap_err(),
+            OtsError::BadHeader
+        );
+        assert_eq!(
+            DetachedTimestamp::from_bytes(&header(1, OP_SHA1)).unwrap_err(),
+            OtsError::NotSha256
+        );
+        // An append longer than any message may be.
+        let mut long = vec![OP_APPEND];
+        write_varuint(MAX_MSG as u64 + 1, &mut long);
+        assert_eq!(
+            Timestamp::parse(&[0; 32], &long).unwrap_err(),
+            OtsError::TooLong
+        );
+        // A varuint that never ends within 64 bits.
+        assert_eq!(
+            Reader {
+                b: &[0xff; 12],
+                i: 0
+            }
+            .varuint()
+            .unwrap_err(),
+            OtsError::Truncated
+        );
+        // Ops nested past the depth limit.
+        let deep = vec![OP_REVERSE; MAX_DEPTH + 2];
+        assert_eq!(
+            Timestamp::parse(&[0; 32], &deep).unwrap_err(),
+            OtsError::TooDeep
+        );
+    }
 }

@@ -512,6 +512,21 @@ mod tests {
             .await
             .is_err());
         assert!(rail.asked.lock().unwrap().is_empty());
+        // The issuer only takes payments in; it never pays out.
+        let pay = || {
+            OutgoingPaymentOptions::Custom(Box::new(
+                cdk::cdk_payment::CustomOutgoingPaymentOptions {
+                    method: "bolt11".into(),
+                    request: "lnbc1".into(),
+                    max_fee_amount: None,
+                    timeout_secs: None,
+                    melt_options: None,
+                    extra_json: None,
+                },
+            ))
+        };
+        assert!(i.get_payment_quote(&tih_unit(), pay()).await.is_err());
+        assert!(i.make_payment(&tih_unit(), pay()).await.is_err());
     }
 
     #[tokio::test]
@@ -570,5 +585,33 @@ mod tests {
         let id = PaymentIdentifier::PaymentHash(HASH);
         let err = i.check_outgoing_payment(&id).await.unwrap_err();
         assert!(err.to_string().contains("does not pay out"));
+    }
+
+    /// Payment events for unknown quotes, in a unit the price can't be
+    /// read in, or too small for 1 TiH are dropped, not credited.
+    #[tokio::test]
+    async fn unusable_payment_events_are_dropped() {
+        let (i, rail) = issuer(Some(2));
+        assert!(format!("{i:?}").contains("TihIssuer"));
+        // Not quoted yet.
+        rail.paid
+            .lock()
+            .unwrap()
+            .push(paid(Amount::new(20, CurrencyUnit::Sat)));
+        let events: Vec<Event> = i.wait_payment_event().await.unwrap().collect().await;
+        assert!(events.is_empty());
+        i.create_incoming_payment_request(bolt11(tih(10)))
+            .await
+            .unwrap();
+        for amount in [
+            Amount::new(20, CurrencyUnit::Usd),
+            Amount::new(1, CurrencyUnit::Sat),
+        ] {
+            rail.paid.lock().unwrap()[0] = paid(amount);
+            let events: Vec<Event> = i.wait_payment_event().await.unwrap().collect().await;
+            assert!(events.is_empty());
+        }
+        assert!(i.is_wait_invoice_active());
+        i.cancel_wait_invoice();
     }
 }

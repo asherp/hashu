@@ -283,6 +283,67 @@ mod tests {
         assert_eq!(c.stage, Some(Stage::Connect));
     }
 
+    /// A pool that answers each request with the next canned line, then
+    /// closes.
+    async fn scripted_pool(replies: Vec<String>) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            for reply in replies {
+                if lines.next_line().await.ok().flatten().is_none() {
+                    return;
+                }
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        format!("stratum+tcp://{addr}")
+    }
+
+    #[tokio::test]
+    async fn every_way_a_pool_can_say_no() {
+        let c = check_pool("http://pool.example", "w", None).await;
+        assert_eq!((c.ok, c.stage), (false, Some(Stage::Url)));
+
+        let url = scripted_pool(vec![
+            json!({"id": 1, "error": {"message": "go away"}}).to_string()
+        ])
+        .await;
+        let c = check_pool(&url, "w", None).await;
+        assert_eq!(c.stage, Some(Stage::Subscribe));
+        assert!(c.error.unwrap().contains("go away"));
+
+        let ok_sub = json!({"id": 1, "result": [[], "00", 4], "error": null}).to_string();
+        let url = scripted_pool(vec!["not json".into(), ok_sub.clone()]).await;
+        let c = check_pool(&url, "w", Some("x")).await;
+        assert_eq!(c.stage, Some(Stage::Authorize));
+        assert!(c.error.unwrap().contains("closed"));
+
+        let url = scripted_pool(vec![
+            ok_sub.clone(),
+            json!({"id": 2, "result": false, "error": null}).to_string(),
+        ])
+        .await;
+        let c = check_pool(&url, "w", None).await;
+        assert_eq!(c.stage, Some(Stage::Authorize));
+
+        for (err, says) in [
+            (json!("plain"), "plain"),
+            (json!([21]), "[21]"),
+            (json!({"code": 1}), "code"),
+        ] {
+            let url = scripted_pool(vec![
+                ok_sub.clone(),
+                json!({"id": 2, "result": null, "error": err}).to_string(),
+            ])
+            .await;
+            let c = check_pool(&url, "w", None).await;
+            assert!(c.error.unwrap().contains(says));
+        }
+    }
+
     #[test]
     fn transports() {
         assert_eq!(transport_of("stratum+tcp://p:1"), Some(Transport::Plain));

@@ -680,6 +680,23 @@ mod tests {
     /// TiH in one TH/s for an hour.
     const T: f64 = hashu_core::denom::TIH_PER_THH;
 
+    #[test]
+    fn small_accessors() {
+        let r = Rental {
+            id: "r".into(),
+            label: String::new(),
+            ths: 1.0,
+            end_ms: 2 * H,
+        };
+        assert!((r.tih_left(H) - T).abs() < 1e-6);
+        let book = CapacityBook::new();
+        assert_eq!(book.epoch(), None);
+        book.set_epoch(7, 12.0);
+        assert_eq!(book.epoch(), Some((7, 12.0)));
+        book.set_live_source(Arc::new(|| 1.0));
+        assert!(format!("{:?}", LiveSource(Arc::new(|| 1.0))).contains("LiveSource"));
+    }
+
     fn rental(ths: f64, end_ms: u64) -> Rental {
         Rental {
             id: String::new(),
