@@ -674,7 +674,52 @@ async fn vouchers_follow_the_epochs() {
     ] {
         let r = r.send().await.unwrap();
         assert_eq!(r.status(), 400, "{what}");
+        if what == "signed outputs" {
+            let e: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(e["code"], 11005, "{e}");
+        }
     }
+    // Those refusals were all-or-nothing: the inputs of the swap refused
+    // for its outputs were not left spent.
+    let state_of = |proofs: &cdk::nuts::Proofs| {
+        let ys: Vec<String> = proofs.iter().map(|p| p.y().unwrap().to_hex()).collect();
+        let req = h
+            .http
+            .post(url("/v1/checkstate"))
+            .json(&serde_json::json!({ "Ys": ys }));
+        async move {
+            let v: serde_json::Value = req.send().await.unwrap().json().await.unwrap();
+            v["states"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["state"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(state_of(&moved).await.iter().all(|s| s == "UNSPENT"));
+    // Two swaps of the same vouchers at once: one is signed, the other is
+    // refused, and the vouchers end up spent once.
+    let outs = [in15(2048), in15(2048)];
+    let racers = outs.iter().map(|o| swap15(&moved, o).send());
+    let mut winner = None;
+    for (out, r) in outs.iter().zip(futures::future::join_all(racers).await) {
+        let r = r.unwrap();
+        if r.status().is_success() {
+            assert!(winner.is_none(), "the same vouchers were swapped twice");
+            let sigs: Vec<BlindSignature> = serde_json::from_value(
+                r.json::<serde_json::Value>().await.unwrap()["signatures"].clone(),
+            )
+            .unwrap();
+            winner =
+                Some(cdk::dhke::construct_proofs(sigs, out.rs(), out.secrets(), &keys).unwrap());
+        } else {
+            let e: serde_json::Value = r.json().await.unwrap();
+            assert!([11001, 11002].contains(&e["code"].as_u64().unwrap()), "{e}");
+        }
+    }
+    assert!(state_of(&moved).await.iter().all(|s| s == "SPENT"));
+    let moved = winner.expect("neither swap was signed");
     // Inputs that name epoch 15's keyset but aren't proofs at all.
     let r = h
         .http

@@ -324,6 +324,11 @@ async fn mint_finalizes_an_ended_melt_nobody_checks() {
 
 /// Serve the buyer checkout against the harness mint, with `orders`.
 async fn serve_checkout(h: &Harness, orders: Arc<OrderBook>) -> String {
+    serve_checkout_min(h, orders, 1).await
+}
+
+/// [`serve_checkout`] with a smallest redemption of `min_redeem_tih`.
+async fn serve_checkout_min(h: &Harness, orders: Arc<OrderBook>, min_redeem_tih: u64) -> String {
     let ledger = h.ledger.clone();
     let meter = Arc::new(HashrateMeter::new(
         Arc::new(ProxyMetrics::default()),
@@ -337,7 +342,7 @@ async fn serve_checkout(h: &Harness, orders: Arc<OrderBook>) -> String {
         None,
         None,
         vec!["bolt11".into()],
-        1,
+        min_redeem_tih,
         1000,
         ledger,
         h.mint.clone(),
@@ -556,6 +561,70 @@ async fn order_without_blanks_reports_unclaimable_change() {
     .await;
     assert_eq!(o["change"]["state"], "unclaimable", "{o}");
     assert_eq!(o["change"]["tih"], 3);
+}
+
+/// A token pays for hashrate once. Below the smallest redemption nothing is
+/// spent; a second redemption of the same token is refused (pending while
+/// the first runs, spent after) and opens nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_buys_hashrate_only_once() {
+    let h = harness(10).await;
+    let token = token_of(&h).await;
+    let body = serde_json::json!({
+        "token": token,
+        "pool_url": "stratum+tcp://pool.example:3333",
+        "worker_name": "bob.rig1",
+    });
+    let unspent = || async {
+        h.mint
+            .check_state(&cdk::nuts::CheckStateRequest {
+                ys: h.wallet.get_unspent_proofs().await.unwrap().ys().unwrap(),
+            })
+            .await
+            .unwrap()
+            .states
+            .iter()
+            .all(|s| s.state == cdk::nuts::State::Unspent)
+    };
+
+    let picky = serve_checkout_min(&h, Arc::new(OrderBook::new()), 16).await;
+    let (code, v) = post_status(&format!("{picky}/checkout/api/redeem"), body.clone()).await;
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["error"], "redeem at least 16 TiH");
+    assert!(unspent().await, "a refused redemption spent the token");
+    assert!(h.ledger.all().is_empty());
+
+    let checkout = serve_checkout(&h, Arc::new(OrderBook::new())).await;
+    let redeem = format!("{checkout}/checkout/api/redeem");
+    let first = post_json(&redeem, body.clone()).await;
+    assert!(first["redemption_id"].is_string(), "{first}");
+    assert!(!unspent().await);
+    // While the hashrate is being delivered the token is pending...
+    let (code, v) = post_status(&redeem, body.clone()).await;
+    assert_eq!((code, v["code"].as_str()), (400, Some("pending")), "{v}");
+    // ...and once delivered it is spent.
+    let rid: hashu_core::redemption::RedemptionId =
+        first["redemption_id"].as_str().unwrap().parse().unwrap();
+    opened(&h.ledger, &rid).await;
+    h.ledger.credit_share(&rid, 1e8).unwrap();
+    let mut last = serde_json::Value::Null;
+    let order = format!(
+        "{checkout}/checkout/api/order/{}",
+        first["order_id"].as_str().unwrap()
+    );
+    for _ in 0..100 {
+        // The order page's poll is what lets the mint finalize the melt.
+        get_json(&order).await;
+        let (code, v) = post_status(&redeem, body.clone()).await;
+        assert_eq!(code, 400, "{v}");
+        if v["code"] == "spent" {
+            last = v;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(last["code"], "spent", "never reported spent");
+    assert_eq!(h.ledger.all().len(), 1, "a spent token opened a redemption");
 }
 
 /// A redemption delivered in full has no change to hand back.

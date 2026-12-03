@@ -575,11 +575,32 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 return is_public_ip(IpAddr::V4(v4));
             }
             let s = v6.segments();
+            let v4_in = |hi: u16, lo: u16| {
+                is_public_ip(IpAddr::V4(std::net::Ipv4Addr::from(
+                    (u32::from(hi) << 16) | u32::from(lo),
+                )))
+            };
+            // An IPv4 address carried inside IPv6 (IPv4-compatible ::a.b.c.d,
+            // NAT64 64:ff9b::/96, 6to4 2002::/16) is judged as that address.
+            if s[..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified() {
+                return v4_in(s[6], s[7]);
+            }
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return v4_in(s[6], s[7]);
+            }
+            if s[0] == 0x2002 {
+                return v4_in(s[1], s[2]);
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (s[0] & 0xfe00) == 0xfc00
                 || (s[0] & 0xffc0) == 0xfe80
+                // Deprecated site-local, and NAT64 local-use 64:ff9b:1::/48.
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+                // Discard-only 100::/64.
+                || (s[0] == 0x100 && s[1..4] == [0; 3])
                 || (s[0] == 0x2001 && s[1] == 0x0db8))
         }
     }
@@ -2040,8 +2061,29 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "240.0.0.1",
+            "192.0.2.1",
+            "2001:db8::1",
+            "ff02::1",
+            "::",
+            // IPv4 inside IPv6 is judged as the IPv4 address.
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "2002:7f00:1::",
+            "2002:a00:1::1",
+            "fec0::1",
+            "100::1",
         ] {
             assert!(!is_public_ip(ip(a)), "{a}");
+        }
+        for a in ["::1.1.1.1", "64:ff9b::1.1.1.1", "2002:101:101::1"] {
+            assert!(is_public_ip(ip(a)), "{a}");
         }
     }
 
@@ -2054,6 +2096,18 @@ mod tests {
         assert!(public_pool_host("stratum+tcp://localhost:3334")
             .await
             .is_err());
+        // Stratum V2 without a port is checked on its default, 3336.
+        let e = public_pool_host(
+            "stratum2+tcp://127.0.0.1/9bXiEd8boQVhq7WddEcERUL5tyyJVFYdU8th3HfbNXK3Yw6GRXh",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "pool host is not a public address");
+        // A name that resolves nowhere is refused, not dialed.
+        let e = public_pool_host("stratum+tcp://no-such-pool.invalid:3333")
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("pool host does not resolve"), "{e}");
     }
 
     #[test]

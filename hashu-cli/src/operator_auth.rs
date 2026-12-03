@@ -1221,4 +1221,142 @@ mod tests {
             .unwrap()
             .contains("Max-Age=0"));
     }
+
+    /// With login off there is no password to guess: sign-in always fails
+    /// and the login routes are not served.
+    #[tokio::test]
+    async fn login_off_takes_no_password() {
+        let auth = OperatorAuth::open();
+        assert_eq!(auth.login("c", "", "").await, LoginResult::Wrong);
+        assert_eq!(auth.login_app("c", "", "").await, LoginResult::Wrong);
+        // Nothing to sign out of either.
+        auth.logout(&hdrs(&[("cookie", "hashu_operator=x")]));
+        auth.logout_app(&hdrs(&[("authorization", "Bearer x")]));
+        assert!(!auth.authed_bearer(&hdrs(&[("authorization", "Bearer x")])));
+    }
+
+    /// While a password check is running, others wait their turn; one that
+    /// waits too long is told the server is busy, on both sign-in routes,
+    /// and no session is made.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_password_queue_answers_busy() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = Arc::new(OperatorAuth::with_password_hash("operator", &hash).unwrap());
+        let held = auth.login.as_ref().unwrap().checking.try_acquire().unwrap();
+        assert_eq!(
+            auth.login("c", "operator", "hunter22").await,
+            LoginResult::Busy
+        );
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "gui" }))
+            .layer(axum::middleware::from_fn_with_state(auth.clone(), guard));
+        let form = Request::builder()
+            .method(Method::POST)
+            .uri("/login")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("user=operator&password=hunter22"))
+            .unwrap();
+        let (st, h, _) = send(&app, form).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(h.get(header::SET_COOKIE).is_none());
+        let json = Request::builder()
+            .method(Method::POST)
+            .uri("/api/session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"user":"operator","password":"hunter22"}"#))
+            .unwrap();
+        let (st, _, body) = send(&app, json).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!body.contains("token"), "{body}");
+        drop(held);
+        // A busy answer is not a wrong password: no lockout.
+        assert!(auth.login.as_ref().unwrap().recent_failures("c") == 0);
+    }
+
+    /// Wrong passwords count for the window only: once it has passed the
+    /// client may try again, while recent ones still count.
+    #[tokio::test]
+    async fn the_lockout_ends_after_its_window() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = OperatorAuth::with_password_hash("operator", &hash).unwrap();
+        let l = auth.login.as_ref().unwrap();
+        let long_ago = Instant::now() - FAILURE_WINDOW - Duration::from_secs(1);
+        l.failures.lock().unwrap().insert(
+            "old".into(),
+            std::iter::repeat_n(long_ago, MAX_FAILURES).collect(),
+        );
+        assert!(matches!(
+            auth.login("old", "operator", "hunter22").await,
+            LoginResult::Ok(_)
+        ));
+        assert!(l.failures.lock().unwrap().get("old").is_none());
+        // Mixed: the old ones drop, the recent ones stay.
+        let mut q: VecDeque<Instant> = std::iter::repeat_n(long_ago, 3).collect();
+        q.extend(std::iter::repeat_n(Instant::now(), MAX_FAILURES));
+        l.failures.lock().unwrap().insert("new".into(), q);
+        assert_eq!(
+            auth.login("new", "operator", "hunter22").await,
+            LoginResult::Limited
+        );
+        assert_eq!(l.recent_failures("new"), MAX_FAILURES);
+    }
+
+    /// An expired session cookie or a signed-out app token opens nothing.
+    #[tokio::test]
+    async fn expired_and_ended_sessions_are_refused() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = OperatorAuth::with_password_hash("operator", &hash).unwrap();
+        let l = auth.login.as_ref().unwrap();
+        l.sessions
+            .lock()
+            .unwrap()
+            .insert("stale".into(), Instant::now() - Duration::from_secs(1));
+        assert!(!auth.authed(&hdrs(&[("cookie", "hashu_operator=stale")])));
+        assert!(
+            l.sessions.lock().unwrap().is_empty(),
+            "expired sessions are dropped"
+        );
+        // An empty cookie value is not a session.
+        assert!(!auth.authed(&hdrs(&[("cookie", "hashu_operator=")])));
+
+        let LoginResult::Ok(token) = auth.login_app("c", "operator", "hunter22").await else {
+            panic!("right password refused");
+        };
+        let bearer = format!("Bearer {token}");
+        let h = hdrs(&[("authorization", &bearer)]);
+        assert!(auth.authed(&h));
+        // A bearer token is not a cookie session, and the reverse.
+        assert!(!auth.authed(&hdrs(&[("cookie", &format!("hashu_operator={token}"))])));
+        assert!(!auth.authed(&hdrs(&[("authorization", "Basic abc")])));
+        assert!(!auth.authed(&hdrs(&[("authorization", "Bearer ")])));
+        let app = app(auth);
+        let out = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/session")
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, out).await.0, StatusCode::NO_CONTENT);
+        let gui = Request::builder()
+            .uri("/")
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, gui).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The lockout is per client as the proxy in front reports it (Caddy
+    /// overwrites `X-Forwarded-For`). Without such a proxy a client could
+    /// pick a new address per guess, so the daemon must not be reached
+    /// directly with login on; see the module docs.
+    #[test]
+    fn the_client_is_the_first_forwarded_address() {
+        assert_eq!(
+            client_of(&hdrs(&[("x-forwarded-for", " 9.9.9.9 , 1.1.1.1")])),
+            "9.9.9.9"
+        );
+        assert_eq!(client_of(&hdrs(&[("x-forwarded-for", "")])), "unknown");
+        assert_eq!(client_of(&HeaderMap::new()), "unknown");
+    }
 }
