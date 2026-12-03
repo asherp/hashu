@@ -2070,4 +2070,56 @@ mod tests {
             assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Paid);
         }
     }
+
+    /// The Esplora source sums what an address received from its
+    /// transactions at the tip, and reports a bad tip or list.
+    #[tokio::test]
+    async fn esplora_reads_an_addresss_transactions() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let addr = "bc1qexample";
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("100"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{addr}/txs")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "txid": "aa", "status": { "confirmed": true, "block_height": 95 },
+                  "vout": [ { "scriptpubkey_address": addr, "value": 1000 },
+                            { "scriptpubkey_address": "other", "value": 7 } ] },
+                { "txid": "bb", "status": { "confirmed": false },
+                  "vout": [ { "scriptpubkey_address": addr, "value": 500 } ] },
+            ])))
+            .mount(&server)
+            .await;
+        let src = EsploraSource::new(server.uri());
+        assert_eq!(src.tip_height().await.unwrap(), 100);
+        let (r, first) = src.received(addr, 1, 0).await.unwrap();
+        assert_eq!((r.confirmed, r.pending), (1000, 500));
+        assert_eq!(first.as_deref(), Some("aa"));
+        // An answer that isn't a transaction list.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("100"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{addr}/txs")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[{"))
+            .mount(&server)
+            .await;
+        assert!(src.received(addr, 1, 0).await.is_err());
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("tall"))
+            .mount(&server)
+            .await;
+        assert!(src.tip_height().await.is_err());
+        assert!(src.received(addr, 1, 0).await.is_err());
+    }
 }
