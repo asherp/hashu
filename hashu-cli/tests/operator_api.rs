@@ -25,8 +25,10 @@ use hashu_cli::operator_auth::OperatorAuth;
 use hashu_cli::orders::OrderBook;
 use hashu_cli::reliability::Reliability;
 use hashu_cli::supply::SupplyHistory;
+use hashu_core::epoch::{EpochClock, Supply};
 use hashu_core::redemption::{Redemption, RedemptionId, RedemptionLedger};
 use hashu_mint::capacity::CapacityBook;
+use hashu_mint::epoch::{Epochs, PlanInput};
 use hashu_mint::lightning::add_lightning_issuance;
 use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
 use hashu_mint::payment::{tih_unit, TihIssuer};
@@ -55,6 +57,11 @@ struct Api {
     http: reqwest::Client,
     ledger: Arc<RedemptionLedger>,
     controls: Arc<MintControls>,
+    /// The mint's own URL, its epochs (when on) and keys database.
+    mint_url: String,
+    epochs: Option<Arc<Epochs>>,
+    keys: Arc<cdk_sqlite::MintSqliteDatabase>,
+    mint: Arc<cdk::Mint>,
     /// Bearer token, with login on.
     token: Option<String>,
 }
@@ -100,22 +107,24 @@ async fn start(login: bool, settings: Option<&Path>) -> Api {
 /// hashes) and supply history on, keeping the record under `records`
 /// and publishing to `relays`.
 async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path, &str)>) -> Api {
-    start_full(login, settings, records, "http://127.0.0.1:9").await
+    start_full(login, settings, records, "http://127.0.0.1:9", false).await
 }
 
-/// As [`start_with`], asking MRR at `mrr_base`.
+/// As [`start_with`], asking MRR at `mrr_base`. `epochs`: date hashes
+/// to difficulty epochs (#126), the chain in epoch 10 and 1 TH/s planned.
 async fn start_full(
     login: bool,
     settings: Option<&Path>,
     records: Option<(&Path, &str)>,
     mrr_base: &str,
+    epochs: bool,
 ) -> Api {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
         tih_unit(),
         UnitConfig {
-            amounts: (0..23).map(|i| 1u64 << i).collect(),
+            amounts: denoms(),
             input_fee_ppk: 0,
         },
     )
@@ -154,15 +163,25 @@ async fn start_full(
         .await
         .unwrap();
     let seed: [u8; 64] = std::array::from_fn(|_| rand::random());
-    let mint = Arc::new(
-        b.build_with_seed(
-            Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()),
-            &seed,
-        )
-        .await
-        .unwrap(),
-    );
+    let keys = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let mint = Arc::new(b.build_with_seed(keys.clone(), &seed).await.unwrap());
     mint.start().await.unwrap();
+    let epochs = if epochs {
+        let e = Arc::new(Epochs::open(&seed, denoms(), None).unwrap());
+        e.set_clock(EpochClock::new(10 * 2016 + 100));
+        e.set_plan_inputs(Arc::new(|| PlanInput {
+            supply: vec![Supply {
+                ths: 1.0,
+                hours_left: None,
+            }],
+            carried_tih: 0.0,
+            horizon_hours: 168.0 + 3.0 * 336.0,
+        }));
+        e.sync(&mint, keys.as_ref(), true).await.unwrap();
+        Some(e)
+    } else {
+        None
+    };
 
     let mint_app =
         cdk_axum::create_mint_router(mint.clone(), vec![HASHRATE.to_string(), "bolt11".into()])
@@ -178,20 +197,23 @@ async fn start_full(
         ledger.clone(),
         Duration::from_secs(60),
     ));
-    let checkout = Arc::new(CheckoutState::new(
-        mint_url.clone(),
-        mint_url.clone(),
-        controls.clone(),
-        Some(sats.clone()),
-        None,
-        vec!["bolt11".into()],
-        1,
-        MAX_TEST_MINT_TIH,
-        ledger.clone(),
-        mint.clone(),
-        meter.clone(),
-        Arc::new(OrderBook::new()),
-    ));
+    let checkout = Arc::new(
+        CheckoutState::new(
+            mint_url.clone(),
+            mint_url.clone(),
+            controls.clone(),
+            Some(sats.clone()),
+            None,
+            vec!["bolt11".into()],
+            1,
+            MAX_TEST_MINT_TIH,
+            ledger.clone(),
+            mint.clone(),
+            meter.clone(),
+            Arc::new(OrderBook::new()),
+        )
+        .with_epochs(epochs.clone()),
+    );
     let auth = if login {
         let hash = bcrypt::hash(PASSWORD, 4).unwrap();
         OperatorAuth::with_password_hash(USER, &hash).unwrap()
@@ -223,6 +245,7 @@ async fn start_full(
         ),
         None => (None, None),
     };
+    let (mint_out, mint_url_out) = (mint.clone(), mint_url.clone());
     let state = Arc::new(OperatorState {
         mint,
         control: ControlState {
@@ -264,11 +287,19 @@ async fn start_full(
 
     Api {
         url,
+        mint_url: mint_url_out,
         http: reqwest::Client::new(),
         ledger,
         controls,
+        epochs,
+        keys,
+        mint: mint_out,
         token: None,
     }
+}
+
+fn denoms() -> Vec<u64> {
+    (0..23).map(|i| 1u64 << i).collect()
 }
 
 /// Sign in as the Hashu Operator app does and keep the bearer token.
@@ -748,7 +779,7 @@ async fn mrr_keys_are_checked_then_kept_for_filter_changes() {
         })))
         .mount(&mrr)
         .await;
-    let api = start_full(false, None, None, &mrr.uri()).await;
+    let api = start_full(false, None, None, &mrr.uri(), false).await;
     let (code, v) = api
         .post(
             "/api/mrr",
@@ -770,4 +801,141 @@ async fn mrr_keys_are_checked_then_kept_for_filter_changes() {
     let (code, v) = api.post("/api/mrr", json!({ "rental_ids": null })).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().contains("nothing to change"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_hashes_dated_to_a_future_epoch() {
+    let relay = hashu_mint::testing::FakeRelay::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let api = start_full(
+        false,
+        None,
+        Some((tmp.path(), relay.url.as_str())),
+        "http://127.0.0.1:9",
+        true,
+    )
+    .await;
+    let epochs = api.epochs.clone().unwrap();
+    let send = |body: Value| api.post("/api/inbox/send-hashes", body);
+
+    // Epochs that can't be sent: ended, beyond the horizon, not a number,
+    // and more than the epoch can deliver.
+    for (epoch, says, status) in [
+        (json!(9), "has ended", StatusCode::BAD_REQUEST),
+        (json!("11"), "whole number", StatusCode::BAD_REQUEST),
+        (json!(40), "beyond the horizon", StatusCode::CONFLICT),
+    ] {
+        let (code, v) = send(json!({ "peer": PEER, "amount_tih": 8, "epoch": epoch })).await;
+        assert_eq!(code, status, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(says), "{v}");
+    }
+    let free = epochs
+        .plan()
+        .unwrap()
+        .iter()
+        .find(|r| r.epoch == 11)
+        .unwrap()
+        .free_tih
+        .floor() as u64;
+    let (code, v) = send(json!({ "peer": PEER, "amount_tih": free + 1, "epoch": 11 })).await;
+    if free < MAX_TEST_MINT_TIH {
+        assert_eq!(code, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("has room"), "{v}");
+    }
+    assert!(epochs.purchases().is_empty(), "nothing reserved");
+
+    let (_, before) = api.get("/api/operator").await;
+    let owed_before = before["obligations"]["total_tih_owed"].as_f64().unwrap();
+
+    // The current epoch sells as before, with the live keyset.
+    let (code, v) = send(json!({ "peer": PEER, "amount_tih": 4, "epoch": 10 })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["epoch"].is_null(), "{v}");
+    let current: cdk::nuts::Token = v["token"].as_str().unwrap().parse().unwrap();
+    let live = cdk::nuts::nut02::ShortKeysetId::from(epochs.keyset_for(10).unwrap().id);
+    let ids = |t: &cdk::nuts::Token| -> Vec<cdk::nuts::nut02::ShortKeysetId> {
+        match t {
+            cdk::nuts::Token::TokenV4(t) => t.token.iter().map(|k| k.keyset_id.clone()).collect(),
+            _ => panic!("expected a V4 token"),
+        }
+    };
+    assert!(ids(&current).iter().all(|id| *id == live));
+
+    // Epoch 11: signed with its keyset and owed there, not now.
+    let (code, v) = send(json!({ "peer": PEER, "amount_tih": 1536, "epoch": 11 })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["epoch"], 11);
+    assert_eq!(relay.events().len(), 2, "two gift wraps");
+    let token: cdk::nuts::Token = v["token"].as_str().unwrap().parse().unwrap();
+    let k11 = cdk::nuts::nut02::ShortKeysetId::from(epochs.keyset_for(11).unwrap().id);
+    assert!(ids(&token).iter().all(|id| *id == k11), "{token}");
+    let memo = token.memo().clone().unwrap();
+    assert!(
+        memo.contains("dated to epoch 11 (from block 22,176)"),
+        "{memo}"
+    );
+    assert_eq!(epochs.dated().get(&11), Some(&1536));
+    let row = epochs
+        .plan()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.epoch == 11)
+        .unwrap();
+    assert!(row.owed_tih >= 1536.0, "{row:?}");
+    let (_, after) = api.get("/api/operator").await;
+    assert_eq!(
+        after["obligations"]["total_tih_owed"].as_f64().unwrap(),
+        owed_before + 4.0,
+        "only the current epoch's hashes are owed now: {after}"
+    );
+
+    // A wallet can't take them yet; once epoch 11 starts it can.
+    let wallet = || async {
+        cdk::wallet::Wallet::new(
+            &api.mint_url,
+            CurrencyUnit::Custom("tih".into()),
+            Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+            std::array::from_fn(|_| rand::random()),
+            None,
+        )
+        .unwrap()
+    };
+    let opts = cdk::wallet::ReceiveOptions::default();
+    let encoded = token.to_string();
+    assert!(wallet()
+        .await
+        .receive(&encoded, opts.clone())
+        .await
+        .is_err());
+    epochs.set_clock(EpochClock::new(11 * 2016 + 5));
+    epochs
+        .sync(&api.mint, api.keys.as_ref(), true)
+        .await
+        .unwrap();
+    let got = wallet().await.receive(&encoded, opts).await.unwrap();
+    assert_eq!(u64::from(got), 1536);
+}
+
+#[tokio::test]
+async fn send_hashes_to_an_epoch_needs_epochs_on() {
+    let relay = hashu_mint::testing::FakeRelay::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let api = start_with(false, None, Some((tmp.path(), relay.url.as_str()))).await;
+    assert!(api.epochs.is_none());
+    let (code, v) = api
+        .post(
+            "/api/inbox/send-hashes",
+            json!({ "peer": PEER, "amount_tih": 8, "epoch": 11 }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("HASHU_EPOCHS"), "{v}");
+    // Null is the current epoch.
+    let (code, v) = api
+        .post(
+            "/api/inbox/send-hashes",
+            json!({ "peer": PEER, "amount_tih": 8, "epoch": null }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
 }
