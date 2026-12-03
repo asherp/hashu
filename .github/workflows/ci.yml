@@ -112,9 +112,12 @@ jobs:
           # Fails the job if line coverage drops below the floor; raise it
           # as tests are added, never lower it.
           cargo llvm-cov --workspace --all-targets --locked \
-            --json --summary-only --output-path coverage-summary.json \
-            --fail-under-lines 93
+            --json --summary-only --output-path coverage-summary.json
+          # Print the table first, so a failed gate still shows which
+          # files lost coverage.
           cargo llvm-cov report --summary-only | tee coverage.txt
+          jq -e '.data[0].totals.lines.percent >= 93' coverage-summary.json > /dev/null \
+            || { echo "::error::Line coverage is below the 93% floor"; exit 1; }
 
       - name: Job summary
         run: |
