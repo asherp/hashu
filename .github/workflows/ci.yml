@@ -116,7 +116,7 @@ jobs:
           # Print the table first, so a failed gate still shows which
           # files lost coverage.
           cargo llvm-cov report --summary-only | tee coverage.txt
-          jq -e '.data[0].totals.lines.percent >= 94' coverage-summary.json > /dev/null \
+          jq -e '.data[0].totals.lines.percent >= 94.4' coverage-summary.json > /dev/null \
             || { echo "::error::Line coverage is below the 94.4% floor"; exit 1; }
 
       - name: Job summary
