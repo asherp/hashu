@@ -636,3 +636,51 @@ fn damaged_files_taken_ports_and_missing_node_settings_are_refused() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     refuses(&args, "phoenixd");
 }
+
+/// A market price whose source is down at startup, on every interface:
+/// the mine still serves (quotes wait for a price), logs its metrics, and
+/// stops cleanly.
+#[test]
+fn a_market_price_that_is_down_at_startup_still_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_addr().rsplit_once(':').unwrap().1.to_string();
+    let listen = format!("0.0.0.0:{port}");
+    let args = [
+        "--upstream",
+        "stratum+tcp://127.0.0.1:9",
+        "--price",
+        "mrr",
+        "--mrr-api-base",
+        "http://127.0.0.1:9",
+        "--markup-bps",
+        "100",
+        "--lightning",
+        "fake",
+        "--metrics-interval",
+        "1",
+        "--listen",
+        &listen,
+    ];
+    let mut child = mint_run(dir.path(), &args).spawn().unwrap();
+    let info_url = format!("http://127.0.0.1:{port}/v1/info");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while get(&info_url).is_none() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "mint exited ({status}) before serving:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "mint API never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Long enough for one metrics line.
+    std::thread::sleep(Duration::from_millis(2500));
+    let out = terminate(&mut child);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}:\n{err}", out.status);
+    assert!(err.contains("mrr fetch failed"), "{err}");
+    assert!(err.contains("HASHU_MINT_URL is not set"), "{err}");
+    assert!(err.contains("proxy metrics"), "{err}");
+}

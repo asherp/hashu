@@ -675,6 +675,20 @@ async fn vouchers_follow_the_epochs() {
         let r = r.send().await.unwrap();
         assert_eq!(r.status(), 400, "{what}");
     }
+    // Inputs that name epoch 15's keyset but aren't proofs at all.
+    let r = h
+        .http
+        .post(url("/v1/swap"))
+        .json(&serde_json::json!({
+            "inputs": [{ "id": k15.id.to_string(), "amount": "lots" }],
+            "outputs": in15(1024).blinded_messages(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let e: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(e["code"], 10000, "{e}");
     // Spending conditions hold inside a future epoch too: a voucher locked
     // to a key (NUT-11) needs that key's signature.
     let key = cdk::nuts::SecretKey::generate();
@@ -787,6 +801,24 @@ async fn future_epoch_purchases_refuse_what_they_cant_sell() {
         .as_str()
         .unwrap()
         .to_string();
+    // The standard mint endpoint won't issue it, alone or in a batch.
+    for body in [
+        serde_json::json!({ "quote": qid, "outputs": [] }),
+        serde_json::json!({ "quotes": [{ "quote": qid }], "outputs": [] }),
+    ] {
+        let (s, e) = post(url("/v1/mint/bolt11"), body).await;
+        assert_eq!((s, e.contains("buys a future epoch")), (400, true), "{e}");
+    }
+    // A spend too large to read is refused before it reaches cdk.
+    let r = h
+        .http
+        .post(url("/v1/swap"))
+        .header("content-type", "application/json")
+        .body(vec![b' '; (1 << 20) + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
     let k15 = h.epochs.keyset_for(15).unwrap();
     let outputs = |tih: u64| {
         PreMintSecrets::random(
@@ -825,6 +857,20 @@ async fn future_epoch_purchases_refuse_what_they_cant_sell() {
     if s != 200 {
         // Unless the loop above already issued it.
         assert_eq!((s, e.contains("add up to 1024 TiH")), (400, true), "{e}");
+        // The right outputs are signed, and asking again (a retry after a
+        // lost answer) gives the same signatures back.
+        let full = outputs(2048);
+        let sign = || {
+            post(
+                url(&format!("/v1/hashu/epochs/mint/{qid}")),
+                serde_json::json!({ "outputs": full.blinded_messages() }),
+            )
+        };
+        let (s, first) = sign().await;
+        assert_eq!(s, 200, "{first}");
+        let (s, again) = sign().await;
+        assert_eq!(s, 200, "{again}");
+        assert_eq!(first, again);
     }
 
     // The chain follower: a reservation whose quote expired unpaid goes,
