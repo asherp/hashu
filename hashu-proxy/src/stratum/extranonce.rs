@@ -183,6 +183,17 @@ fn to_line(v: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_identity_map_keeps_the_pools_extranonce() {
+        let up = Extranonce {
+            en1: vec![1, 2],
+            en2_size: 4,
+        };
+        let m = ExtranonceMap::identity(up.clone());
+        assert!(m.is_identity());
+        assert_eq!(m.upstream(), &up);
+    }
     use super::*;
     use sha2::{Digest, Sha256};
 

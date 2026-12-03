@@ -361,6 +361,23 @@ mod tests {
     }
 
     #[test]
+    fn a_static_binding_serves_its_redemption() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        ledger
+            .open(Redemption::new(id(3), 1, "p".into(), "w".into()))
+            .unwrap();
+        let b = StaticBinding::new(Some(id(3)));
+        let c = ShareCrediter::new(ledger);
+        let out = c.credit(&id(3), 4.0).unwrap();
+        assert!(!out.newly_completed);
+        assert_eq!(
+            c.ledger().get(&id(3)).unwrap().accumulated_hashes,
+            4 * HASHES_PER_DIFF_ONE
+        );
+        assert_eq!(b.current(ConnectionId(1)), Some(id(3)));
+    }
+
+    #[test]
     fn connection_ids_are_unique() {
         assert_ne!(ConnectionId::next(), ConnectionId::next());
     }

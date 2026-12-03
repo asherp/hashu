@@ -1111,9 +1111,18 @@ mod tests {
             .await
             .is_err());
         assert!(p.make_payment(&tih_unit(), opts).await.is_err());
+        let id = PaymentIdentifier::CustomId("x".into());
+        assert!(p.check_outgoing_payment(&id).await.is_err());
         let s = p.get_settings().await.unwrap();
         assert_eq!(s.unit, "TiH");
         assert!(s.custom.contains_key(METHOD));
+        // A request saved before the symbol was recorded is USDT.
+        let old: UsdtPaymentRequest = serde_json::from_value(serde_json::json!({
+            "chain_id": 1, "token": "t", "to": "d", "amount": "1.0",
+            "amount_micro": 1_000_000, "amount_tih": 1, "expiry": 0
+        }))
+        .unwrap();
+        assert_eq!(old.symbol, "USDT");
     }
 
     #[tokio::test]

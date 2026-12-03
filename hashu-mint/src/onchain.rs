@@ -1301,6 +1301,26 @@ impl TihPricer for MsatToSats {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_minimal_source_neither_watches_nor_knows_the_tip() {
+        #[derive(Debug)]
+        struct Bare;
+        #[async_trait]
+        impl AddressSource for Bare {
+            async fn received(
+                &self,
+                _: &str,
+                _: u64,
+                _: u32,
+            ) -> Result<(Received, Option<String>), Error> {
+                Ok((Received::default(), None))
+            }
+        }
+        Bare.watch(&bitcoin::ScriptBuf::new(), "a", false);
+        assert!(Bare.tip_height().await.is_err());
+        assert_eq!(OnchainPayments::unit(), tih_unit());
+    }
+
     use super::*;
     use cdk::cdk_payment::CustomIncomingPaymentOptions;
     use futures::StreamExt;
@@ -1938,6 +1958,8 @@ mod tests {
             .await
             .is_err());
         assert!(p.make_payment(&tih_unit(), opts).await.is_err());
+        let id = PaymentIdentifier::CustomId("x".into());
+        assert!(p.check_outgoing_payment(&id).await.is_err());
         let s = p.get_settings().await.unwrap();
         assert_eq!(s.unit, "TiH");
         let v: serde_json::Value = serde_json::from_str(&s.custom[METHOD]).unwrap();

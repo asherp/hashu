@@ -22,6 +22,9 @@ use hashu_core::redemption::RedemptionLedger;
 use hashu_mint::capacity::{CapacityBook, MIN_PURCHASE_TIH};
 use hashu_mint::lightning::add_lightning_issuance;
 use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
+use hashu_mint::onchain::{
+    EsploraSource, OnchainConfig, OnchainPayments, XpubAccount, METHOD as ONCHAIN,
+};
 use hashu_mint::payment::{tih_unit, TihIssuer};
 use hashu_mint::pricing::{PricingError, TihPricer};
 use hashu_mint::tether::{
@@ -33,6 +36,7 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 
 const MAX_TIH: u64 = 1 << 20;
+const ZPUB: &str = "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs";
 const DEPOSIT: &str = "0x00000000000000000000000000000000000000aa";
 const TOKEN_CONTRACT: &str = "0x7169D38820dfd117C3FA1f22a697dBA58d90BA06";
 
@@ -73,6 +77,8 @@ struct Shop {
     capacity: Arc<CapacityBook>,
     transfers: Arc<Transfers>,
     orders: Arc<OrderBook>,
+    /// The on-chain rail's Esplora, kept running for the shop's life.
+    _esplora: wiremock::MockServer,
 }
 
 impl Shop {
@@ -164,6 +170,34 @@ async fn start_with(encrypted_only: bool) -> Shop {
     )
     .await
     .unwrap();
+    // On-chain to an xpub, watched through an Esplora that knows the tip
+    // and no transactions: orders open and wait.
+    let esplora = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/blocks/tip/height"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("900000"))
+        .mount(&esplora)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::path_regex("^/address/.*/txs$"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("[]"))
+        .mount(&esplora)
+        .await;
+    let onchain = OnchainPayments::new(
+        XpubAccount::parse(ZPUB, None, None).unwrap(),
+        sats.clone(),
+        Arc::new(EsploraSource::new(esplora.uri())),
+        OnchainConfig {
+            min_sats: 1,
+            ..OnchainConfig::default()
+        },
+    );
+    b.add_payment_processor(
+        tih_unit(),
+        PaymentMethod::Custom(ONCHAIN.into()),
+        MintMeltLimits::new(1, MAX_TIH),
+        Arc::new(onchain.clone()),
+    )
+    .await
+    .unwrap();
     let issuer = TihIssuer::new(sats.clone(), Arc::new(node), CurrencyUnit::Sat);
     let b = add_lightning_issuance(b, issuer, MintMeltLimits::new(1, MAX_TIH))
         .await
@@ -180,7 +214,12 @@ async fn start_with(encrypted_only: bool) -> Shop {
     mint.start().await.unwrap();
     let mint_app = cdk_axum::create_mint_router(
         mint.clone(),
-        vec![HASHRATE.to_string(), "bolt11".into(), USDT.into()],
+        vec![
+            HASHRATE.to_string(),
+            "bolt11".into(),
+            USDT.into(),
+            ONCHAIN.into(),
+        ],
     )
     .await
     .unwrap();
@@ -201,7 +240,7 @@ async fn start_with(encrypted_only: bool) -> Shop {
             controls.clone(),
             Some(sats),
             Some(usdt),
-            vec!["bolt11".into(), USDT.into()],
+            vec!["bolt11".into(), USDT.into(), ONCHAIN.into()],
             1,
             MAX_TIH,
             ledger,
@@ -209,7 +248,8 @@ async fn start_with(encrypted_only: bool) -> Shop {
             meter,
             orders.clone(),
         )
-        .with_encrypted_pools_only(encrypted_only),
+        .with_encrypted_pools_only(encrypted_only)
+        .with_onchain(Some(onchain)),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -225,6 +265,7 @@ async fn start_with(encrypted_only: bool) -> Shop {
         capacity,
         transfers,
         orders,
+        _esplora: esplora,
     }
 }
 
@@ -699,4 +740,28 @@ async fn encrypted_only_mines_refuse_plain_pools_in_requests() {
     }))
     .await;
     assert_eq!(code, StatusCode::OK, "{v}");
+}
+
+/// Buying on-chain: the order gets a fresh address of the mine's xpub and
+/// its status shows what that address has received so far.
+#[tokio::test]
+async fn buy_on_chain_shows_the_address_progress() {
+    let shop = start().await;
+    let (code, v) = shop
+        .buy(json!({ "amount_tih": 1024, "method": "onchain" }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let request = v["request"].as_str().unwrap();
+    assert!(request.starts_with("bitcoin:bc1q"), "{request}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let (code, v) = shop.get(&format!("/checkout/api/buy/{id}")).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "unpaid", "{v}");
+    let progress = &v["onchain"];
+    assert!(
+        progress["address"].as_str().unwrap().starts_with("bc1q"),
+        "{v}"
+    );
+    assert_eq!(progress["received_sats"], 0, "{v}");
+    assert_eq!(progress["amount_sats"], 10_240, "{v}");
 }

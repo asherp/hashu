@@ -988,6 +988,18 @@ mod tests {
     }
 
     #[test]
+    fn a_redemption_authorizes_with_its_password_or_x() {
+        let r = Redemption::new(id(1), 1, "p".into(), "w".into());
+        assert_eq!(r.authorize_password(), "x");
+        let mut r = r;
+        r.worker_password = Some("pw".into());
+        assert_eq!(r.authorize_password(), "pw");
+        // A share for a pool index it doesn't have counts for the primary.
+        r.credit_hashes_on(5, 9);
+        assert_eq!(r.accumulated_hashes, 5);
+    }
+
+    #[test]
     fn a_difficulty_256_share_is_exactly_one_tih() {
         assert_eq!(hashes_for_difficulty(256.0), HASHES_PER_TIH);
         let mut r = Redemption::new(id(1), 2, "p".into(), "w".into());

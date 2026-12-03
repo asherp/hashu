@@ -1147,6 +1147,8 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        let b12 = IncomingPaymentOptions::Bolt12(Box::default());
+        assert!(m.create_incoming_payment_request(b12).await.is_err());
     }
 
     fn melt_quote(method: &str, request: &str, state: MeltQuoteState) -> cdk::mint::MeltQuote {

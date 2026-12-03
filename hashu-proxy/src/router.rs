@@ -1848,6 +1848,14 @@ pub struct SupplierView {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_new_router_has_no_rigs_and_no_home_pools() {
+        let r = Router::new("pool:1", Arc::new(RedemptionLedger::new()));
+        assert!(r.home_config().allowed_hosts.is_empty());
+        assert_eq!(r.down_since(None), None);
+        let _ = r.rig_queue(None);
+    }
     use super::*;
 
     fn rid(n: u8) -> RedemptionId {

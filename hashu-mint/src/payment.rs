@@ -512,6 +512,21 @@ mod tests {
             .await
             .is_err());
         assert!(rail.asked.lock().unwrap().is_empty());
+        // The issuer only takes payments in; it never pays out.
+        let pay = || {
+            OutgoingPaymentOptions::Custom(Box::new(
+                cdk::cdk_payment::CustomOutgoingPaymentOptions {
+                    method: "bolt11".into(),
+                    request: "lnbc1".into(),
+                    max_fee_amount: None,
+                    timeout_secs: None,
+                    melt_options: None,
+                    extra_json: None,
+                },
+            ))
+        };
+        assert!(i.get_payment_quote(&tih_unit(), pay()).await.is_err());
+        assert!(i.make_payment(&tih_unit(), pay()).await.is_err());
     }
 
     #[tokio::test]
