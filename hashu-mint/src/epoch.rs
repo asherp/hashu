@@ -1276,4 +1276,65 @@ mod tests {
         assert_eq!(active(&mint), ks12.id);
         mint.verify_proofs(proofs).await.unwrap();
     }
+
+    /// A swap inside a future epoch: only that epoch's valid, distinct,
+    /// balanced vouchers and outputs are signed.
+    #[test]
+    fn future_swaps_are_checked_before_signing() {
+        use cdk::nuts::{PreMintSecrets, SwapRequest};
+        let denoms: Vec<u64> = (0..41).map(|i| 1u64 << i).collect();
+        let e = epochs();
+        let ks = e.keyset_for(11).unwrap();
+        let premint = |amount: u64, id: Id| {
+            PreMintSecrets::random(
+                id,
+                Amount::from(amount),
+                &cdk::amount::SplitTarget::default(),
+                &(0, denoms.clone()).into(),
+            )
+            .unwrap()
+        };
+        // Vouchers of epoch 11 worth 4 (one proof), from a conversion.
+        e.record("c", Target::Epoch(11), 4).unwrap();
+        let pm = premint(4, ks.id);
+        let sigs = e.sign("c", &pm.blinded_messages()).unwrap();
+        let keys = public_keyset(&ks, None);
+        let proofs = cdk::dhke::construct_proofs(sigs, pm.rs(), pm.secrets(), &keys.keys).unwrap();
+        let out = premint(4, ks.id).blinded_messages();
+
+        let swap = |inputs: Vec<cdk::nuts::Proof>, outputs: Vec<BlindedMessage>| {
+            e.swap_future(11, &SwapRequest::new(inputs, outputs))
+        };
+        assert!(e
+            .swap_future(99_999, &SwapRequest::new(proofs.clone(), out.clone()))
+            .is_err());
+        assert!(swap(vec![], out.clone())
+            .unwrap_err()
+            .contains("inputs and outputs"));
+        let other = e.keyset_for(12).unwrap();
+        let mut foreign = proofs.clone();
+        foreign[0].keyset_id = other.id;
+        assert!(swap(foreign, out.clone())
+            .unwrap_err()
+            .contains("input from keyset"));
+        let wrong_out = premint(4, other.id).blinded_messages();
+        assert!(swap(proofs.clone(), wrong_out)
+            .unwrap_err()
+            .contains("outputs must use"));
+        let twice = [proofs.clone(), proofs.clone()].concat();
+        assert!(swap(twice, out.clone())
+            .unwrap_err()
+            .contains("duplicate inputs"));
+        let mut dup = premint(2, ks.id).blinded_messages();
+        dup.push(dup[0].clone());
+        assert!(swap(proofs.clone(), dup)
+            .unwrap_err()
+            .contains("duplicate outputs"));
+        let short = premint(2, ks.id).blinded_messages();
+        assert!(swap(proofs.clone(), short).is_err());
+        let mut forged = proofs.clone();
+        forged[0].c = out[0].blinded_secret;
+        assert!(swap(forged, out.clone()).unwrap_err().contains("not valid"));
+        assert_eq!(swap(proofs, out).unwrap().len(), 1);
+    }
 }

@@ -904,4 +904,79 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("accepts"), "{e}");
     }
+
+    /// Wallets that answer with an LNURL error, a non-pay endpoint, or
+    /// something that isn't JSON; a callback with its own query; a saved
+    /// invoice list that can't be read; and LNURLs of another kind.
+    #[tokio::test]
+    async fn wallet_answers_it_cannot_use() {
+        let server = MockServer::start().await;
+        let at = |p: &str| format!("{}{p}", server.uri());
+        for (p, body) in [
+            (
+                "/err",
+                serde_json::json!({ "status": "ERROR", "reason": "nope" }),
+            ),
+            (
+                "/withdraw",
+                serde_json::json!({ "tag": "withdrawRequest", "callback": "x", "minSendable": 1, "maxSendable": 2 }),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/html"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&server)
+            .await;
+        let client = http_client().unwrap();
+        assert_eq!(probe_at(&client, &at("/err")).await.unwrap_err(), "nope");
+        let e = probe_at(&client, &at("/withdraw")).await.unwrap_err();
+        assert!(e.contains("not an LNURL-pay endpoint"), "{e}");
+        let e = probe_at(&client, &at("/html")).await.unwrap_err();
+        assert!(e.contains("unexpected answer"), "{e}");
+        assert!(probe_at(&client, "http://127.0.0.1:9/x").await.is_err());
+
+        // A callback that already has a query gets `&amount=`.
+        let params = PayParams {
+            tag: "payRequest".into(),
+            callback: at("/cb2?k=v"),
+            min_sendable: 1000,
+            max_sendable: 1_000_000,
+        };
+        Mock::given(method("GET"))
+            .and(path("/cb2"))
+            .and(query_param("k", "v"))
+            .and(query_param("amount", "2000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "ERROR", "reason": "seen"
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            request_invoice(&client, &params, 2000).await.unwrap_err(),
+            "seen"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("open.json");
+        std::fs::write(&saved, "{").unwrap();
+        assert!(LnAddressRail::at(url(&server), Some(saved)).is_err());
+        assert!(parse_hash("zz").is_err());
+
+        // An LNURL whose prefix is right but that encodes another kind.
+        let other = bech32::encode::<bech32::Bech32>(
+            bech32::Hrp::parse("lnurl1x").unwrap(),
+            b"https://x.example",
+        )
+        .unwrap();
+        let e = other.parse::<PayEndpoint>().unwrap_err();
+        assert!(e.contains("not an LNURL"), "{e}");
+        let a: LightningAddress = "a@wallet.example".parse().unwrap();
+        assert!(matches!(PayEndpoint::from(a), PayEndpoint::Address(_)));
+    }
 }
