@@ -109,8 +109,11 @@ jobs:
 
       - name: Measure coverage
         run: |
+          # Fails the job if line coverage drops below the floor; raise it
+          # as tests are added, never lower it.
           cargo llvm-cov --workspace --all-targets --locked \
-            --json --summary-only --output-path coverage-summary.json
+            --json --summary-only --output-path coverage-summary.json \
+            --fail-under-lines 90
           cargo llvm-cov report --summary-only | tee coverage.txt
 
       - name: Job summary
