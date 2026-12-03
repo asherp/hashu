@@ -100,6 +100,16 @@ async fn start(login: bool, settings: Option<&Path>) -> Api {
 /// hashes) and supply history on, keeping the record under `records`
 /// and publishing to `relays`.
 async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path, &str)>) -> Api {
+    start_full(login, settings, records, "http://127.0.0.1:9").await
+}
+
+/// As [`start_with`], asking MRR at `mrr_base`.
+async fn start_full(
+    login: bool,
+    settings: Option<&Path>,
+    records: Option<(&Path, &str)>,
+    mrr_base: &str,
+) -> Api {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
@@ -190,7 +200,7 @@ async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path
     };
     let mrr = MrrSync::start(
         capacity,
-        "http://127.0.0.1:9".into(),
+        mrr_base.into(),
         Duration::from_secs(60),
         None,
         None,
@@ -716,4 +726,42 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
     std::fs::write(&path, "not json").unwrap();
     assert!(controls.persist_to(path.clone()).is_err());
     assert!(controls.persist_to(tmp.path().to_path_buf()).is_err());
+}
+
+/// Keys MRR accepts replace the running ones; a filter change then keeps
+/// the key and changes only the rentals followed.
+#[tokio::test]
+async fn mrr_keys_are_checked_then_kept_for_filter_changes() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let mrr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rental"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true, "data": { "rentals": [] }
+        })))
+        .mount(&mrr)
+        .await;
+    let api = start_full(false, None, None, &mrr.uri()).await;
+    let (code, v) = api
+        .post(
+            "/api/mrr",
+            json!({ "key": "key-AAAA", "secret": "s", "rental_ids": "12" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["connected"], true);
+    assert_eq!(v["key_hint"], "…AAAA");
+    assert_eq!(v["rental_ids"], json!(["12"]));
+
+    let (code, v) = api
+        .post("/api/mrr", json!({ "rental_ids": [12, "13"] }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["key_hint"], "…AAAA");
+    assert_eq!(v["rental_ids"], json!(["12", "13"]));
+    // No key and no filter: nothing to change.
+    let (code, v) = api.post("/api/mrr", json!({ "rental_ids": null })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("nothing to change"));
 }

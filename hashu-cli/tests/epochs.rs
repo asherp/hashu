@@ -863,3 +863,68 @@ async fn future_epoch_purchases_refuse_what_they_cant_sell() {
     assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     follower.abort();
 }
+
+/// What the epoch routes answer for epochs and quotes they can't serve.
+#[tokio::test]
+async fn epoch_routes_refuse_unknown_epochs_and_quotes() {
+    let h = harness().await;
+    h.sync().await;
+    let status = |path: String| {
+        let http = h.http.clone();
+        let url = format!("{}{path}", h.url);
+        async move {
+            let r = http.get(url).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    // Past the horizon, and an epoch that never had a keyset.
+    let (s, e) = status("/v1/hashu/epochs/99999/keys".into()).await;
+    assert_eq!((s, e.contains("beyond the horizon")), (404, true), "{e}");
+    let (s, e) = status("/v1/hashu/epochs/1/keys".into()).await;
+    assert_eq!((s, e.contains("no keyset")), (404, true), "{e}");
+
+    // A conversion quote that is unknown, or not yet melted.
+    let (s, _) = status("/v1/hashu/epochs/convert/nobody".into()).await;
+    assert_eq!(s, 404);
+    let wallet = h.wallet().await;
+    let request = serde_json::json!({ "epoch": "auto", "amount_tih": 1024 }).to_string();
+    let quote = wallet
+        .melt_quote(PaymentMethod::Custom(EPOCH.into()), request, None, None)
+        .await
+        .unwrap();
+    let (s, e) = status(format!("/v1/hashu/epochs/convert/{}", quote.id)).await;
+    assert_eq!((s, e.contains("melt the quote first")), (409, true), "{e}");
+    let r = h
+        .http
+        .post(format!("{}/v1/hashu/epochs/convert/{}", h.url, quote.id))
+        .json(&serde_json::json!({ "outputs": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+
+    // A bolt11 melt quote is no conversion.
+    let (s, _) = status(format!("/v1/hashu/epochs/convert/{}", "0".repeat(8))).await;
+    assert_eq!(s, 404);
+
+    // Converted and signed: other outputs are refused.
+    buy(&wallet, 1024).await;
+    h.convert(&wallet, serde_json::json!("auto"), 1024).await;
+    let done = h
+        .mint
+        .melt_quotes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.state == MeltQuoteState::Paid)
+        .unwrap();
+    let r = h
+        .http
+        .post(format!("{}/v1/hashu/epochs/convert/{}", h.url, done.id))
+        .json(&serde_json::json!({ "outputs": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(r.text().await.unwrap().contains("other outputs"));
+}

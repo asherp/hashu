@@ -1148,4 +1148,56 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+
+    fn melt_quote(method: &str, request: &str, state: MeltQuoteState) -> cdk::mint::MeltQuote {
+        let unit = crate::payment::tih_unit();
+        let mut q = cdk::mint::MeltQuote::new(
+            None,
+            // cdk doesn't re-export the request type; serde names it.
+            serde_json::from_value(
+                serde_json::json!({ "Custom": { "method": method, "request": request } }),
+            )
+            .unwrap(),
+            unit.clone(),
+            Amount::new(2048, unit.clone()),
+            Amount::new(24, unit),
+            u64::MAX,
+            None,
+            None,
+            cdk::nuts::PaymentMethod::Custom(method.into()),
+        );
+        q.state = state;
+        q
+    }
+
+    /// A pending hashrate melt missing from the ledger is opened again
+    /// (once, with the fee taken off its floor); anything else is left.
+    #[test]
+    fn pending_quotes_missing_from_the_ledger_are_reopened() {
+        let ledger = RedemptionLedger::new();
+        let good = format!(r#"{{"pool_url":"{POOL}","worker_name":"w","amount_tih":2048}}"#);
+        let quotes = vec![
+            melt_quote(METHOD, &good, MeltQuoteState::Pending),
+            melt_quote(
+                METHOD,
+                &good.replace("\"w\"", "\"x\""),
+                MeltQuoteState::Paid,
+            ),
+            melt_quote(
+                "bolt11",
+                &good.replace("\"w\"", "\"y\""),
+                MeltQuoteState::Pending,
+            ),
+            melt_quote(METHOD, "not json", MeltQuoteState::Pending),
+        ];
+        let ids = reopen_pending_quotes(&ledger, &quotes);
+        assert_eq!(ids, vec![redemption_id_in(None, &good)]);
+        let r = ledger.get(&ids[0]).unwrap();
+        assert_eq!(r.worker_name, "w");
+        // Already in the ledger: nothing more.
+        assert!(reopen_pending_quotes(&ledger, &quotes).is_empty());
+        // A supplier's quote gets its own id and keeps the supplier.
+        let ids = reopen_pending_quotes_in(Some("alice"), &ledger, &quotes[..1]);
+        assert_eq!(ids, vec![redemption_id_in(Some("alice"), &good)]);
+    }
 }

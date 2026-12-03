@@ -1256,4 +1256,104 @@ mod tests {
         };
         assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Paid);
     }
+
+    /// The JSON-RPC source against a scripted node: the happy path, a
+    /// head with nothing confirmed yet, and each way an answer can be bad.
+    #[tokio::test]
+    async fn the_rpc_source_reads_logs_and_reports_bad_answers() {
+        use wiremock::matchers::body_string_contains;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let node = MockServer::start().await;
+        let reply = |v: serde_json::Value| ResponseTemplate::new(200).set_body_json(v);
+        Mock::given(body_string_contains("eth_blockNumber"))
+            .respond_with(reply(serde_json::json!({ "result": "0x20" })))
+            .mount(&node)
+            .await;
+        let log = serde_json::json!({
+            "topics": [
+                TRANSFER_TOPIC,
+                "0x000000000000000000000000111111111111111111111111111111111111111a",
+                "0x00000000000000000000000000000000000000000000000000000000000000aa"
+            ],
+            "data": "0x10",
+            "blockNumber": "0x1e",
+            "transactionHash": "0xab",
+            "logIndex": "0x0"
+        });
+        Mock::given(body_string_contains("eth_getLogs"))
+            .respond_with(reply(serde_json::json!({ "result": [log] })))
+            .up_to_n_times(1)
+            .mount(&node)
+            .await;
+        let src = EvmRpcSource::new(node.uri(), rail(), 2);
+        // Nothing asked yet: start after the confirmed head.
+        assert_eq!(src.poll(None).await.unwrap(), (Vec::new(), 31));
+        let (got, next) = src.poll(Some(29)).await.unwrap();
+        assert_eq!((got.len(), got[0].value, next), (1, 16, 31));
+
+        // getLogs answers that aren't a list, or hold a bad log.
+        Mock::given(body_string_contains("eth_getLogs"))
+            .respond_with(reply(serde_json::json!({ "result": {} })))
+            .up_to_n_times(1)
+            .mount(&node)
+            .await;
+        let e = src.poll(Some(29)).await.unwrap_err().to_string();
+        assert!(e.contains("not an array"), "{e}");
+        Mock::given(body_string_contains("eth_getLogs"))
+            .respond_with(reply(serde_json::json!({ "result": [{ "topics": 1 }] })))
+            .mount(&node)
+            .await;
+        let e = src.poll(Some(29)).await.unwrap_err().to_string();
+        assert!(e.contains("topics is not an array"), "{e}");
+
+        // The node errs, says nothing, or isn't JSON-RPC at all.
+        for (answer, needle) in [
+            (
+                reply(serde_json::json!({ "error": { "code": -1 } })),
+                "code",
+            ),
+            (reply(serde_json::json!({ "id": 1 })), "no result"),
+            (
+                ResponseTemplate::new(200).set_body_string("<html>"),
+                "eth_blockNumber",
+            ),
+            (
+                reply(serde_json::json!({ "result": 7 })),
+                "expected hex quantity",
+            ),
+            (
+                reply(serde_json::json!({ "result": "0xzz" })),
+                "bad quantity",
+            ),
+        ] {
+            let node = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(answer)
+                .mount(&node)
+                .await;
+            let e = EvmRpcSource::new(node.uri(), rail(), 2)
+                .poll(None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        let e = EvmRpcSource::new("http://127.0.0.1:9", rail(), 2)
+            .poll(None)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("eth_blockNumber"));
+    }
+
+    #[test]
+    fn coins_know_their_mainnet_tokens_and_bad_rates_are_refused() {
+        assert_eq!(Stablecoin::Usdt.mainnet_token(), MAINNET_USDT);
+        assert_eq!(Stablecoin::Usdc.mainnet_token(), MAINNET_USDC);
+        assert_eq!(TetherPayments::unit(), tih_unit());
+        let p = SatsToUsdt {
+            sats: Arc::new(FixedUsdtPrice { micro_per_pih: 1 }),
+            usd_per_btc: f64::NAN,
+        };
+        assert!(matches!(p.price(1), Err(PricingError::InvalidPrice(_))));
+    }
 }
