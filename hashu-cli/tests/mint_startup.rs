@@ -637,9 +637,10 @@ fn damaged_files_taken_ports_and_missing_node_settings_are_refused() {
     refuses(&args, "phoenixd");
 }
 
-/// A market price whose source is down at startup, on every interface:
-/// the mine still serves (quotes wait for a price), logs its metrics, and
-/// stops cleanly.
+/// A market price whose source is down at startup, on every interface,
+/// with a dollar-priced stablecoin rail and the light client: the mine
+/// still serves (quotes wait for a price), logs its metrics, and stops
+/// cleanly.
 #[test]
 fn a_market_price_that_is_down_at_startup_still_serves() {
     let dir = tempfile::tempdir().unwrap();
@@ -660,6 +661,23 @@ fn a_market_price_that_is_down_at_startup_still_serves() {
         "1",
         "--listen",
         &listen,
+        // A stablecoin rail priced from the market price and a dollar rate.
+        "--usdt-deposit",
+        DEPOSIT,
+        "--usdt-rpc",
+        "http://127.0.0.1:9",
+        "--usd-per-btc",
+        "100000",
+        // The light client from a given block, through pinned peers and a
+        // proxy that aren't there: it starts and keeps trying.
+        "--onchain-xpub",
+        ZPUB,
+        "--onchain-checkpoint",
+        "840000:0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5",
+        "--onchain-peers",
+        "127.0.0.1:1",
+        "--onchain-proxy",
+        "127.0.0.1:2",
     ];
     let mut child = mint_run(dir.path(), &args).spawn().unwrap();
     let info_url = format!("http://127.0.0.1:{port}/v1/info");

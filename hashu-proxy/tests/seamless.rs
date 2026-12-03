@@ -675,6 +675,21 @@ async fn home_pool_miner_idles_at_home_and_is_borrowed_for_redemptions() {
     assert_eq!(sup[0].home_upstream.as_deref(), Some(home_pool.as_str()));
     // Two redeemer shares at 2^19 difficulty; home shares don't count.
     assert_eq!(sup[0].delivered_hashes, 2.0 * (1u64 << 51) as f64);
+    // The control API shows the same, in TH/s and TiH.
+    let control = hashu_proxy::control::ControlState {
+        ledger: ledger.clone(),
+        metrics: Arc::new(ProxyMetrics::default()),
+        default_upstream: String::new(),
+        audit: Arc::new(hashu_proxy::audit::ShareAudit::new()),
+        allow_open: false,
+        router: Some(router.clone()),
+    };
+    let (code, v) = hashu_proxy::control::route("GET", "/suppliers", b"", &control);
+    assert_eq!(code, 200);
+    let row = &v["suppliers"][0];
+    assert_eq!(row["supplier"], ADDR, "{v}");
+    assert_eq!(row["delivered_tih"], 2.0 * 2048.0, "{v}");
+    assert_eq!(row["home_upstream"], home_pool.as_str(), "{v}");
 }
 
 /// A miner that isn't a home miner (an account name, no `pool=`) still

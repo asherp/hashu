@@ -104,6 +104,11 @@ impl Shop {
 }
 
 async fn start() -> Shop {
+    start_with(false).await
+}
+
+/// As [`start`], taking only encrypted pools when `encrypted_only`.
+async fn start_with(encrypted_only: bool) -> Shop {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
@@ -189,20 +194,23 @@ async fn start() -> Shop {
         ledger.clone(),
         Duration::from_secs(60),
     ));
-    let state = Arc::new(CheckoutState::new(
-        mint_url.clone(),
-        mint_url,
-        controls.clone(),
-        Some(sats),
-        Some(usdt),
-        vec!["bolt11".into(), USDT.into()],
-        1,
-        MAX_TIH,
-        ledger,
-        mint,
-        meter,
-        orders.clone(),
-    ));
+    let state = Arc::new(
+        CheckoutState::new(
+            mint_url.clone(),
+            mint_url,
+            controls.clone(),
+            Some(sats),
+            Some(usdt),
+            vec!["bolt11".into(), USDT.into()],
+            1,
+            MAX_TIH,
+            ledger,
+            mint,
+            meter,
+            orders.clone(),
+        )
+        .with_encrypted_pools_only(encrypted_only),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = hashu_cli::checkout::router(state);
@@ -660,4 +668,35 @@ async fn tokens_and_redemptions_that_cant_be_used() {
         assert_eq!(code, StatusCode::BAD_REQUEST, "{says}: {v}");
         assert!(v.to_string().contains(says), "{says}: {v}");
     }
+}
+
+/// A mine that takes only encrypted pools refuses a redemption request to
+/// a plain Stratum pool, or with a plain fallback, and takes a TLS one.
+#[tokio::test]
+async fn encrypted_only_mines_refuse_plain_pools_in_requests() {
+    let shop = start_with(true).await;
+    let req = |v: Value| {
+        let shop = &shop;
+        async move {
+            shop.post("/checkout/api/redeem-request", &v.to_string())
+                .await
+        }
+    };
+    let (code, v) = req(json!({
+        "pool_url": "stratum+tcp://pool.example:3333", "worker_name": "w", "amount_tih": 2048
+    }))
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    let (code, v) = req(json!({
+        "pool_url": "stratum+ssl://pool.example:443", "worker_name": "w", "amount_tih": 2048,
+        "fallback_pools": [{ "pool_url": "stratum+tcp://other.example:3333", "worker_name": "w" }]
+    }))
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("other.example"), "{v}");
+    let (code, v) = req(json!({
+        "pool_url": "stratum+ssl://pool.example:443", "worker_name": "w", "amount_tih": 2048
+    }))
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
 }
