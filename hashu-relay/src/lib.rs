@@ -628,4 +628,30 @@ mod tests {
         f.on_daemon(r#"{"id":null,"method":"mining.set_extranonce","params":["beef",4]}"#);
         assert_eq!(f.extranonce, Some(("beef".into(), 4)));
     }
+
+    /// Lines that aren't requests or answers it can use change nothing; a
+    /// repeated handshake request keeps the first.
+    #[test]
+    fn ignores_what_it_cannot_use() {
+        let mut f = Facts::default();
+        f.on_miner("not json");
+        f.on_miner(r#"{"id":1,"result":true}"#);
+        f.on_miner(r#"{"id":null,"method":"mining.extranonce.subscribe","params":[]}"#);
+        f.on_miner(r#"{"id":2,"method":"mining.suggest_difficulty","params":[512]}"#);
+        f.on_miner(r#"{"id":3,"method":"mining.subscribe","params":["a"]}"#);
+        f.on_miner(r#"{"id":4,"method":"mining.subscribe","params":["b"]}"#);
+        f.on_miner(r#"{"id":5,"method":"mining.authorize","params":["w","x"]}"#);
+        f.on_miner(r#"{"id":6,"method":"mining.authorize","params":["w","x"]}"#);
+        assert!(f.extranonce_subscribed);
+        assert_eq!(f.suggest, Some(json!([512])));
+        assert_eq!(f.subscribe.as_ref().unwrap().0, json!(3));
+        assert_eq!(f.authorizes.len(), 1);
+        assert!(f.on_daemon("not json"));
+        assert!(f.on_daemon(r#"{"id":null,"result":true}"#));
+        assert!(f.on_daemon(r#"{"id":null,"method":"mining.set_extranonce","params":[]}"#));
+        assert!(f.on_daemon(r#"{"id":3,"result":null,"error":[20,"no"]}"#));
+        assert_eq!(f.extranonce, None);
+        assert!(f.on_daemon(r#"{"id":5,"result":false}"#));
+        assert!(!f.established());
+    }
 }

@@ -478,6 +478,14 @@ fn normalise_rental(r: &Value) -> Option<ActiveRental> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pushed_samples_are_the_latest() {
+        let o = MrrOracle::new(4, std::time::Duration::from_secs(600));
+        assert!(o.latest().is_none());
+        o.push(HashpriceSample::from_sats_per_ths(SystemTime::now(), 2.0));
+        assert!(o.latest().is_some());
+    }
     use super::*;
     use serde_json::json;
 
@@ -799,5 +807,13 @@ mod http_tests {
         ] }))
         .unwrap();
         assert_eq!(list[0].ths, 3.0);
+    }
+
+    #[test]
+    fn clients_start_on_the_public_api_and_hide_secrets() {
+        let _ = MrrClient::default();
+        let a = MrrAccount::new("k".into(), "very-secret".into());
+        let shown = format!("{a:?}");
+        assert!(shown.contains("MrrAccount") && !shown.contains("very-secret"));
     }
 }

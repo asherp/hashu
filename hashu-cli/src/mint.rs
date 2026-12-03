@@ -536,7 +536,8 @@ async fn build_market(args: &RunArgs) -> Result<Option<operator::MarketSource>> 
         PriceSource::Fixed => Ok(None),
         PriceSource::Mrr => {
             let oracle = mrr::MrrOracle::new(64, stale);
-            let client = mrr::MrrClient::new();
+            let client =
+                mrr::MrrClient::with_base(args.mrr_api_base.clone(), mrr::DEFAULT_ALGO.into());
             // Warm start so the first quote has a price.
             match client.fetch_floor().await {
                 Ok(m) => {

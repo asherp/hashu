@@ -79,13 +79,19 @@ impl StaticBinding {
     }
 
     pub fn set(&self, id: Option<RedemptionId>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = id;
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
     }
 }
 
 impl RedemptionBinding for StaticBinding {
     fn current(&self, _conn: ConnectionId) -> Option<RedemptionId> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -326,6 +332,55 @@ mod tests {
         let binding = Arc::new(StaticBinding::default());
         let ctx = CreditContext::new(Arc::new(ShareCrediter::new(ledger)), binding.clone());
         (ctx, binding)
+    }
+
+    #[test]
+    fn credited_shares_reach_the_reliability_record_of_their_mint() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        ledger
+            .open(Redemption::new(id(1), 1, "p".into(), "w".into()))
+            .unwrap();
+        ledger
+            .open(
+                Redemption::new(id(2), 1, "p".into(), "w".into())
+                    .with_supplier(Some("acme".into())),
+            )
+            .unwrap();
+        let recorder = Arc::new(ReliabilityRecorder::new());
+        let c = ShareCrediter::new(ledger).with_reliability(recorder.clone());
+        c.credit_with_evidence(&id(1), 8.0, ev()).unwrap();
+        c.credit_with_evidence(&id(2), 2.0, ev()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let hour = now - now % 3600;
+        let peek = |mint: &str| {
+            recorder
+                .peek(mint, hour)
+                .or_else(|| recorder.peek(mint, hour + 3600))
+                .unwrap()
+        };
+        assert_eq!((peek("").shares, peek("").difficulty), (1, 8.0));
+        assert_eq!((peek("acme").shares, peek("acme").difficulty), (1, 2.0));
+        assert_eq!(c.audit().head(&id(1)).leaf_count, 1);
+    }
+
+    #[test]
+    fn a_static_binding_serves_its_redemption() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        ledger
+            .open(Redemption::new(id(3), 1, "p".into(), "w".into()))
+            .unwrap();
+        let b = StaticBinding::new(Some(id(3)));
+        let c = ShareCrediter::new(ledger);
+        let out = c.credit(&id(3), 4.0).unwrap();
+        assert!(!out.newly_completed);
+        assert_eq!(
+            c.ledger().get(&id(3)).unwrap().accumulated_hashes,
+            4 * HASHES_PER_DIFF_ONE
+        );
+        assert_eq!(b.current(ConnectionId(1)), Some(id(3)));
     }
 
     #[test]

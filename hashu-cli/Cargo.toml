@@ -61,6 +61,8 @@ glossia = { version = "0.7", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [dev-dependencies]
+hashu-mint = { workspace = true, features = ["testing"] }
 base64 = "0.22"
 tempfile = { workspace = true }
 reqwest = { workspace = true }
+wiremock = "0.6"

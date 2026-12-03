@@ -645,4 +645,36 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 201"), "{out}");
         assert_eq!(s.ledger.active().len(), 1);
     }
+
+    /// Over TCP: an oversized body is refused, headers may end at EOF,
+    /// each status has its reason, and a taken port is an error.
+    #[tokio::test]
+    async fn tcp_edges() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = held.local_addr().unwrap();
+        tokio::spawn(serve(held, state(false)));
+        let ask = |req: String| async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(req.as_bytes()).await.unwrap();
+            c.shutdown().await.unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        let big = ask(format!(
+            "POST /redemptions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY + 1
+        ))
+        .await;
+        assert!(big.starts_with("HTTP/1.1 413 Payload Too Large"), "{big}");
+        // No blank line before EOF: the request still gets an answer.
+        let eof = ask("GET /nowhere HTTP/1.1\r\nX: y".into()).await;
+        assert!(eof.starts_with("HTTP/1.1 404 Not Found"), "{eof}");
+        let refused = ask("POST /redemptions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".into()).await;
+        assert!(refused.starts_with("HTTP/1.1 4"), "{refused}");
+        let ok = ask("GET /status HTTP/1.1\r\n\r\n".into()).await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+
+        assert!(run_control_server(addr, state(false)).await.is_err());
+    }
 }

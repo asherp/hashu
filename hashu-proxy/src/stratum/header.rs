@@ -337,4 +337,15 @@ mod tests {
         let v = u32::from_le_bytes(header[0..4].try_into().unwrap());
         assert_eq!(v, 0x2000_0000 ^ 0x0000_0004);
     }
+
+    #[test]
+    fn hex_fields_of_the_wrong_size_or_text_are_errors() {
+        assert!(parse_branch_entry_hex(&"ab".repeat(32)).is_ok());
+        assert!(parse_branch_entry_hex("zz").is_err());
+        assert!(parse_branch_entry_hex("abcd").is_err());
+        assert!(parse_prev_hash_hex("zz").is_err());
+        assert!(parse_prev_hash_hex("abcd").is_err());
+        assert!(parse_be_u32_hex("zz", "version").is_err());
+        assert!(parse_be_u32_hex("abcdef", "version").is_err());
+    }
 }

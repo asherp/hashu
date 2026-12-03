@@ -545,4 +545,58 @@ mod tests {
         assert_eq!(job.ntime, 0x6000_0000);
         assert_eq!(job.merkle_branch.len(), 0);
     }
+
+    /// Pool messages: answers by id (authorize, shares) and notifications,
+    /// including the malformed ones, which change nothing.
+    #[tokio::test]
+    async fn pool_messages_update_state_and_counters() {
+        let state = Mutex::new(MinerState::default());
+        let m = MineMetrics::default();
+        let feed = |v: Value| {
+            let (state, m) = (&state, &m);
+            async move { handle_pool_message(&v, state, m).await }
+        };
+        // Subscribe answers that can't be used.
+        for bad in [
+            json!({"id": 1, "result": null}),
+            json!({"id": 1, "result": [[], "ab"]}),
+            json!({"id": 1, "result": [[], "zz", 4]}),
+            json!({"id": 1, "result": [[], "ab", "four"]}),
+        ] {
+            feed(bad).await;
+        }
+        assert!(state.lock().await.extranonce1.is_empty());
+        feed(json!({"id": 1, "result": [[], "abcd", 4]})).await;
+        assert_eq!(state.lock().await.extranonce1, vec![0xab, 0xcd]);
+        assert_eq!(state.lock().await.extranonce2_size, 4);
+
+        feed(json!({"id": 2, "result": false, "error": [24, "no"]})).await;
+        feed(json!({"id": 2, "result": true})).await;
+        feed(json!({"id": 100, "result": true})).await;
+        feed(json!({"id": 101, "result": false, "error": [23, "low"]})).await;
+        assert_eq!(m.shares_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(m.shares_rejected.load(Ordering::Relaxed), 1);
+
+        let before = state.lock().await.generation;
+        feed(json!({"result": true})).await; // no id
+        feed(json!({"method": "client.show_message", "params": ["hi"]})).await;
+        feed(json!({"method": "mining.notify", "params": ["short"]})).await;
+        feed(json!({"method": "mining.set_difficulty", "params": [8.0]})).await;
+        let s = state.lock().await;
+        assert_eq!(s.current_difficulty, 8.0);
+        assert_eq!(s.generation, before + 1);
+    }
+
+    #[tokio::test]
+    async fn a_pool_without_a_port_or_listener_is_an_error() {
+        let args = |upstream: &str| MineArgs {
+            upstream: upstream.into(),
+            user: "u".into(),
+            password: "x".into(),
+            metrics_interval: 0,
+        };
+        let e = run(args("stratum+tcp://nowhere")).await.unwrap_err();
+        assert!(e.to_string().contains("must include a port"), "{e}");
+        assert!(run(args("127.0.0.1:9")).await.is_err());
+    }
 }

@@ -346,4 +346,12 @@ mod tests {
         let one_thh_sats = s.sats_per_ths * 1.0 * 3600.0; // 1 Th/s * 3600 s
         assert!(approx_eq(one_thh_sats, 50.0 / 24.0));
     }
+
+    #[test]
+    fn buffer_reports_its_settings() {
+        let b = SampleBuffer::new(3, Duration::from_secs(60));
+        assert!(b.is_empty());
+        assert_eq!(b.capacity(), 3);
+        assert_eq!(b.max_staleness(), Duration::from_secs(60));
+    }
 }

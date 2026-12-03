@@ -134,7 +134,7 @@ impl OperatorAuth {
         if let Some(l) = &self.login {
             l.app_tokens
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .load(path, now_ms());
         }
         self
@@ -166,7 +166,7 @@ impl OperatorAuth {
             (Some(l), Some(token)) => l
                 .app_tokens
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .check(token, now_ms()),
             _ => false,
         }
@@ -207,12 +207,12 @@ impl OperatorAuth {
             if app {
                 l.app_tokens
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(&token, now_ms());
             } else {
                 l.sessions
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(token.clone(), Instant::now() + SESSION_TTL);
             }
             LoginResult::Ok(token)
@@ -226,7 +226,7 @@ impl OperatorAuth {
         if let (Some(l), Some(token)) = (&self.login, cookie(headers, COOKIE)) {
             l.sessions
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(token);
         }
     }
@@ -236,7 +236,7 @@ impl OperatorAuth {
         if let (Some(l), Some(token)) = (&self.login, bearer(headers)) {
             l.app_tokens
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(token);
         }
     }
@@ -377,7 +377,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Whether `token` is in `map` and not expired (dropping expired ones).
 fn live(map: &Mutex<HashMap<String, Instant>>, token: &str) -> bool {
     let now = Instant::now();
-    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     m.retain(|_, exp| *exp > now);
     m.contains_key(token)
 }
@@ -392,7 +394,10 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 impl Login {
     fn recent_failures(&self, client: &str) -> usize {
-        let mut f = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = self
+            .failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cutoff = Instant::now().checked_sub(FAILURE_WINDOW);
         f.retain(|_, q| {
             while q.front().is_some_and(|t| cutoff.is_some_and(|c| *t < c)) {
@@ -406,7 +411,7 @@ impl Login {
     fn fail(&self, client: &str) {
         self.failures
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(client.to_string())
             .or_default()
             .push_back(Instant::now());
@@ -1134,5 +1139,86 @@ mod tests {
         let auth = OperatorAuth::open();
         assert!(auth.authed(&HeaderMap::new()));
         assert!(!auth.login_enabled());
+    }
+
+    /// The login form and the app sign-in through the guard: the page, bad
+    /// and oversized input, wrong passwords until the lockout, and logout.
+    #[tokio::test]
+    async fn login_routes_refuse_bad_input_and_lock_out() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let app = app(OperatorAuth::with_password_hash("operator", &hash).unwrap());
+        let page = Request::builder()
+            .uri("/login")
+            .body(Body::empty())
+            .unwrap();
+        let (st, _, body) = send(&app, page).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains("password"));
+
+        let form = |body: String| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/login")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let json = |body: String| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/session")
+                .header("sec-fetch-site", "cross-site")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let long = "x".repeat(MAX_FIELD + 1);
+        // Not a form at all.
+        let not_form = Request::builder()
+            .method(Method::POST)
+            .uri("/login")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(send(&app, not_form).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            send(&app, form(format!("user={long}&password=p"))).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, json("{".into())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, json(format!(r#"{{"user":"{long}"}}"#))).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        for _ in 0..MAX_FAILURES {
+            let (st, _, _) = send(&app, form("user=operator&password=nope".into())).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        let (st, _, body) = send(&app, form("user=operator&password=hunter22".into())).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        let (st, _, _) = send(
+            &app,
+            json(r#"{"user":"operator","password":"hunter22"}"#.into()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+        let out = Request::builder()
+            .method(Method::POST)
+            .uri("/logout")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        let (st, h, _) = send(&app, out).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert!(h[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
     }
 }

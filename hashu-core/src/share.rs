@@ -195,6 +195,15 @@ pub fn verify_inclusion(leaf_hash: &Hash, proof: &InclusionProof, expected_root:
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn precomputed_leaves_count() {
+        let mut t = MerkleTree::new();
+        assert_eq!(t.push_hash([1; 32]), 0);
+        assert_eq!(t.push_hash([2; 32]), 1);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.leaf_at(1), Some(&[2; 32]));
+    }
     use super::*;
 
     fn mk_leaf(seq: u64) -> ShareLeaf {

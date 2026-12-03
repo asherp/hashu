@@ -675,6 +675,20 @@ async fn vouchers_follow_the_epochs() {
         let r = r.send().await.unwrap();
         assert_eq!(r.status(), 400, "{what}");
     }
+    // Inputs that name epoch 15's keyset but aren't proofs at all.
+    let r = h
+        .http
+        .post(url("/v1/swap"))
+        .json(&serde_json::json!({
+            "inputs": [{ "id": k15.id.to_string(), "amount": "lots" }],
+            "outputs": in15(1024).blinded_messages(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let e: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(e["code"], 10000, "{e}");
     // Spending conditions hold inside a future epoch too: a voucher locked
     // to a key (NUT-11) needs that key's signature.
     let key = cdk::nuts::SecretKey::generate();
@@ -787,6 +801,24 @@ async fn future_epoch_purchases_refuse_what_they_cant_sell() {
         .as_str()
         .unwrap()
         .to_string();
+    // The standard mint endpoint won't issue it, alone or in a batch.
+    for body in [
+        serde_json::json!({ "quote": qid, "outputs": [] }),
+        serde_json::json!({ "quotes": [{ "quote": qid }], "outputs": [] }),
+    ] {
+        let (s, e) = post(url("/v1/mint/bolt11"), body).await;
+        assert_eq!((s, e.contains("buys a future epoch")), (400, true), "{e}");
+    }
+    // A spend too large to read is refused before it reaches cdk.
+    let r = h
+        .http
+        .post(url("/v1/swap"))
+        .header("content-type", "application/json")
+        .body(vec![b' '; (1 << 20) + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
     let k15 = h.epochs.keyset_for(15).unwrap();
     let outputs = |tih: u64| {
         PreMintSecrets::random(
@@ -825,6 +857,27 @@ async fn future_epoch_purchases_refuse_what_they_cant_sell() {
     if s != 200 {
         // Unless the loop above already issued it.
         assert_eq!((s, e.contains("add up to 1024 TiH")), (400, true), "{e}");
+        // The right outputs are signed, and asking again (a retry after a
+        // lost answer) gives the same signatures back.
+        let full = outputs(2048);
+        let sign = || {
+            post(
+                url(&format!("/v1/hashu/epochs/mint/{qid}")),
+                serde_json::json!({ "outputs": full.blinded_messages() }),
+            )
+        };
+        let (s, first) = sign().await;
+        assert_eq!(s, 200, "{first}");
+        let (s, again) = sign().await;
+        assert_eq!(s, 200, "{again}");
+        assert_eq!(first, again);
+        // Other outputs for an issued quote are refused.
+        let (s, e) = post(
+            url(&format!("/v1/hashu/epochs/mint/{qid}")),
+            serde_json::json!({ "outputs": outputs(2048).blinded_messages() }),
+        )
+        .await;
+        assert_eq!((s, e.contains("already issued")), (400, true), "{e}");
     }
 
     // The chain follower: a reservation whose quote expired unpaid goes,
@@ -862,4 +915,69 @@ async fn future_epoch_purchases_refuse_what_they_cant_sell() {
     }
     assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     follower.abort();
+}
+
+/// What the epoch routes answer for epochs and quotes they can't serve.
+#[tokio::test]
+async fn epoch_routes_refuse_unknown_epochs_and_quotes() {
+    let h = harness().await;
+    h.sync().await;
+    let status = |path: String| {
+        let http = h.http.clone();
+        let url = format!("{}{path}", h.url);
+        async move {
+            let r = http.get(url).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    // Past the horizon, and an epoch that never had a keyset.
+    let (s, e) = status("/v1/hashu/epochs/99999/keys".into()).await;
+    assert_eq!((s, e.contains("beyond the horizon")), (404, true), "{e}");
+    let (s, e) = status("/v1/hashu/epochs/1/keys".into()).await;
+    assert_eq!((s, e.contains("no keyset")), (404, true), "{e}");
+
+    // A conversion quote that is unknown, or not yet melted.
+    let (s, _) = status("/v1/hashu/epochs/convert/nobody".into()).await;
+    assert_eq!(s, 404);
+    let wallet = h.wallet().await;
+    let request = serde_json::json!({ "epoch": "auto", "amount_tih": 1024 }).to_string();
+    let quote = wallet
+        .melt_quote(PaymentMethod::Custom(EPOCH.into()), request, None, None)
+        .await
+        .unwrap();
+    let (s, e) = status(format!("/v1/hashu/epochs/convert/{}", quote.id)).await;
+    assert_eq!((s, e.contains("melt the quote first")), (409, true), "{e}");
+    let r = h
+        .http
+        .post(format!("{}/v1/hashu/epochs/convert/{}", h.url, quote.id))
+        .json(&serde_json::json!({ "outputs": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+
+    // A bolt11 melt quote is no conversion.
+    let (s, _) = status(format!("/v1/hashu/epochs/convert/{}", "0".repeat(8))).await;
+    assert_eq!(s, 404);
+
+    // Converted and signed: other outputs are refused.
+    buy(&wallet, 1024).await;
+    h.convert(&wallet, serde_json::json!("auto"), 1024).await;
+    let done = h
+        .mint
+        .melt_quotes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.state == MeltQuoteState::Paid)
+        .unwrap();
+    let r = h
+        .http
+        .post(format!("{}/v1/hashu/epochs/convert/{}", h.url, done.id))
+        .json(&serde_json::json!({ "outputs": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(r.text().await.unwrap().contains("other outputs"));
 }

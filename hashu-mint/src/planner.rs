@@ -262,4 +262,15 @@ mod tests {
         assert!(p.history().contains_key(&10));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_preview_changes_nothing() {
+        let p = HashratePlan::open(None).unwrap();
+        let c = clock(10);
+        p.set(&c, &[(11, Some(5.0)), (12, Some(6.0))]).unwrap();
+        let after = p.with(&[(11, None), (13, Some(7.0))]);
+        assert_eq!(after, BTreeMap::from([(12, 6.0), (13, 7.0)]));
+        assert_eq!(p.planned(11), Some(5.0));
+        assert_eq!(p.planned(13), None);
+    }
 }

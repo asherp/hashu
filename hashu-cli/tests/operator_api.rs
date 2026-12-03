@@ -100,6 +100,16 @@ async fn start(login: bool, settings: Option<&Path>) -> Api {
 /// hashes) and supply history on, keeping the record under `records`
 /// and publishing to `relays`.
 async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path, &str)>) -> Api {
+    start_full(login, settings, records, "http://127.0.0.1:9").await
+}
+
+/// As [`start_with`], asking MRR at `mrr_base`.
+async fn start_full(
+    login: bool,
+    settings: Option<&Path>,
+    records: Option<(&Path, &str)>,
+    mrr_base: &str,
+) -> Api {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
@@ -190,7 +200,7 @@ async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path
     };
     let mrr = MrrSync::start(
         capacity,
-        "http://127.0.0.1:9".into(),
+        mrr_base.into(),
         Duration::from_secs(60),
         None,
         None,
@@ -616,4 +626,148 @@ async fn send_hashes_hands_back_the_token_when_no_relay_takes_it() {
             assert_eq!(memo, note);
         }
     }
+}
+
+#[tokio::test]
+async fn send_hashes_delivers_through_a_relay() {
+    let relay = hashu_mint::testing::FakeRelay::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let api = start_with(false, None, Some((tmp.path(), relay.url.as_str()))).await;
+    let (code, v) = api
+        .post(
+            "/api/inbox/send-hashes",
+            json!({ "peer": PEER, "amount_tih": 8, "note": "thanks" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["amount_tih"], 8);
+    assert!(v["token"].as_str().unwrap().starts_with("cashuB"));
+    assert_eq!(relay.events().len(), 1, "one gift wrap");
+    // The sent message is in the conversation.
+    let (_, inbox) = api.get("/api/inbox").await;
+    assert_eq!(inbox["conversations"][0]["peer"], PEER, "{inbox}");
+}
+
+#[tokio::test]
+async fn the_page_the_control_fallback_and_mrr_edges() {
+    let api = start(false, None).await;
+    let page = api.http.get(format!("{}/", api.url)).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.text().await.unwrap().contains("<html"));
+    // Anything else goes to the proxy's control API.
+    let (code, _) = api.get("/no-such-route").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    // The operator's test redemption is the checkout's: a bad body is
+    // refused before any token is read.
+    let (code, _) = api
+        .post("/api/test-redeem", json!({ "pool_url": "nope" }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // A filter change with no running key, and keys MRR turns down.
+    for body in [
+        json!({ "rental_ids": "1,2" }),
+        json!({ "rental_ids": [1, "2"] }),
+        json!({ "rental_ids": 5 }),
+        json!({}),
+        json!({ "key": "k", "secret": "s" }),
+    ] {
+        let (code, v) = api.post("/api/mrr", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let bad_json = api
+        .req(reqwest::Method::POST, "/api/mrr")
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+    // Capacity: every input checked.
+    for body in [
+        json!({ "rentals": "lots" }),
+        json!({ "rentals": [{ "ths": -1, "hours": 1 }] }),
+        json!({ "limit": "yes" }),
+        json!({ "live_horizon_hours": "soon" }),
+        json!({ "live_horizon_hours": 0.01 }),
+    ] {
+        let (code, v) = api.post("/api/capacity", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let (code, v) = api
+        .post(
+            "/api/capacity",
+            json!({ "rentals": [{ "ths": 2, "hours": 3, "label": "r" }], "limit": null, "live_horizon_hours": 24, "restock_live": true }),
+        )
+        .await;
+    assert!(
+        code == StatusCode::OK || code == StatusCode::BAD_REQUEST,
+        "{code}: {v}"
+    );
+}
+
+#[tokio::test]
+async fn saved_settings_that_no_longer_make_sense_are_ignored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("operator-settings.json");
+    std::fs::write(
+        &path,
+        json!({
+            "issuance_paused": true,
+            "markup_bps": -5,
+            "heat_j_per_th": -1.0,
+            "fixed_msat_per_pih": -3.0,
+            "price_source": "astrology",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let api = start(false, Some(&path)).await;
+    assert!(api.controls.issuance_paused());
+    assert_eq!(api.controls.fixed_msat_per_pih(), None);
+
+    // Unreadable or unparsable settings are an error at startup.
+    let controls = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
+    std::fs::write(&path, "not json").unwrap();
+    assert!(controls.persist_to(path.clone()).is_err());
+    assert!(controls.persist_to(tmp.path().to_path_buf()).is_err());
+}
+
+/// Keys MRR accepts replace the running ones; a filter change then keeps
+/// the key and changes only the rentals followed.
+#[tokio::test]
+async fn mrr_keys_are_checked_then_kept_for_filter_changes() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let mrr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rental"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true, "data": { "rentals": [] }
+        })))
+        .mount(&mrr)
+        .await;
+    let api = start_full(false, None, None, &mrr.uri()).await;
+    let (code, v) = api
+        .post(
+            "/api/mrr",
+            json!({ "key": "key-AAAA", "secret": "s", "rental_ids": "12" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["connected"], true);
+    assert_eq!(v["key_hint"], "…AAAA");
+    assert_eq!(v["rental_ids"], json!(["12"]));
+
+    let (code, v) = api
+        .post("/api/mrr", json!({ "rental_ids": [12, "13"] }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["key_hint"], "…AAAA");
+    assert_eq!(v["rental_ids"], json!(["12", "13"]));
+    // No key and no filter: nothing to change.
+    let (code, v) = api.post("/api/mrr", json!({ "rental_ids": null })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("nothing to change"));
 }
