@@ -455,15 +455,30 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
     host.is_some_and(|h| h.eq_ignore_ascii_case(origin_host))
 }
 
-/// The client as Caddy reports it (it overwrites `X-Forwarded-For`).
-fn client_of(headers: &HeaderMap) -> String {
+/// Who is logging in, for the lockout. Behind Caddy (a peer on loopback
+/// or a private network) that is the first `X-Forwarded-For` value, which
+/// Caddy sets from the real client. A peer on a public address reached the
+/// mine directly: its own address counts and the header is ignored, so it
+/// can't claim a fresh "client" for every guess.
+pub(crate) fn client_of(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> String {
+    if let Some(ip) = peer.filter(|ip| hashu_proxy::upstream::is_public_ip(*ip)) {
+        return ip.to_string();
+    }
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(',').next())
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+        .or_else(|| peer.map(|ip| ip.to_string()))
         .unwrap_or_else(|| "unknown".into())
+}
+
+/// The TCP peer, when the server was started with connect info.
+fn peer_of(req: &Request) -> Option<std::net::IpAddr> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip())
 }
 
 #[derive(serde::Deserialize)]
@@ -515,13 +530,14 @@ fn session_cookie(headers: &HeaderMap, value: &str, max_age: u64) -> String {
 
 async fn handle_login(auth: &OperatorAuth, req: Request) -> Response {
     let headers = req.headers().clone();
+    let peer = peer_of(&req);
     let Ok(Form(f)) = Form::<LoginForm>::from_request(req, &()).await else {
         return login_page(StatusCode::BAD_REQUEST, "Enter the user and password.");
     };
     if f.user.len() > MAX_FIELD || f.password.len() > MAX_FIELD {
         return login_page(StatusCode::BAD_REQUEST, "Wrong user or password.");
     }
-    let client = client_of(&headers);
+    let client = client_of(&headers, peer);
     match auth.login(&client, &f.user, &f.password).await {
         LoginResult::Ok(token) => {
             tracing::info!(%client, "operator logged in");
@@ -566,13 +582,14 @@ fn json_error(status: StatusCode, msg: &str) -> Response {
 /// `POST /api/session` `{ user, password }`: an app token.
 async fn handle_app_login(auth: &OperatorAuth, req: Request) -> Response {
     let headers = req.headers().clone();
+    let peer = peer_of(&req);
     let Ok(axum::Json(f)) = axum::Json::<AppLogin>::from_request(req, &()).await else {
         return json_error(StatusCode::BAD_REQUEST, "send JSON { user, password }");
     };
     if f.user.len() > MAX_FIELD || f.password.len() > MAX_FIELD {
         return json_error(StatusCode::UNAUTHORIZED, "Wrong user or password.");
     }
-    let client = client_of(&headers);
+    let client = client_of(&headers, peer);
     match auth.login_app(&client, &f.user, &f.password).await {
         LoginResult::Ok(token) => {
             tracing::info!(%client, "operator signed in from the app");
@@ -1222,6 +1239,45 @@ mod tests {
             .contains("Max-Age=0"));
     }
 
+    /// A client that reaches the mine directly (not through Caddy) can't
+    /// dodge the lockout by sending a new `X-Forwarded-For` with each guess:
+    /// its own address is what counts.
+    #[tokio::test]
+    async fn a_direct_client_cant_rename_itself_past_the_lockout() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = Arc::new(OperatorAuth::with_password_hash("operator", &hash).unwrap());
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "gui" }))
+            .layer(axum::middleware::from_fn_with_state(auth.clone(), guard));
+        let guess = |peer: &str, fwd: String, pw: &str| {
+            let mut r = Request::builder()
+                .method(Method::POST)
+                .uri("/login")
+                .header("sec-fetch-site", "same-origin")
+                .header("x-forwarded-for", fwd)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("user=operator&password={pw}")))
+                .unwrap();
+            r.extensions_mut().insert(axum::extract::ConnectInfo(
+                peer.parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            r
+        };
+        for i in 0..MAX_FAILURES {
+            let r = guess("8.8.4.4:40000", format!("10.0.0.{i}"), "nope");
+            assert_eq!(send(&app, r).await.0, StatusCode::UNAUTHORIZED);
+        }
+        let r = guess("8.8.4.4:40001", "10.9.9.9".into(), "hunter22");
+        assert_eq!(send(&app, r).await.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            auth.login.as_ref().unwrap().recent_failures("8.8.4.4"),
+            MAX_FAILURES
+        );
+        // Behind Caddy (a private peer), each forwarded client is its own.
+        let r = guess("172.18.0.5:5000", "9.9.9.9".into(), "hunter22");
+        assert_eq!(send(&app, r).await.0, StatusCode::SEE_OTHER);
+    }
+
     /// With login off there is no password to guess: sign-in always fails
     /// and the login routes are not served.
     #[tokio::test]
@@ -1353,10 +1409,23 @@ mod tests {
     #[test]
     fn the_client_is_the_first_forwarded_address() {
         assert_eq!(
-            client_of(&hdrs(&[("x-forwarded-for", " 9.9.9.9 , 1.1.1.1")])),
+            client_of(&hdrs(&[("x-forwarded-for", " 9.9.9.9 , 1.1.1.1")]), None),
             "9.9.9.9"
         );
-        assert_eq!(client_of(&hdrs(&[("x-forwarded-for", "")])), "unknown");
-        assert_eq!(client_of(&HeaderMap::new()), "unknown");
+        assert_eq!(
+            client_of(&hdrs(&[("x-forwarded-for", "")]), None),
+            "unknown"
+        );
+        assert_eq!(client_of(&HeaderMap::new(), None), "unknown");
+        // Behind Caddy (a private or loopback peer) the header names the
+        // client; without one, the peer itself.
+        let caddy = Some("172.18.0.5".parse().unwrap());
+        let fwd = hdrs(&[("x-forwarded-for", "9.9.9.9")]);
+        assert_eq!(client_of(&fwd, caddy), "9.9.9.9");
+        assert_eq!(client_of(&HeaderMap::new(), caddy), "172.18.0.5");
+        // A public peer reached the mine directly: its address counts,
+        // whatever header it sends.
+        let direct = Some("8.8.4.4".parse().unwrap());
+        assert_eq!(client_of(&fwd, direct), "8.8.4.4");
     }
 }

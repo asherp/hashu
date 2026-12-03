@@ -396,6 +396,11 @@ pub struct RunArgs {
     /// `reconnect` closes the miner's connection so it reconnects.
     #[arg(long, env = "HASHU_SWITCH_MODE", default_value = "seamless")]
     pub switch_mode: SwitchMode,
+    /// Let redeemers' pools be on private addresses (loopback, LAN,
+    /// container networks). Only for local testing: buyers name the pool,
+    /// so with this on they can point the proxy into this host's network.
+    #[arg(long, env = "HASHU_ALLOW_PRIVATE_POOLS")]
+    pub allow_private_pools: bool,
     /// Default pool: where miners point when no redemption is open.
     /// Required: there is no built-in pool.
     #[arg(long, env = "HASHU_UPSTREAM")]
@@ -1430,6 +1435,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let router = Arc::new(
         Router::new(upstream.clone(), ledger.clone())
             .with_switch_mode(args.switch_mode)
+            .with_private_pools(args.allow_private_pools)
             .with_home_pools(args.home.config()?)
             .with_suppliers(registry.clone())
             // A redeemer's pool sees the rig as <account>.<mint host>.
@@ -1640,7 +1646,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let http = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind mint API on {}", args.listen))?;
-    let http_task = tokio::spawn(async move { axum::serve(http, app).await });
+    let http_task = tokio::spawn(async move {
+        axum::serve(
+            http,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
 
     // ---- proxy --------------------------------------------------------
     let reliability_recorder = reliability.recorder();
@@ -1759,7 +1771,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             "control API listening; operator GUI at http://{bind}/"
         );
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, operator::router(state)).await {
+            if let Err(e) = axum::serve(
+                listener,
+                operator::router(state)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            {
                 tracing::error!(error = %e, "control API stopped");
             }
         });

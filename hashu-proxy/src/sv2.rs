@@ -65,7 +65,6 @@ use stratum_core::parsers_sv2::{
 use stratum_core::stratum_translation::sv1_to_sv2::build_sv2_open_extended_mining_channel;
 use stratum_core::stratum_translation::sv2_to_sv1::build_sv1_notify_from_sv2;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
-use tokio::net::TcpStream;
 
 use crate::upstream::PoolStream;
 
@@ -149,6 +148,11 @@ fn err(msg: impl Into<String>) -> io::Error {
 /// connection; returns a stream that speaks SV1 lines (see the module
 /// docs). The caller's dial timeout covers all of it.
 pub async fn dial(upstream: &str) -> io::Result<PoolStream> {
+    dial_reach(upstream, crate::upstream::Reach::Any).await
+}
+
+/// [`dial`] limited to what `reach` allows (see [`crate::upstream::Reach`]).
+pub async fn dial_reach(upstream: &str, reach: crate::upstream::Reach) -> io::Result<PoolStream> {
     let rest = upstream
         .strip_prefix(SV2_PREFIX)
         .ok_or_else(|| err(format!("not an SV2 upstream: {upstream}")))?;
@@ -157,7 +161,7 @@ pub async fn dial(upstream: &str) -> io::Result<PoolStream> {
         .ok_or_else(|| err("SV2 upstream has no authority key"))?;
     let key = Secp256k1PublicKey::from_str(key)
         .map_err(|e| err(format!("bad SV2 authority key: {e}")))?;
-    let tcp = TcpStream::connect(addr).await?;
+    let tcp = crate::upstream::connect_tcp(addr, reach).await?;
     tcp.set_nodelay(true).ok();
     let noise = connect_with_noise(tcp, Some(key))
         .await

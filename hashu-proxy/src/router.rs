@@ -543,6 +543,10 @@ pub struct Router {
     mode: SwitchMode,
     home: HomeConfig,
     registry: Arc<SupplierRegistry>,
+    /// Which addresses redeemers' pools may be on (see
+    /// [`crate::upstream::Reach`]). Public only unless the operator allows
+    /// private pools (local testing).
+    pool_reach: crate::upstream::Reach,
     inner: Mutex<Inner>,
     /// When each rig was connected (see [`crate::sessions`]). Locked
     /// after `inner` when both are needed.
@@ -570,9 +574,32 @@ impl Router {
             mode: SwitchMode::default(),
             home: HomeConfig::off(),
             registry: Arc::new(SupplierRegistry::empty()),
+            pool_reach: crate::upstream::Reach::PublicOnly,
             inner: Mutex::new(Inner::default()),
             sessions: Mutex::new(SessionLog::new(unix_ms())),
             started_ms: unix_ms(),
+        }
+    }
+
+    /// Let redeemers' pools be on private addresses (loopback, LAN,
+    /// container networks). Off by default: a buyer names the pool, so
+    /// without this the mine would connect wherever a buyer points it.
+    pub fn with_private_pools(mut self, allow: bool) -> Self {
+        self.pool_reach = if allow {
+            crate::upstream::Reach::Any
+        } else {
+            crate::upstream::Reach::PublicOnly
+        };
+        self
+    }
+
+    /// Which addresses a dial for `route` may reach: a redeemer's pool is
+    /// limited by [`Self::with_private_pools`]; the operator's own
+    /// upstreams (default and home pools) may be anywhere.
+    pub fn reach_for(&self, route: &Route) -> crate::upstream::Reach {
+        match route {
+            Route::Redemption { .. } => self.pool_reach,
+            Route::Default { .. } | Route::Home { .. } => crate::upstream::Reach::Any,
         }
     }
 
@@ -1852,6 +1879,28 @@ pub struct SupplierView {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_redeemers_pools_are_limited_to_public_addresses() {
+        use crate::upstream::Reach;
+        let r = Router::new("pool:1", Arc::new(RedemptionLedger::new()));
+        let redemption = Route::Redemption {
+            id: RedemptionId::from_bytes([7; 16]),
+            pool: 0,
+            upstream: "10.0.0.5:3333".into(),
+            worker_name: "w".into(),
+            worker_password: "x".into(),
+        };
+        let default = Route::Default {
+            upstream: "10.0.0.6:3333".into(),
+        };
+        assert_eq!(r.reach_for(&redemption), Reach::PublicOnly);
+        assert_eq!(r.reach_for(&default), Reach::Any);
+        let r = r.with_private_pools(true);
+        assert_eq!(r.reach_for(&redemption), Reach::Any);
+        let r = r.with_private_pools(false);
+        assert_eq!(r.reach_for(&redemption), Reach::PublicOnly);
+    }
 
     #[test]
     fn a_new_router_has_no_rigs_and_no_home_pools() {

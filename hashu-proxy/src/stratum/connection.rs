@@ -66,7 +66,7 @@ use super::session::{SessionEvent, SessionState};
 use super::startdiff::{password_with_difficulty, WorkRate};
 use crate::credit::{ConnectionId, CreditContext, ShareEvidence};
 use crate::router::{Route, Router, Signal, SwitchMode, REJECT_LIMIT};
-use crate::upstream::{dial, PoolStream};
+use crate::upstream::{dial, dial_reach, PoolStream};
 use crate::ProxyMetrics;
 use hashu_core::redemption::RedemptionId;
 
@@ -243,7 +243,7 @@ pub async fn proxy_routed_connection(
         // A redeemer's pool that can't be dialed: try its fallback pools
         // in order, then the idle pool.
         let pool_socket = loop {
-            match dial(route.upstream()).await {
+            match dial_reach(route.upstream(), router.reach_for(&route)).await {
                 Ok(s) => break s,
                 Err(e) if route.redemption_id().is_some() => {
                     tracing::warn!(
@@ -1022,7 +1022,12 @@ impl Conn {
             return Ok(());
         }
         let upstream = target.upstream().to_string();
-        let task = tokio::spawn(async move { dial(&upstream).await });
+        let reach = self
+            .ctx
+            .router
+            .as_ref()
+            .map_or(crate::upstream::Reach::Any, |r| r.reach_for(&target));
+        let task = tokio::spawn(async move { dial_reach(&upstream, reach).await });
         let now = Instant::now();
         // Replaces (and aborts) any switch already in progress.
         self.switch = Some(Switch {
