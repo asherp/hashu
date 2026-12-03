@@ -38,7 +38,8 @@ fn mint_run(data_dir: &Path, extra: &[&str]) -> Command {
     c.env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", data_dir)
-        .env("RUST_LOG", "warn")
+        // Info, so startup logging runs too (it stays well under a pipe buffer).
+        .env("RUST_LOG", "info")
         // Coverage runs set these; keep them so the child writes its profile.
         .envs(
             std::env::vars()

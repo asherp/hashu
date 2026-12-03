@@ -16,7 +16,7 @@ fn relay(listen: &str) -> Command {
         "--hold-secs",
         "1",
     ])
-    .env("RUST_LOG", "warn")
+    .env("RUST_LOG", "info")
     .stdout(Stdio::null())
     .stderr(Stdio::null());
     c
