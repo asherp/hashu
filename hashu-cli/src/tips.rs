@@ -200,4 +200,103 @@ mod tests {
         assert_eq!(tip.unwrap().value, "tips@wallet.example");
         assert!(routes.is_none());
     }
+
+    /// A node that invoices every tip, or fails to.
+    struct Node(bool);
+
+    impl hashu_mint::tips::TipNode for Node {
+        fn invoice<'a, 'b>(
+            &'a self,
+            amount_msat: u64,
+            _: [u8; 32],
+            _: u64,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(String, [u8; 32])>> + Send + 'b>,
+        >
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            let ok = self.0;
+            Box::pin(async move {
+                anyhow::ensure!(ok, "node offline");
+                Ok((format!("lnbc{amount_msat}fake"), [1; 32]))
+            })
+        }
+        fn paid<'a, 'b, 'c>(
+            &'a self,
+            _: &'b [u8; 32],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<Option<String>>>> + Send + 'c>,
+        >
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    async fn get(app: &axum::Router, uri: &str) -> (Option<String>, serde_json::Value) {
+        use tower::ServiceExt;
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let cors = res
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .map(|v| v.to_str().unwrap().to_string());
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (cors, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_tip_jar_answers_lnurl_with_cors() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |ok: bool| {
+            Arc::new(
+                TipJar::open(
+                    Box::new(Node(ok)),
+                    nostr::Keys::generate(),
+                    "https://mint.example",
+                    vec![],
+                    dir.path(),
+                )
+                .unwrap(),
+            )
+        };
+        let app = router(open(true));
+        let (cors, pay) = get(&app, LNURLP_PATH).await;
+        assert_eq!(cors.as_deref(), Some("*"));
+        assert_eq!(pay["tag"], "payRequest");
+        assert_eq!(pay["allowsNostr"], true);
+
+        let (_, inv) = get(&app, &format!("{CALLBACK_PATH}?amount=21000")).await;
+        assert_eq!(inv["pr"], "lnbc21000fake", "{inv}");
+        for bad in ["", "?amount=", "?amount=abc"] {
+            let (_, e) = get(&app, &format!("{CALLBACK_PATH}{bad}")).await;
+            assert_eq!(e["status"], "ERROR");
+            assert_eq!(e["reason"], "amount (msat) is required");
+        }
+        let (_, e) = get(&app, &format!("{CALLBACK_PATH}?amount=1500")).await;
+        assert_eq!(e["status"], "ERROR", "{e}");
+
+        // A node that can't invoice: the wallet gets a reason, not a 500.
+        let (_, e) = get(
+            &router(open(false)),
+            &format!("{CALLBACK_PATH}?amount=21000"),
+        )
+        .await;
+        assert_eq!(e["reason"], "could not create an invoice right now");
+    }
 }

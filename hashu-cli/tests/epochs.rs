@@ -724,3 +724,142 @@ async fn vouchers_follow_the_epochs() {
         .unwrap();
     assert_eq!(u64::from(stock.total_balance().await.unwrap()), 2048);
 }
+
+/// What the future-epoch endpoints refuse, and the background task that
+/// follows the chain and drops reservations whose quotes expired unpaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn future_epoch_purchases_refuse_what_they_cant_sell() {
+    let h = harness().await;
+    // Epoch 13 now: 15 is within the horizon.
+    h.epochs.set_clock(tip_in(13));
+    h.sync().await;
+    let url = |p: &str| format!("{}{p}", h.url);
+    let post = |path: String, body: serde_json::Value| {
+        let http = h.http.clone();
+        async move {
+            let r = http.post(path).json(&body).send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.text().await.unwrap())
+        }
+    };
+    let quote = |b: serde_json::Value| post(url("/v1/hashu/epochs/15/mint/quote/bolt11"), b);
+
+    let (s, e) = quote(serde_json::json!({ "unit": "tih" })).await;
+    assert_eq!(
+        (s, e.contains("amount (TiH) is required")),
+        (400, true),
+        "{e}"
+    );
+    let (s, e) = quote(serde_json::json!({
+        "amount": 1024, "unit": "tih", "pubkey": "02".to_string() + &"11".repeat(32)
+    }))
+    .await;
+    assert_eq!((s, e.contains("NUT-20")), (400, true), "{e}");
+    let (s, e) = quote(serde_json::json!({ "amount": 1024 })).await;
+    assert_eq!(
+        (s, e.contains("bad bolt11 quote request")),
+        (400, true),
+        "{e}"
+    );
+    // A method the mint doesn't sell through.
+    let (s, _) = post(
+        url("/v1/hashu/epochs/15/mint/quote/nope"),
+        serde_json::json!({ "amount": 1024, "unit": "tih" }),
+    )
+    .await;
+    assert_eq!(s, 400);
+
+    // Issuing: unknown purchase, a quote id that isn't one, unpaid, and
+    // outputs that don't add up to what was paid.
+    let none = serde_json::json!({ "outputs": [] });
+    let (s, _) = post(url("/v1/hashu/epochs/mint/nobody"), none.clone()).await;
+    assert_eq!(s, 404);
+    h.epochs
+        .reserve_purchase("not-a-quote", 15, 1024, u64::MAX)
+        .unwrap();
+    let (s, e) = post(url("/v1/hashu/epochs/mint/not-a-quote"), none.clone()).await;
+    assert_eq!((s, e.contains("bad quote id")), (400, true), "{e}");
+    h.epochs.drop_purchase("not-a-quote");
+
+    let (s, body) = quote(serde_json::json!({ "amount": 2048, "unit": "tih" })).await;
+    assert_eq!(s, 200, "{body}");
+    let qid = serde_json::from_str::<serde_json::Value>(&body).unwrap()["quote"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let k15 = h.epochs.keyset_for(15).unwrap();
+    let outputs = |tih: u64| {
+        PreMintSecrets::random(
+            k15.id,
+            Amount::from(tih),
+            &SplitTarget::default(),
+            &(0, denoms()).into(),
+        )
+        .unwrap()
+    };
+    let mut paid = false;
+    for _ in 0..50 {
+        let q = h.get(&format!("/v1/mint/quote/bolt11/{qid}")).await;
+        if q["state"] == "PAID" {
+            paid = true;
+            break;
+        }
+        // Before the fake node pays, issuing is refused as unpaid.
+        let (s, e) = post(
+            url(&format!("/v1/hashu/epochs/mint/{qid}")),
+            serde_json::json!({ "outputs": outputs(2048).blinded_messages() }),
+        )
+        .await;
+        if s == 409 {
+            assert!(e.contains("not paid yet"), "{e}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(paid, "future-epoch quote never paid");
+    let short = outputs(1024);
+    let (s, e) = post(
+        url(&format!("/v1/hashu/epochs/mint/{qid}")),
+        serde_json::json!({ "outputs": short.blinded_messages() }),
+    )
+    .await;
+    if s != 200 {
+        // Unless the loop above already issued it.
+        assert_eq!((s, e.contains("add up to 1024 TiH")), (400, true), "{e}");
+    }
+
+    // The chain follower: a reservation whose quote expired unpaid goes,
+    // one with a live quote stays.
+    h.epochs.reserve_purchase("expired", 14, 1024, 1).unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(Some(tip_in(13)));
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = ticks.clone();
+    let follower = tokio::spawn(hashu_cli::epochs::run(
+        h.epochs.clone(),
+        h.mint.clone(),
+        h.keys.clone(),
+        rx,
+        Arc::new(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+        Arc::new(|| {}),
+    ));
+    for _ in 0..50 {
+        if h.epochs.purchase("expired").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(h.epochs.purchase("expired").is_none());
+    assert!(h.epochs.purchase(&qid).is_some());
+    assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    // A new reading wakes it at once.
+    tx.send(Some(tip_in(13))).unwrap();
+    for _ in 0..50 {
+        if ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    follower.abort();
+}
