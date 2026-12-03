@@ -657,6 +657,12 @@ async fn the_page_the_control_fallback_and_mrr_edges() {
     // Anything else goes to the proxy's control API.
     let (code, _) = api.get("/no-such-route").await;
     assert_eq!(code, StatusCode::NOT_FOUND);
+    // The operator's test redemption is the checkout's: a bad body is
+    // refused before any token is read.
+    let (code, _) = api
+        .post("/api/test-redeem", json!({ "pool_url": "nope" }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
 
     // A filter change with no running key, and keys MRR turns down.
     for body in [

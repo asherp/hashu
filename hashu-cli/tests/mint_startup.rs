@@ -393,10 +393,11 @@ fn all_rails_start_without_their_backends() {
     std::fs::write(&suppliers, "{}").unwrap();
     let suppliers = suppliers.to_str().unwrap().to_string();
     let ops_db = std::env::var("HASHU_TEST_OPS_DB").unwrap_or_default();
+    let esplora = fake_esplora("900000");
     let mut args = good_plus(&[
         "--epochs",
         "--epoch-esplora",
-        "http://127.0.0.1:9",
+        &esplora,
         "--usdt-deposit",
         DEPOSIT,
         "--usdt-rpc",
@@ -499,7 +500,11 @@ fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
         suppliers.to_str().unwrap().to_string(),
         terms.to_str().unwrap().to_string(),
     );
+    let esplora = fake_esplora("900000");
     let args = good_plus(&[
+        "--epochs",
+        "--epoch-esplora",
+        &esplora,
         "--mint-url",
         "https://mint.hashu.example",
         "--supplier-domain",
@@ -557,6 +562,30 @@ fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
         get(&format!("http://{control}/waitlist")).is_some(),
         "operator's waitlist"
     );
+    // Alice's own mine, on her host: started on first use, with its own
+    // epochs and plan.
+    let at_alice = |path: &str| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let r = reqwest::Client::new()
+                .get(format!("http://{listen}{path}"))
+                .header("host", "alice.hashu.example")
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        })
+    };
+    let (status, info) = at_alice("/v1/info");
+    assert_eq!(status, 200, "{info}");
+    assert!(info.contains("alice"), "{info}");
+    let (status, plan) = at_alice("/v1/hashu/plan");
+    assert_eq!(status, 200, "{plan}");
+    let (status, keysets) = at_alice("/v1/keysets");
+    assert_eq!(status, 200, "{keysets}");
 
     let out = terminate(&mut child);
     assert!(
@@ -701,4 +730,84 @@ fn a_market_price_that_is_down_at_startup_still_serves() {
     assert!(err.contains("mrr fetch failed"), "{err}");
     assert!(err.contains("HASHU_MINT_URL is not set"), "{err}");
     assert!(err.contains("proxy metrics"), "{err}");
+}
+
+/// An Esplora that answers every request with `body` (the chain tip
+/// height is all the epoch clock asks). Runs until the test ends.
+fn fake_esplora(body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// Epochs on, with the chain tip known: the mine dates vouchers to the
+/// current epoch, lists its epochs and plan, and the dashboard's supply
+/// shows the future epochs on sale.
+#[test]
+fn epochs_follow_the_chain_into_the_dashboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let listen = free_addr();
+    let control = free_addr();
+    let esplora = fake_esplora("900000");
+    let args = good_plus(&[
+        "--epochs",
+        "--epoch-esplora",
+        &esplora,
+        "--listen",
+        &listen,
+        "--control-bind",
+        &control,
+    ]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = mint_run(dir.path(), &args).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let supply = loop {
+        if let Some(body) = get(&format!("http://{control}/api/supply")) {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if v["epochs"].as_array().is_some_and(|e| !e.is_empty()) {
+                break v;
+            }
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "mint exited ({status}):\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "no future epochs on sale");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // 900000 is in epoch 446; the ones after it are on sale.
+    assert!(
+        supply["epochs"][0]["epoch"].as_u64().unwrap() > 446,
+        "{supply}"
+    );
+    let epochs = get(&format!("http://{listen}/v1/hashu/epochs")).expect("epochs");
+    assert!(epochs.contains("446"), "{epochs}");
+    let plan = get(&format!("http://{listen}/v1/hashu/plan")).expect("plan");
+    assert!(plan.contains("upcoming"), "{plan}");
+    let plan = get(&format!("http://{control}/api/plan")).expect("operator plan");
+    assert!(plan.contains("upcoming"), "{plan}");
+
+    let out = terminate(&mut child);
+    assert!(
+        out.status.success(),
+        "{}:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
