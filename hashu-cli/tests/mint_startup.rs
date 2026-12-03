@@ -46,10 +46,12 @@ fn mint_run(data_dir: &Path, extra: &[&str]) -> Command {
         )
         .args(["mint", "run", "--data-dir"])
         .arg(data_dir)
-        .args(["--stratum-bind", &free_addr()])
         .args(["--nostr-relays", ""]);
     // Defaults for the ports `extra` does not set.
     let sets = |flag: &str| extra.iter().any(|a| a.split('=').next() == Some(flag));
+    if !sets("--stratum-bind") {
+        c.args(["--stratum-bind", &free_addr()]);
+    }
     if !sets("--listen") {
         c.args(["--listen", &free_addr()]);
     }
@@ -589,4 +591,47 @@ fn terms_file_problems_are_refused() {
         ],
         "not both",
     );
+}
+
+/// Starting with `extra` in a data directory `prepare` set up fails, and
+/// the error names `needle`.
+fn refuses_in(prepare: impl Fn(&Path), extra: &[&str], needle: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    prepare(dir.path());
+    let out = exits(mint_run(dir.path(), extra));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "should not start; stderr:\n{err}");
+    assert!(
+        err.contains(needle),
+        "expected {needle:?} in stderr:\n{err}"
+    );
+}
+
+/// Damaged files in the data directory, a taken Stratum port and a
+/// Lightning node with no settings stop the mint before it serves.
+#[test]
+fn damaged_files_taken_ports_and_missing_node_settings_are_refused() {
+    let write = |name: &'static str, body: &'static str| {
+        move |d: &Path| std::fs::write(d.join(name), body).unwrap()
+    };
+    refuses_in(write("seed.hex", "zz"), GOOD, "decode");
+    refuses_in(write("seed.hex", "abcd"), GOOD, "must hold 64");
+    refuses_in(write("capacity.json", "{"), GOOD, "capacity.json");
+
+    // Something else holds the Stratum port.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().to_string();
+    refuses_in(
+        |_| {},
+        &good_plus(&["--stratum-bind", &port])
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        "bind Stratum",
+    );
+
+    // phoenixd asked for, with no URL or password in the environment.
+    let args = good_with("--lightning", "phoenixd");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    refuses(&args, "phoenixd");
 }

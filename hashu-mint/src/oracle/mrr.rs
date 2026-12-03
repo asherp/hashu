@@ -800,4 +800,12 @@ mod http_tests {
         .unwrap();
         assert_eq!(list[0].ths, 3.0);
     }
+
+    #[test]
+    fn clients_start_on_the_public_api_and_hide_secrets() {
+        let _ = MrrClient::default();
+        let a = MrrAccount::new("k".into(), "very-secret".into());
+        let shown = format!("{a:?}");
+        assert!(shown.contains("MrrAccount") && !shown.contains("very-secret"));
+    }
 }
