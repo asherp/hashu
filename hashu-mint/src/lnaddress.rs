@@ -785,6 +785,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn never_pays_out() {
+        let server = MockServer::start().await;
+        let rail = LnAddressRail::at(url(&server), None).unwrap();
+        let pay = || {
+            OutgoingPaymentOptions::Custom(Box::new(
+                cdk::cdk_payment::CustomOutgoingPaymentOptions {
+                    method: "bolt11".into(),
+                    request: "lnbc1".into(),
+                    max_fee_amount: None,
+                    timeout_secs: None,
+                    melt_options: None,
+                    extra_json: None,
+                },
+            ))
+        };
+        let unit = CurrencyUnit::Sat;
+        assert!(rail.get_payment_quote(&unit, pay()).await.is_err());
+        assert!(rail.make_payment(&unit, pay()).await.is_err());
+        let id = PaymentIdentifier::PaymentHash([0; 32]);
+        assert!(rail.check_outgoing_payment(&id).await.is_err());
+    }
+
+    #[tokio::test]
     async fn invoices_the_suppliers_wallet_and_sees_it_settle() {
         let server = MockServer::start().await;
         let hash = wallet(&server, true, 21_000).await;

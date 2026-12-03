@@ -348,6 +348,70 @@ mod tests {
     }
 
     #[test]
+    fn lines_it_cannot_use_change_nothing() {
+        let mut s = SessionState::new();
+        let nothing = |e: SessionEvent| matches!(e, SessionEvent::Nothing);
+        for l in [
+            "   ",
+            "not json",
+            r#"{"id":7,"method":"mining.submit"}"#,
+            r#"{"method":"mining.submit","params":[]}"#,
+            r#"{"id":7,"method":"mining.submit","params":["w","j","zz","00000000","00000000"]}"#,
+            r#"{"id":7,"method":"mining.submit","params":["w","j","00","00000000","00000000","xyz"]}"#,
+        ] {
+            assert!(nothing(s.ingest(l, Direction::M2P)), "{l}");
+        }
+        for l in [
+            r#"{"result":true}"#,
+            r#"{"id":99,"result":true}"#,
+            r#"{"id":null,"method":"mining.set_difficulty","params":["x"]}"#,
+            r#"{"id":null,"method":"mining.set_extranonce"}"#,
+            r#"{"id":null,"method":"mining.notify","params":["j"]}"#,
+            r#"{"id":null,"method":"client.show_message","params":["hi"]}"#,
+        ] {
+            assert!(nothing(s.ingest(l, Direction::P2M)), "{l}");
+        }
+        // A bad merkle branch entry spoils the job.
+        let bad = notify_line("j").replace("[]", r#"["zz"]"#);
+        assert!(nothing(s.ingest(&bad, Direction::P2M)));
+        for l in [
+            "",
+            "nope",
+            r#"{"method":"x","result":[1,"00",4]}"#,
+            r#"{"id":1}"#,
+            r#"{"id":1,"result":[1,2]}"#,
+            r#"{"id":1,"result":[1,2,4]}"#,
+            r#"{"id":1,"result":[1,"00","x"]}"#,
+            r#"{"id":1,"result":[1,"zz",4]}"#,
+        ] {
+            assert!(!s.try_absorb_subscribe_response(l), "{l}");
+        }
+        // An accepted submit for a job it never saw, or before the
+        // extranonce is known, credits nothing.
+        let submit =
+            r#"{"id":5,"method":"mining.submit","params":["w","gone","00","00000000","00000000"]}"#;
+        assert!(matches!(
+            s.ingest(submit, Direction::M2P),
+            SessionEvent::SubmitOpened(5)
+        ));
+        assert!(nothing(
+            s.ingest(r#"{"id":5,"result":true}"#, Direction::P2M)
+        ));
+        assert!(matches!(
+            s.ingest(&notify_line("j1"), Direction::P2M),
+            SessionEvent::NotifyJob(_)
+        ));
+        let submit = submit.replace("gone", "j1");
+        assert!(matches!(
+            s.ingest(&submit, Direction::M2P),
+            SessionEvent::SubmitOpened(5)
+        ));
+        assert!(nothing(
+            s.ingest(r#"{"id":5,"result":true}"#, Direction::P2M)
+        ));
+    }
+
+    #[test]
     fn subscribe_response_populates_extranonces() {
         let mut s = SessionState::new();
         assert!(s.try_absorb_subscribe_response(&subscribe_response_line()));

@@ -871,6 +871,13 @@ async fn future_epoch_purchases_refuse_what_they_cant_sell() {
         let (s, again) = sign().await;
         assert_eq!(s, 200, "{again}");
         assert_eq!(first, again);
+        // Other outputs for an issued quote are refused.
+        let (s, e) = post(
+            url(&format!("/v1/hashu/epochs/mint/{qid}")),
+            serde_json::json!({ "outputs": outputs(2048).blinded_messages() }),
+        )
+        .await;
+        assert_eq!((s, e.contains("already issued")), (400, true), "{e}");
     }
 
     // The chain follower: a reservation whose quote expired unpaid goes,

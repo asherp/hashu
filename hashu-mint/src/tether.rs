@@ -974,6 +974,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quotes_it_cannot_price_or_save_are_handled() {
+        #[derive(Debug)]
+        struct Priced(Result<u64, ()>);
+        impl TihPricer for Priced {
+            fn price(&self, _tih: u64) -> Result<u64, PricingError> {
+                self.0.map_err(|_| PricingError::NoPrice)
+            }
+        }
+        let with =
+            |r| TetherPayments::new(rail(), Arc::new(Priced(r)), Arc::new(FakeSource::default()));
+        let e = with(Err(()))
+            .create_incoming_payment_request(mint_opts(1))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("pricing"), "{e}");
+        let e = with(Ok(u64::MAX))
+            .create_incoming_payment_request(mint_opts(1))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("overflow"), "{e}");
+        assert_eq!(TetherPayments::unit(), tih_unit());
+
+        // Saving to a place that can't be written is logged, not fatal.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quotes.json");
+        let p = with(Ok(1_000_000)).with_persistence(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(p
+            .create_incoming_payment_request(mint_opts(1))
+            .await
+            .is_ok());
+        assert_eq!(p.rail().deposit_address, rail().deposit_address);
+    }
+
+    #[tokio::test]
     async fn exact_transfer_settles_quote_in_tih() {
         let (p, src) = backend();
         let r = p

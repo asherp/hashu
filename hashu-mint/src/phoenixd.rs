@@ -1240,5 +1240,23 @@ mod tests {
         let b12 = IncomingPaymentOptions::Bolt12(Box::default());
         assert!(n.create_incoming_payment_request(b12).await.is_err());
         assert!(n.get_settings().await.unwrap().bolt12.is_none());
+        let pay = || {
+            OutgoingPaymentOptions::Custom(Box::new(
+                cdk::cdk_payment::CustomOutgoingPaymentOptions {
+                    method: "bolt11".into(),
+                    request: "lnbc1".into(),
+                    max_fee_amount: None,
+                    timeout_secs: None,
+                    melt_options: None,
+                    extra_json: None,
+                },
+            ))
+        };
+        assert!(n
+            .get_payment_quote(&CurrencyUnit::Sat, pay())
+            .await
+            .is_err());
+        assert!(n.make_payment(&CurrencyUnit::Sat, pay()).await.is_err());
+        assert!(format!("{n:?}").contains("Phoenixd"));
     }
 }
