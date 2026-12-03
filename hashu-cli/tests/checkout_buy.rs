@@ -555,3 +555,109 @@ async fn pool_check_refuses_before_dialing() {
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
 }
+
+/// A token with one made-up proof, in `unit`, from a keyset this mint
+/// doesn't have (a v2 id, so the token carries only its short form).
+fn fake_token(unit: &str) -> String {
+    use cdk::nuts::{Id, Proof, PublicKey, Token};
+    use std::str::FromStr;
+    let proof = Proof::new(
+        cdk::Amount::from(8),
+        Id::from_str(&format!("01{}", "ab".repeat(32))).unwrap(),
+        cdk::secret::Secret::generate(),
+        PublicKey::from_hex("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .unwrap(),
+    );
+    let unit = match unit {
+        "sat" => CurrencyUnit::Sat,
+        u => CurrencyUnit::Custom(u.into()),
+    };
+    Token::new(
+        cdk::mint_url::MintUrl::from_str("https://elsewhere.example").unwrap(),
+        vec![proof],
+        None,
+        unit,
+    )
+    .to_string()
+}
+
+#[tokio::test]
+async fn tokens_and_redemptions_that_cant_be_used() {
+    let shop = start().await;
+    let check = |t: String| {
+        let shop = &shop;
+        async move {
+            shop.post("/checkout/api/token", &json!({ "token": t }).to_string())
+                .await
+        }
+    };
+    for (token, issue) in [
+        ("  ".to_string(), "empty"),
+        (fake_token("sat"), "not_tih"),
+        (fake_token("tih"), "wrong_mint"),
+    ] {
+        let (code, v) = check(token).await;
+        assert!(code.is_client_error(), "{issue}: {code} {v}");
+        assert!(v.to_string().contains(issue), "{issue}: {v}");
+    }
+
+    // Redemption routes: bad ids, unknown ids, missing keys.
+    let unknown = "00".repeat(16);
+    for path in [
+        "/checkout/api/redemption/xyz".to_string(),
+        format!("/checkout/api/redemption/{unknown}"),
+    ] {
+        let (code, _) = shop.get(&path).await;
+        assert!(code.is_client_error(), "{path}: {code}");
+    }
+    for (path, want) in [
+        (
+            "/checkout/api/redemption/xyz/stop".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("/checkout/api/redemption/{unknown}/fly"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/checkout/api/redemption/{unknown}/stop"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/checkout/api/order/xyz/stop".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (code, v) = shop.post(&path, "{}").await;
+        assert_eq!(code, want, "{path}: {v}");
+    }
+
+    // Redeem: backup pools must be a list of usable pools, a worker is needed.
+    let target = json!({ "pool_url": "stratum+tcp://pool.example:3333", "worker_name": "alice.rig", "token": fake_token("tih") });
+    let with = |k: &str, x: Value| {
+        let mut v = target.clone();
+        v[k] = x;
+        v.to_string()
+    };
+    for (body, says) in [
+        (with("fallback_pools", json!("x")), "fallback_pools"),
+        (
+            with("fallback_pools", json!([{ "pool_url": "http://x", "worker_name": "w" }])),
+            "backup pool 1",
+        ),
+        (
+            with(
+                "fallback_pools",
+                json!((0..20)
+                    .map(|i| json!({ "pool_url": format!("stratum+tcp://p{i}.example:3333"), "worker_name": "w" }))
+                    .collect::<Vec<_>>()),
+            ),
+            "at most",
+        ),
+        (with("worker_name", json!("  ")), "worker"),
+    ] {
+        let (code, v) = shop.post("/checkout/api/redeem", &body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{says}: {v}");
+        assert!(v.to_string().contains(says), "{says}: {v}");
+    }
+}

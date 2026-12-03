@@ -333,6 +333,35 @@ fn bad_rail_settings_are_refused() {
     refuses(&args, "no public Esplora for regtest");
 }
 
+/// On-chain settings that can't work are refused before anything starts.
+#[test]
+fn bad_onchain_settings_are_refused() {
+    for (flag, value, needle) in [
+        (
+            "--onchain-confirmations",
+            "0",
+            "HASHU_ONCHAIN_CONFIRMATIONS",
+        ),
+        ("--onchain-max-open", "0", "HASHU_ONCHAIN_MAX_OPEN"),
+        ("--onchain-backend", "electrum", "HASHU_ONCHAIN_BACKEND"),
+        (
+            "--onchain-address-type",
+            "p2wsh",
+            "HASHU_ONCHAIN_ADDRESS_TYPE",
+        ),
+        ("--onchain-network", "moon", "HASHU_ONCHAIN_NETWORK"),
+        ("--onchain-proxy", "not-an-addr", "HASHU_ONCHAIN_PROXY"),
+        (
+            "--onchain-checkpoint",
+            "garbage",
+            "HASHU_ONCHAIN_CHECKPOINT",
+        ),
+    ] {
+        let flag_value = format!("{flag}={value}");
+        refuses_plus(&["--onchain-xpub", ZPUB, &flag_value], needle);
+    }
+}
+
 /// The on-chain rail's default light client asks Esplora for a starting
 /// block unless one is given; with Esplora unreachable the mint refuses.
 #[test]

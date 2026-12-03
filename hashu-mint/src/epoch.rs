@@ -987,6 +987,83 @@ mod tests {
         e
     }
 
+    #[tokio::test]
+    async fn the_converter_quotes_records_and_refuses_what_it_cant_take() {
+        use cdk::cdk_payment::{Bolt11IncomingPaymentOptions, CustomOutgoingPaymentOptions};
+        let conv = EpochConverter::new(Arc::new(epochs()));
+        let custom = |method: &str, request: &str| {
+            OutgoingPaymentOptions::Custom(Box::new(CustomOutgoingPaymentOptions {
+                method: method.into(),
+                request: request.into(),
+                max_fee_amount: None,
+                timeout_secs: None,
+                melt_options: None,
+                extra_json: None,
+            }))
+        };
+        let req = r#"{"epoch":"auto","amount_tih":5,"nonce":"n"}"#;
+        let unit = tih_unit();
+        let q = conv
+            .get_payment_quote(&unit, custom(METHOD, req))
+            .await
+            .unwrap();
+        assert_eq!(q.amount, Amount::new(5, unit.clone()));
+        // Not before it's paid.
+        let id = q.request_lookup_id.clone().unwrap();
+        let st = conv.check_outgoing_payment(&id).await.unwrap();
+        assert_eq!(st.status, MeltQuoteState::Unpaid);
+        let paid = conv.make_payment(&unit, custom(METHOD, req)).await.unwrap();
+        assert_eq!(paid.status, MeltQuoteState::Paid);
+        let st = conv.check_outgoing_payment(&id).await.unwrap();
+        assert_eq!(st.status, MeltQuoteState::Paid);
+        assert!(conv
+            .check_outgoing_payment(&PaymentIdentifier::PaymentHash([0; 32]))
+            .await
+            .is_err());
+
+        // Wrong unit, method or options; it never takes incoming payments.
+        assert!(conv
+            .get_payment_quote(&CurrencyUnit::Sat, custom(METHOD, req))
+            .await
+            .is_err());
+        assert!(conv
+            .get_payment_quote(&unit, custom("bolt11", req))
+            .await
+            .is_err());
+        assert!(conv
+            .make_payment(&unit, custom(METHOD, "not json"))
+            .await
+            .is_err());
+        assert!(conv
+            .create_incoming_payment_request(IncomingPaymentOptions::Bolt11(
+                Bolt11IncomingPaymentOptions {
+                    description: None,
+                    amount: Amount::new(1, CurrencyUnit::Sat),
+                    unix_expiry: None,
+                }
+            ))
+            .await
+            .is_err());
+        assert!(!conv.is_wait_invoice_active());
+        conv.cancel_wait_invoice();
+        assert!(conv
+            .check_incoming_payment_status(&id)
+            .await
+            .unwrap()
+            .is_empty());
+        let _events = conv.wait_payment_event().await.unwrap();
+        assert!(format!("{:?}", conv.epochs).contains("Epochs"));
+    }
+
+    #[test]
+    fn a_damaged_epochs_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epochs.json");
+        std::fs::write(&path, "nope").unwrap();
+        assert!(Epochs::open(&[7u8; 32], vec![1], Some(path)).is_err());
+        assert!(Epochs::open(&[7u8; 32], vec![1], Some(dir.path().to_path_buf())).is_err());
+    }
+
     #[test]
     fn parses_requests() {
         let (_, t) = ConvertRequest::parse(r#"{"epoch":"auto","amount_tih":5}"#).unwrap();
