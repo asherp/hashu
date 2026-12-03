@@ -80,7 +80,7 @@ impl Inboxes {
     fn get(&self, mint: &str, store: &RecordStore) -> Arc<Inbox> {
         self.boxes
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(mint.to_string())
             .or_insert_with(|| Arc::new(Inbox::open(&store.dir().join("inbox.json"))))
             .clone()

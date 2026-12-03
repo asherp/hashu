@@ -79,13 +79,19 @@ impl StaticBinding {
     }
 
     pub fn set(&self, id: Option<RedemptionId>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = id;
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
     }
 }
 
 impl RedemptionBinding for StaticBinding {
     fn current(&self, _conn: ConnectionId) -> Option<RedemptionId> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

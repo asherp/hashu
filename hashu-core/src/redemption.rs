@@ -783,7 +783,7 @@ impl RedemptionLedger {
         // disagree about which ids exist. Lock order: inner, then order.
         self.order
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(id);
         Ok(())
     }
@@ -792,7 +792,10 @@ impl RedemptionLedger {
     /// first. The pool router polls this to decide where to send hashrate.
     pub fn active(&self) -> Vec<Redemption> {
         let map = self.lock();
-        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         order
             .iter()
             .filter_map(|id| map.get(id))
@@ -805,7 +808,10 @@ impl RedemptionLedger {
     /// first. For status reporting; routing uses [`Self::active`].
     pub fn all(&self) -> Vec<Redemption> {
         let map = self.lock();
-        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         order.iter().filter_map(|id| map.get(id)).cloned().collect()
     }
 
@@ -954,7 +960,10 @@ impl RedemptionLedger {
     /// [`Redemption::pools`]), replacing the previous report. Redemptions
     /// missing from `serving` have no rig right now.
     pub fn set_serving_pools(&self, serving: HashMap<RedemptionId, usize>) {
-        *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = serving;
+        *self
+            .serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = serving;
     }
 
     /// The pool (index into [`Redemption::pools`]) `id`'s hashrate is
@@ -962,7 +971,7 @@ impl RedemptionLedger {
     pub fn serving_pool(&self, id: &RedemptionId) -> Option<usize> {
         self.serving
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .copied()
     }
@@ -975,7 +984,9 @@ impl RedemptionLedger {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RedemptionId, Redemption>> {
         // A poisoned lock only means another thread panicked mid-update;
         // the map is still structurally valid, so keep serving it.
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

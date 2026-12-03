@@ -252,7 +252,11 @@ impl Tenants {
     ) -> Result<SupplierSettings, String> {
         let new = new.validated()?;
         let t = self.get(name).await.map_err(|e| e.to_string())?;
-        let old = t.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let old = t
+            .settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let rail_changed = old.lnurl != new.lnurl || old.xpub != new.xpub;
         // The npub is in the mint's NUT-06 contact: rebuild to show it.
         let rebuild = rail_changed || old.npub != new.npub;
@@ -263,7 +267,9 @@ impl Tenants {
         }
         new.save(&self.cfg.dir.join(name))
             .map_err(|e| e.to_string())?;
-        *t.settings.write().unwrap_or_else(|e| e.into_inner()) = new.clone();
+        *t.settings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new.clone();
         if old.horizon_hours != new.horizon_hours {
             t.pricer.horizon_changed(hashu_mint::capacity::now_ms());
         }
@@ -329,7 +335,7 @@ impl Tenants {
         // receipt key, which signs its profile and record.
         let supplier_npub = settings
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .npub
             .clone();
         {
@@ -389,7 +395,7 @@ impl Tenants {
         }
         let address = settings
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .lnurl
             .clone();
         let rail: Option<cdk::cdk_payment::DynMintPayment> = match &address {
@@ -427,7 +433,7 @@ impl Tenants {
         // On-chain: the supplier's own xpub, priced at their ask.
         let xpub = settings
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .xpub
             .clone();
         if let Some(xpub) = xpub {
@@ -660,7 +666,10 @@ impl Tenants {
             return Err((StatusCode::CONFLICT, RegisterError::Taken.to_string()));
         }
         {
-            let mut joins = self.joins.lock().unwrap_or_else(|e| e.into_inner());
+            let mut joins = self
+                .joins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let hour_ago = Instant::now() - Duration::from_secs(3600);
             while joins.front().is_some_and(|t| *t < hour_ago) {
                 joins.pop_front();
@@ -788,7 +797,11 @@ async fn supplier_status(State(ctx): State<SupplierCtx>) -> Response {
         Ok(t) => t,
         Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     };
-    let s = t.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let s = t
+        .settings
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let cap = t.pricer.capacity();
     Json(json!({
         "name": ctx.name,
@@ -829,7 +842,13 @@ async fn get_settings(State(ctx): State<SupplierCtx>, headers: HeaderMap) -> Res
         return (StatusCode::UNAUTHORIZED, "wrong dashboard key").into_response();
     }
     match tenants.get(&ctx.name).await {
-        Ok(t) => Json(t.settings.read().unwrap_or_else(|e| e.into_inner()).clone()).into_response(),
+        Ok(t) => Json(
+            t.settings
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .into_response(),
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     }
 }

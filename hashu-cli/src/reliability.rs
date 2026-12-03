@@ -164,7 +164,7 @@ impl Reliability {
     pub fn set_keysets(&self, mint: &str, ids: Vec<String>) {
         self.keysets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(mint.to_string(), ids);
     }
 
@@ -173,14 +173,17 @@ impl Reliability {
     pub fn set_announcement(&self, mint: &str, a: Announcement) {
         self.announcements
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(mint.to_string(), a);
     }
 
     /// `mint`'s profile `about`, exactly as written. `None`: built from
     /// its description, record link and tip note.
     pub fn set_profile_about(&self, mint: &str, about: Option<String>) {
-        let mut a = self.abouts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = self
+            .abouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match about.filter(|s| !s.trim().is_empty()) {
             Some(s) => a.insert(mint.to_string(), s),
             None => a.remove(mint),
@@ -190,7 +193,10 @@ impl Reliability {
     /// Where `mint`'s Nostr profile takes tips: the operator's tip jar, or a
     /// supplier's own LNURL. `None` = no tips.
     pub fn set_tip(&self, mint: &str, tip: Option<Tip>) {
-        let mut t = self.tips.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = self
+            .tips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match tip {
             Some(tip) => t.insert(mint.to_string(), tip),
             None => t.remove(mint),
@@ -202,7 +208,7 @@ impl Reliability {
     pub fn set_message_target(&self, mint: &str, npub: Option<String>) {
         self.message_targets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(mint.to_string(), npub);
     }
 
@@ -214,7 +220,7 @@ impl Reliability {
         }
         self.message_targets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(mint)
             .cloned()
             .flatten()
@@ -233,7 +239,7 @@ impl Reliability {
         let mut stores = self
             .supplier_stores
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(st) = stores.get(mint) {
             return Some(st.clone());
         }
@@ -299,7 +305,7 @@ impl Reliability {
         let keysets = self
             .keysets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         for (m, ids) in keysets {
             if let Some(st) = self.store(&m) {
@@ -319,7 +325,7 @@ impl Reliability {
         let all = self
             .announcements
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let operator_announces = all.contains_key(OPERATOR_MINT);
         for (m, a) in all {
@@ -330,13 +336,13 @@ impl Reliability {
             let tip = self
                 .tips
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&m)
                 .cloned();
             let about = self
                 .abouts
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&m)
                 .cloned();
             if let Err(e) = st
@@ -363,7 +369,10 @@ impl Reliability {
     /// Follow the ledger and count uptime.
     fn scan(&self, now: u64, up_s: u64) {
         let all = self.ledger.all();
-        let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hour = hour_start(now);
         // Uptime: the minute just ended, split across an hour boundary.
         let slot = t.uptime.entry(hour).or_insert(0);
@@ -425,7 +434,10 @@ impl Reliability {
     }
 
     fn stats(&self, mint: &str, hour: u64) -> RedemptionStats {
-        let t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let t = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let end = hour + HOUR_S;
         let mut s = RedemptionStats::default();
         let mut minutes = Vec::new();
@@ -470,7 +482,10 @@ impl Reliability {
             .map(|(m, h, b)| ((m, h), b))
             .collect();
         let hours: Vec<(u64, u64)> = {
-            let t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let t = self
+                .tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             t.uptime
                 .iter()
                 .filter(|(h, up)| **h < current && **up > 0)
@@ -513,7 +528,10 @@ impl Reliability {
             }
         }
         // Keep the uptime map short.
-        let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let keep_from = current.saturating_sub(48 * HOUR_S);
         t.uptime.retain(|h, _| *h >= keep_from);
     }

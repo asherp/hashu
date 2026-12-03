@@ -128,7 +128,9 @@ impl ReliabilityRecorder {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, u64), HourBucket>> {
-        self.buckets.lock().unwrap_or_else(|e| e.into_inner())
+        self.buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
