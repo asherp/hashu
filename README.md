@@ -79,12 +79,12 @@ cleanly and lose nothing.
 | [Hashu wallet](https://github.com/asherp/hashu.me) | main @ `1a65a77` | 2026-12-02 | Yes | Yes, scaled (TiH, PiH, THh) | Yes | Yes | Not tested | Not tested ¹ | Not tested | Yes, held and sent within their epoch | Not offered | Yes |
 | [Cashu.me](https://github.com/cashubtc/cashu.me) | `6939b91` (cashu-ts 4.13) | 2026-12-01 ² | Yes | Partly: `TIH 2,048.00` ³ | Yes | Yes | Not tested | Not tested | Yes, 1:1 | Refused in plain words until the epoch starts, then received | Yes | Yes, by paying the mine's payment request ⁶ |
 | [blindsig](https://github.com/Random21m/blindsig) | 1.26.4 @ `01a49f3` (cashu-ts 4.14) | 2026-12-02 | Yes | Yes: `2,048 tih` ⁴ | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused in plain words, "Receive later" parks the token, one tap claims it once the epoch starts | Yes | No |
+| [cdk-cli](https://github.com/cashubtc/cdk) | 0.18.4 | 2026-12-02 | Yes, with `--unit tih` ⁷ | Yes: `2048 tih` | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused with the mine's text, behind "Unknown error response"; keep the token and receive it again once the epoch starts | Yes | Yes, with `pay-request` ⁶ ⁸ |
 | Minibits | — | — | Not yet tested | | | | | | | | | |
 | Nutstash | — | — | Not yet tested | | | | | | | | | |
 | eNuts | — | — | Not yet tested | | | | | | | | | |
 | Macadamia | — | — | Not yet tested | | | | | | | | | |
 | Zeus (Cashu) | — | — | Not yet tested ⁵ | | | | | | | | | |
-| cdk-cli | — | — | Not yet tested | | | | | | | | | |
 
 All tests ran against a local Hashu mine with epochs on and a fake
 Lightning backend, not against the live mine. "Epoch change" means
@@ -116,6 +116,13 @@ which starts at block X … Keep the token and receive it then."
    request via HTTP" with the amount fixed, and Pay posts the TiH to the
    mine, which opens the redemption. cdk-cli 0.18.4 `pay-request` does the
    same. Wallets that only pay requests over Nostr can't pay these yet.
+7. cdk-cli's default unit is `sat`, and a mine with no `sat` unit answers
+   that with "Unknown Keyset", so every command needs `--unit tih`. An
+   order under the minimum shows "Amount must be between `0` and `0` is
+   `0`": cdk-cli drops the mine's numbers from the error.
+8. `cdk-cli melt --method` only takes `bolt11`, `bolt12`, `bip353` and
+   `onchain`, so cdk-cli can't use the `hashrate` method itself. It
+   redeems by paying the mine's payment request instead (note 6).
 
 Stock wallets don't check the mine's 1,024 TiH minimum before asking for
 an invoice, so an order under it shows the mine's raw range error.
