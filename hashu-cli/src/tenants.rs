@@ -1702,4 +1702,84 @@ mod tests {
             assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
         }
     }
+
+    /// Each supplier's dashboard key opens only its own mine: another
+    /// supplier's key, a rig secret, or a key that isn't text is refused on
+    /// every route that changes anything, and a refused Lightning address
+    /// leaves the saved settings as they were.
+    #[tokio::test]
+    async fn one_suppliers_key_never_opens_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tenants_with(dir.path(), 1.0, true);
+        t.registry
+            .register(
+                "bob",
+                &secret_hash("b0b-rig"),
+                Some(&secret_hash("b0b-key")),
+            )
+            .unwrap();
+        let app = app(&t);
+        let (alice, bob) = ("alice.mint.example.com", "bob.mint.example.com");
+        let set = json!({"ask_sats_per_eih": 700, "horizon_hours": 2});
+        let plan = json!({"epochs": {"11": 5.0}});
+        for (host, wrong) in [
+            (alice, "b0b-key"),
+            (alice, "s3cret"),
+            (bob, "k3y"),
+            (bob, "b0b-rig"),
+            (bob, ""),
+        ] {
+            for (method, path, body) in [
+                ("GET", "/api/settings", None),
+                ("POST", "/api/settings", Some(set.clone())),
+                ("POST", "/api/restock", None),
+                ("POST", "/api/plan", Some(plan.clone())),
+            ] {
+                let (s, body) = send(&app, method, host, path, Some(wrong), body).await;
+                assert_eq!(
+                    s,
+                    StatusCode::UNAUTHORIZED,
+                    "{host} {method} {path}: {body}"
+                );
+            }
+        }
+        // A key header that isn't valid text is no key at all.
+        let req = Request::builder()
+            .uri("/api/settings")
+            .header(header::HOST, alice)
+            .header(
+                KEY_HEADER,
+                header::HeaderValue::from_bytes(b"k3y\xff").unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // Nobody's key works for a name that isn't registered.
+        assert!(!t.registry.check_key("mallory", Some("k3y")));
+        assert!(!t.registry.check_key("alice", None));
+
+        // Alice's own key works; her settings were never touched above.
+        let (s, body) = send(&app, "GET", alice, "/api/settings", Some("k3y"), None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let before: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_ne!(before["ask_sats_per_eih"], 700);
+        // A new payout address must pass the probe first; a refused one
+        // changes nothing.
+        let moved = json!({"ask_sats_per_eih": 700, "horizon_hours": 2, "lightning_address": "thief@elsewhere.example"});
+        let (s, body) = send(
+            &app,
+            "POST",
+            alice,
+            "/api/settings",
+            Some("k3y"),
+            Some(moved),
+        )
+        .await;
+        assert_eq!((s, body.as_str()), (StatusCode::BAD_REQUEST, "no LUD-21"));
+        let (_, body) = send(&app, "GET", alice, "/api/settings", Some("k3y"), None).await;
+        let after: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(before, after);
+        t.stop_all().await;
+    }
 }
