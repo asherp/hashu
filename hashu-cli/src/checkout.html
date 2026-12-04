@@ -629,6 +629,10 @@ $('btn-dl-words').addEventListener('click', () => {
 $('btn-goto-redeem').addEventListener('click', () => { step('redeem'); $('s-redeem').scrollIntoView({ behavior: 'smooth' }); $('r-pool-pick').focus() })
 
 // ---- 4. redeem ----------------------------------------------------------
+// Rigly Block Party mines solo.ckpool.org under Rigly's address; each
+// worker is that address, a dot, and the miner's own payout address.
+// Rigly says it rarely changes: this is the one place to update it.
+const RIGLY_PREFIX = '3Gk1GfP3bHA6M2ZzK5mHdqbWN1iNsqAenH'
 // Pools from the /redeem/ setup guides (docs/redeem/*.md); a test in
 // checkout.rs checks each URL here still appears in its guide.
 const POOLS = [
@@ -639,6 +643,7 @@ const POOLS = [
   { id: 'foundry', name: 'Foundry USA', url: 'stratum+tcp://btc.foundryusapool.com:3333', worker: 'account.hashu', hint: 'Your Foundry account, then .hashu. Take the exact URL from your Foundry portal.' },
   { id: 'ckpool-solo', name: 'solo.ckpool.org (solo, lottery)', url: 'stratum+tcp://solo.ckpool.org:3333', worker: 'bc1q….hashu', hint: 'Your BTC address, plus an optional .label. Pays only if a block is found.' },
   { id: 'public-pool', name: 'public-pool.io (solo, lottery)', url: 'stratum+ssl://public-pool.io:4333', worker: 'bc1q….hashu', hint: 'Your BTC address, plus an optional .label. Pays only if a block is found.' },
+  { id: 'rigly-block-party', name: 'Rigly Block Party (solo, shared)', url: 'stratum+tcp://solo.ckpool.org:3333', prefix: RIGLY_PREFIX, worker: RIGLY_PREFIX + '.bc1q…', hint: 'Rigly\'s address, a dot, then only your BTC payout address (no label). Rigly shares a block the party finds by each worker\'s work.' },
 ]
 const POOL_NOTE = $('r-pool-note').innerHTML
 for (const p of POOLS) $('r-pool-pick').add(new Option(p.name, p.id))
@@ -654,9 +659,15 @@ $('r-pool-pick').addEventListener('change', () => {
   const p = POOLS.find((x) => x.id === v)
   if (p) $('r-pool').value = p.url
   else if (v === 'other' && POOLS.some((x) => x.url === $('r-pool').value.trim())) $('r-pool').value = ''
+  // A fixed worker prefix (Rigly Block Party) is filled in, ready for the
+  // payout address; leaving such a pool drops it again.
+  const w = $('r-worker')
+  const had = POOLS.find((x) => x.prefix && w.value.startsWith(x.prefix + '.'))
+  if (p && p.prefix && !w.value.startsWith(p.prefix + '.')) w.value = p.prefix + '.'
+  else if (had && (!p || p.prefix !== had.prefix)) w.value = ''
   poolHint(p)
   if (v === 'other') $('r-pool').focus()
-  else if (p) $('r-worker').focus()
+  else if (p) { w.focus(); w.setSelectionRange(w.value.length, w.value.length) }
 })
 $('r-pool').addEventListener('input', () => {
   const u = $('r-pool').value.trim()

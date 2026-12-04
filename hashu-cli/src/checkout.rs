@@ -2237,6 +2237,25 @@ mod tests {
         assert!(n >= 5, "only {n} pools parsed");
     }
 
+    /// Rigly Block Party's worker prefix (Rigly's address) is kept in one
+    /// constant on the checkout page, and its guide gives the same one.
+    #[test]
+    fn rigly_prefix_matches_its_guide() {
+        let prefix = PAGE
+            .split("const RIGLY_PREFIX = '")
+            .nth(1)
+            .and_then(|r| r.split('\'').next())
+            .expect("RIGLY_PREFIX in checkout.html");
+        assert_eq!(prefix.len(), 34, "{prefix}");
+        assert!(PAGE.contains("prefix: RIGLY_PREFIX"));
+        let guide = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../docs/redeem/rigly-block-party.md"),
+        )
+        .expect("rigly-block-party.md");
+        assert!(guide.contains(&format!("`{prefix}.<your BTC payout address>`")));
+    }
+
     /// Wallets on other origins can read the public checkout APIs.
     #[tokio::test]
     async fn public_api_allows_any_origin() {
