@@ -322,7 +322,10 @@ async fn vouchers_follow_the_epochs() {
     let k11 = h.active();
     assert_ne!(k11, k10);
     h.mint.verify_proofs(dated.clone()).await.unwrap();
-    wallet.refresh_keysets().await.unwrap();
+    wallet
+        .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
     let (epoch, converted) = h.convert(&wallet, "auto".into(), 2048).await;
     assert_eq!(epoch, 11);
     assert!(converted.iter().all(|p| p.keyset_id == k11));
@@ -772,7 +775,10 @@ async fn vouchers_follow_the_epochs() {
     h.mint.verify_proofs(held.clone()).await.unwrap();
     // From epoch 15 on they are ordinary TiH to any wallet, and what was
     // spent before stays spent.
-    stock.refresh_keysets().await.unwrap();
+    stock
+        .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
     assert!(stock
         .receive_proofs(bought, Default::default(), None, None)
         .await

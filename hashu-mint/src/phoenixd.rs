@@ -634,6 +634,7 @@ impl MintPayment for Phoenixd {
                 invoice_description: true,
             }),
             bolt12: None,
+            onchain: None,
             custom: HashMap::new(),
         })
     }
@@ -732,11 +733,11 @@ impl MintPayment for Phoenixd {
         )
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    fn cancel_wait_invoice(&self) {
+    fn cancel_payment_event_stream(&self) {
         if let Some(cancel) = self.cancel.lock().expect("cancel lock").as_ref() {
             let _ = cancel.send(true);
         }
@@ -1056,15 +1057,17 @@ mod tests {
         let n = node(&server).await;
         n.create_incoming_payment_request(bolt11(20)).await.unwrap();
         let mut events = n.wait_payment_event().await.unwrap();
-        assert!(n.is_wait_invoice_active());
-        let Event::PaymentReceived(p) = events.next().await.unwrap();
+        assert!(n.is_payment_event_stream_active());
+        let Event::PaymentReceived(p) = events.next().await.unwrap() else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_identifier, PaymentIdentifier::PaymentHash(hash));
         assert_eq!(p.payment_amount, Amount::new(20_000, CurrencyUnit::Msat));
 
         // Settled invoices are no longer polled, and cancel ends the stream.
-        n.cancel_wait_invoice();
+        n.cancel_payment_event_stream();
         assert!(events.next().await.is_none());
-        assert!(!n.is_wait_invoice_active());
+        assert!(!n.is_payment_event_stream_active());
     }
 
     #[test]
@@ -1157,14 +1160,16 @@ mod tests {
             .await
             .expect("push should arrive without waiting for a poll")
             .unwrap();
-        let Event::PaymentReceived(p) = got;
+        let Event::PaymentReceived(p) = got else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_identifier, PaymentIdentifier::PaymentHash(hash));
         assert_eq!(p.payment_amount, Amount::new(20_000, CurrencyUnit::Msat));
         assert_eq!(auth.recv().await.unwrap().as_deref(), Some(AUTH));
         // Settled: no longer open, so a later poll can't credit it again.
         assert!(n.open.lock().unwrap().is_empty());
 
-        n.cancel_wait_invoice();
+        n.cancel_payment_event_stream();
         let end = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
         assert!(matches!(end, Ok(None)));
     }
@@ -1185,11 +1190,13 @@ mod tests {
             .await
             .expect("reconnect should deliver the payment")
             .unwrap();
-        let Event::PaymentReceived(p) = got;
+        let Event::PaymentReceived(p) = got else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_identifier, PaymentIdentifier::PaymentHash(hash));
         assert!(auth.recv().await.is_some());
         assert!(auth.recv().await.is_some());
-        n.cancel_wait_invoice();
+        n.cancel_payment_event_stream();
     }
 
     #[test]
@@ -1245,10 +1252,12 @@ mod tests {
                 cdk::cdk_payment::CustomOutgoingPaymentOptions {
                     method: "bolt11".into(),
                     request: "lnbc1".into(),
+                    amount: None,
                     max_fee_amount: None,
                     timeout_secs: None,
                     melt_options: None,
                     extra_json: None,
+                    quote_id: cdk::mint::QuoteId::new(),
                 },
             ))
         };

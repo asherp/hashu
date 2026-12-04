@@ -358,16 +358,33 @@ impl Epochs {
         let unit = tih_unit();
         let mut rotated = Vec::new();
         loop {
-            let active = db
-                .get_active_keyset_id(&unit)
-                .await
-                .map_err(|e| anyhow::anyhow!("active keyset: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("no active TiH keyset"))?;
-            let info = db
-                .get_keyset_info(&active)
-                .await
-                .map_err(|e| anyhow::anyhow!("keyset info: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("no info for keyset {active}"))?;
+            // Keyset reads go through a transaction (cdk 0.18), which holds
+            // the keyset lock, so the pointer and its info agree.
+            let (active, info) = {
+                let mut tx = db
+                    .begin_transaction()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("keyset read: {e}"))?;
+                let read = async {
+                    let active = *tx
+                        .get_active_keysets()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("active keyset: {e}"))?
+                        .get(&unit)
+                        .ok_or_else(|| anyhow::anyhow!("no active TiH keyset"))?;
+                    let info = tx
+                        .get_keyset_infos()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("keyset info: {e}"))?
+                        .into_iter()
+                        .find(|k| k.id == active)
+                        .ok_or_else(|| anyhow::anyhow!("no info for keyset {active}"))?;
+                    anyhow::Ok((active, info))
+                }
+                .await;
+                let _ = tx.rollback().await;
+                read?
+            };
             let index = info.derivation_path_index.unwrap_or(1);
             *self.version.lock().unwrap() = active.get_version();
             let want = {
@@ -807,14 +824,8 @@ fn blind_sign(
         let c_ = cdk::dhke::sign_message(&pair.secret_key, &o.blinded_secret)
             .map_err(|e| e.to_string())?;
         sigs.push(
-            BlindSignature::new(
-                o.amount,
-                c_,
-                keyset.id,
-                &o.blinded_secret,
-                pair.secret_key.clone(),
-            )
-            .map_err(|e| e.to_string())?,
+            BlindSignature::new(o.amount, c_, keyset.id, &o.blinded_secret, &pair.secret_key)
+                .map_err(|e| e.to_string())?,
         );
     }
     Ok(sigs)
@@ -875,6 +886,7 @@ impl MintPayment for EpochConverter {
             unit: tih_unit().to_string(),
             bolt11: None,
             bolt12: None,
+            onchain: None,
             custom,
         })
     }
@@ -902,6 +914,9 @@ impl MintPayment for EpochConverter {
             amount: Amount::new(req.amount_tih, unit.clone()),
             fee: Amount::new(0, unit.clone()),
             state: MeltQuoteState::Unpaid,
+            extra_json: None,
+            estimated_blocks: None,
+            fee_options: None,
         })
     }
 
@@ -931,11 +946,11 @@ impl MintPayment for EpochConverter {
         Ok(Box::pin(stream::pending()))
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         false
     }
 
-    fn cancel_wait_invoice(&self) {}
+    fn cancel_payment_event_stream(&self) {}
 
     async fn check_incoming_payment_status(
         &self,
@@ -995,10 +1010,12 @@ mod tests {
             OutgoingPaymentOptions::Custom(Box::new(CustomOutgoingPaymentOptions {
                 method: method.into(),
                 request: request.into(),
+                amount: None,
                 max_fee_amount: None,
                 timeout_secs: None,
                 melt_options: None,
                 extra_json: None,
+                quote_id: cdk::mint::QuoteId::new(),
             }))
         };
         let req = r#"{"epoch":"auto","amount_tih":5,"nonce":"n"}"#;
@@ -1044,8 +1061,8 @@ mod tests {
             ))
             .await
             .is_err());
-        assert!(!conv.is_wait_invoice_active());
-        conv.cancel_wait_invoice();
+        assert!(!conv.is_payment_event_stream_active());
+        conv.cancel_payment_event_stream();
         assert!(conv
             .check_incoming_payment_status(&id)
             .await

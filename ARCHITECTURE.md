@@ -251,7 +251,9 @@ a Hashu operator is selling computation, not moving money.
 
 #### 4.5.2 On-chain bitcoin payment rail
 
-`hashu-mint/src/onchain.rs`, NUT-04 method `onchain`, on when the operator
+`hashu-mint/src/onchain.rs`, NUT-04 method `btc` (named for the currency it
+is paid in, like `usdt`/`usdc`; cdk 0.18 reserves `onchain` for NUT-26), on
+when the operator
 sets `HASHU_ONCHAIN_XPUB` (suppliers set their own xpub at sign-up or on
 their dashboard, never on the waitlist).
 
@@ -305,7 +307,7 @@ their dashboard, never on the waitlist).
   imports `wpkh(<xpub>/N/*)` per epoch. Epochs 0 and 1 (young regtest
   chains) are refused because they are the receive and change chains.
 - **Closed loop.** Outgoing payment calls are refused: no sats payout.
-- **Stock Cashu wallets.** They see an `onchain` NUT-04 method they don't
+- **Stock Cashu wallets.** They see a `btc` NUT-04 method they don't
   speak and ignore it, as with `usdt`/`usdc`; the mine's checkout page
   pays it. Vouchers issued are ordinary `tih` proofs.
 - **State.** `<data-dir>/onchain-<key id>-quotes.json`, one file per xpub,

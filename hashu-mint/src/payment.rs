@@ -53,7 +53,7 @@ pub const NO_PAYOUTS: &str = "TiH is redeemed for hashrate only; this mint does 
 /// `Custom("TiH")` (and `CurrencyUnit::custom`, which uppercases) would
 /// never match it.
 pub fn tih_unit() -> CurrencyUnit {
-    CurrencyUnit::Custom(hashu_core::denom::UNIT_TIH.to_lowercase())
+    CurrencyUnit::Custom(hashu_core::denom::UNIT_TIH.to_lowercase().into())
 }
 
 /// What a mint quote sold, kept until its payment arrives.
@@ -205,6 +205,7 @@ impl MintPayment for TihIssuer {
             // Bolt12 offers are reusable and amountless by nature, so a
             // locked-in hashprice doesn't fit them. Not offered.
             bolt12: None,
+            onchain: None,
             custom: rail.custom,
         })
     }
@@ -224,13 +225,18 @@ impl MintPayment for TihIssuer {
                 (IncomingPaymentOptions::Bolt11(o), amount_tih, price, expiry)
             }
             IncomingPaymentOptions::Custom(mut o) => {
-                let amount_tih = o.amount.value();
-                let price = self.price(&o.amount)?;
-                o.amount = price.clone();
+                let Some(amount) = o.amount.as_ref() else {
+                    return Err(Error::Custom("a TiH quote must name an amount".into()));
+                };
+                let amount_tih = amount.value();
+                let price = self.price(amount)?;
+                o.amount = Some(price.clone());
                 let expiry = o.unix_expiry;
                 (IncomingPaymentOptions::Custom(o), amount_tih, price, expiry)
             }
-            IncomingPaymentOptions::Bolt12(_) => return Err(Error::UnsupportedPaymentOption),
+            IncomingPaymentOptions::Bolt12(_) | IncomingPaymentOptions::Onchain(_) => {
+                return Err(Error::UnsupportedPaymentOption)
+            }
         };
 
         let response = self
@@ -275,19 +281,25 @@ impl MintPayment for TihIssuer {
         let events = self.rail.wait_payment_event().await?;
         Ok(events
             .filter_map(move |event| {
-                let Event::PaymentReceived(payment) = event;
-                let translated = book.translate(payment).map(Event::PaymentReceived);
+                // TiH never pays out over a rail, so outgoing payment
+                // events can't belong to a TiH melt: drop them.
+                let translated = match event {
+                    Event::PaymentReceived(payment) => {
+                        book.translate(payment).map(Event::PaymentReceived)
+                    }
+                    _ => None,
+                };
                 async move { translated }
             })
             .boxed())
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
-        self.rail.is_wait_invoice_active()
+    fn is_payment_event_stream_active(&self) -> bool {
+        self.rail.is_payment_event_stream_active()
     }
 
-    fn cancel_wait_invoice(&self) {
-        self.rail.cancel_wait_invoice()
+    fn cancel_payment_event_stream(&self) {
+        self.rail.cancel_payment_event_stream()
     }
 
     async fn check_incoming_payment_status(
@@ -353,7 +365,11 @@ mod tests {
                     amountless: true,
                     invoice_description: true,
                 }),
-                bolt12: Some(cdk::cdk_payment::Bolt12Settings { amountless: true }),
+                bolt12: Some(cdk::cdk_payment::Bolt12Settings {
+                    amountless: true,
+                    invoice_description: true,
+                }),
+                onchain: None,
                 custom: HashMap::new(),
             })
         }
@@ -387,10 +403,10 @@ mod tests {
             let paid = self.paid.lock().unwrap().clone();
             Ok(futures::stream::iter(paid.into_iter().map(Event::PaymentReceived)).boxed())
         }
-        fn is_wait_invoice_active(&self) -> bool {
+        fn is_payment_event_stream_active(&self) -> bool {
             true
         }
-        fn cancel_wait_invoice(&self) {}
+        fn cancel_payment_event_stream(&self) {}
         async fn check_incoming_payment_status(
             &self,
             id: &PaymentIdentifier,
@@ -483,16 +499,18 @@ mod tests {
         let opts = IncomingPaymentOptions::Custom(Box::new(CustomIncomingPaymentOptions {
             method: "usdt".into(),
             description: None,
-            amount: tih(4),
+            amount: Some(tih(4)),
             unix_expiry: None,
             extra_json: None,
+            quote_id: cdk::mint::QuoteId::new(),
+            pubkey: None,
         }));
         i.create_incoming_payment_request(opts).await.unwrap();
         let asked = rail.asked.lock().unwrap();
         let IncomingPaymentOptions::Custom(o) = &asked[0] else {
             panic!("expected custom");
         };
-        assert_eq!(o.amount, Amount::new(12, CurrencyUnit::Sat));
+        assert_eq!(o.amount, Some(Amount::new(12, CurrencyUnit::Sat)));
     }
 
     #[tokio::test]
@@ -518,10 +536,12 @@ mod tests {
                 cdk::cdk_payment::CustomOutgoingPaymentOptions {
                     method: "bolt11".into(),
                     request: "lnbc1".into(),
+                    amount: None,
                     max_fee_amount: None,
                     timeout_secs: None,
                     melt_options: None,
                     extra_json: None,
+                    quote_id: cdk::mint::QuoteId::new(),
                 },
             ))
         };
@@ -543,7 +563,9 @@ mod tests {
 
         let events: Vec<Event> = i.wait_payment_event().await.unwrap().collect().await;
         assert_eq!(events.len(), 1);
-        let Event::PaymentReceived(p) = &events[0];
+        let Event::PaymentReceived(p) = &events[0] else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_amount, tih(10));
         assert_eq!(p.payment_id, "p1");
     }
@@ -611,7 +633,7 @@ mod tests {
             let events: Vec<Event> = i.wait_payment_event().await.unwrap().collect().await;
             assert!(events.is_empty());
         }
-        assert!(i.is_wait_invoice_active());
-        i.cancel_wait_invoice();
+        assert!(i.is_payment_event_stream_active());
+        i.cancel_payment_event_stream();
     }
 }

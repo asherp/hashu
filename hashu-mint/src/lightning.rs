@@ -47,7 +47,12 @@ pub async fn add_lightning_issuance(
     let bolt11 = PaymentMethod::Known(KnownMethod::Bolt11);
     let unit = tih_unit();
     builder
-        .add_payment_processor(unit.clone(), bolt11.clone(), limits, Arc::new(issuer))
+        .add_payment_processor(
+            unit.clone(),
+            bolt11.clone(),
+            limits,
+            crate::detail::public(issuer),
+        )
         .await?;
 
     // cdk advertises every bolt11 processor for melting too. Withdraw it.

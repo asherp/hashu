@@ -29,6 +29,7 @@ pub mod paid;
 pub mod planner;
 pub mod proxy;
 pub mod redeem_request;
+pub mod refusals;
 pub mod reliability;
 pub mod share_stream;
 pub mod stratum_addr;
