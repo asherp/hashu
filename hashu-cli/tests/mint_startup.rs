@@ -447,7 +447,7 @@ fn all_rails_start_without_their_backends() {
         std::thread::sleep(Duration::from_millis(100));
     };
     let info = get(&format!("http://{listen}/v1/info")).expect("mint API");
-    for method in ["usdt", "usdc", "onchain", "epoch"] {
+    for method in ["usdt", "usdc", "btc", "epoch"] {
         assert!(
             info.contains(&format!("\"{method}\"")),
             "{method} missing: {info}"

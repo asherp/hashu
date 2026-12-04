@@ -1153,7 +1153,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             tih_unit(),
             PaymentMethod::Custom(HASHRATE.into()),
             MintMeltLimits::new(args.min_redeem_tih.max(1), args.max_tih),
-            Arc::new(
+            hashu_mint::detail::public(
                 HashrateMelter::new(ledger.clone())
                     .with_min_tih(args.min_redeem_tih)
                     .with_max_tih(args.max_tih)
@@ -1179,7 +1179,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 tih_unit(),
                 PaymentMethod::Custom(EPOCH.into()),
                 MintMeltLimits::new(1, args.max_tih),
-                Arc::new(EpochConverter::new(e.clone())),
+                hashu_mint::detail::public(EpochConverter::new(e.clone())),
             )
             .await
             .context("register epoch conversion")?;
@@ -1253,7 +1253,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 tih_unit(),
                 PaymentMethod::Custom(coin.method().into()),
                 limits,
-                Arc::new(payments),
+                hashu_mint::detail::public(payments),
             )
             .await
             .with_context(|| format!("register {symbol} rail"))?;
@@ -1280,7 +1280,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 tih_unit(),
                 PaymentMethod::Custom(ONCHAIN.into()),
                 limits,
-                Arc::new(payments.clone()),
+                hashu_mint::detail::public(payments.clone()),
             )
             .await
             .context("register on-chain rail")?;
@@ -1609,6 +1609,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let mut app = cdk_axum::create_mint_router(mint.clone(), router_methods)
         .await
         .context("build mint HTTP router")?
+        .layer(axum::middleware::from_fn(crate::refusals::restore))
         .merge(checkout::router(checkout.clone()))
         .merge(crate::terms::router(terms_page.clone()))
         .merge(crate::reliability::router(reliability.clone(), ""))

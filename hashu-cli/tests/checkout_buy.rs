@@ -748,7 +748,7 @@ async fn encrypted_only_mines_refuse_plain_pools_in_requests() {
 async fn buy_on_chain_shows_the_address_progress() {
     let shop = start().await;
     let (code, v) = shop
-        .buy(json!({ "amount_tih": 1024, "method": "onchain" }))
+        .buy(json!({ "amount_tih": 1024, "method": "btc" }))
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
     let request = v["request"].as_str().unwrap();

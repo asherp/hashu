@@ -429,7 +429,7 @@ pub(crate) async fn new_future_quote(
                     .map_err(|e| format!("bad {method} quote request: {e}"))?;
                 let q = mint
                     .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                        method: method.to_string(),
+                        method: PaymentMethod::Custom(method.to_string()),
                         request: req,
                     })
                     .await

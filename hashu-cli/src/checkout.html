@@ -341,12 +341,12 @@ const fmtDur = (s) => { if (!Number.isFinite(s) || s < 0) return '—'; s = Math
 const STABLES = { usdt: 'USDT', usdc: 'USDC' }
 const CHAINS = { 1: 'Ethereum', 8453: 'Base', 42161: 'Arbitrum', 10: 'Optimism', 137: 'Polygon', 11155111: 'Sepolia testnet', 84532: 'Base Sepolia testnet' }
 const chainName = (req) => { const m = /@(\d+)\//.exec(req || ''); return m ? ` on ${CHAINS[m[1]] || `chain ${m[1]}`}` : '' }
-const methodName = (m) => m === 'bolt11' ? 'Lightning' : m === 'onchain' ? 'Bitcoin on-chain' : STABLES[m] || m
+const methodName = (m) => m === 'bolt11' ? 'Lightning' : m === 'btc' ? 'Bitcoin on-chain' : STABLES[m] || m
 const fmtBtc = (sats) => (sats / 1e8).toFixed(8)
 // On-chain orders below the mine's minimum cost more in fees than they buy.
 function onchainTooSmall (tih) {
   const o = st.info && st.info.onchain
-  if (st.method !== 'onchain' || !o) return false
+  if (st.method !== 'btc' || !o) return false
   const p = priceOf(tih)
   return p != null && p < o.min_sats
 }
@@ -413,8 +413,8 @@ function updateBuy () {
   const over = av != null && av > 0 && n > av
   const small = onchainTooSmall(n)
   $('btn-buy').disabled = !!st.buying || i.issuance_paused || !i.methods.length || soldOut || over || small || n < 1
-  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused ? 'Sales paused' : st.method === 'onchain' ? 'Get address' : 'Get invoice'
-  $('onchain-note').hidden = st.method !== 'onchain' || !i.onchain
+  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused ? 'Sales paused' : st.method === 'btc' ? 'Get address' : 'Get invoice'
+  $('onchain-note').hidden = st.method !== 'btc' || !i.onchain
   if (i.onchain) {
     const k = i.onchain.confirmations
     $('onchain-note').textContent = small
@@ -528,7 +528,7 @@ function showPay () {
   $('qr').innerHTML = c.qr_svg || ''
   $('request').textContent = c.request
   const ln = c.method === 'bolt11'
-  const btc = c.method === 'onchain'
+  const btc = c.method === 'btc'
   const m = !ln && !btc && /uint256=(\d+)/.exec(c.request)
   $('pay-title').textContent = ln ? 'Pay over Lightning' : btc ? 'Send bitcoin on-chain' : `Send ${methodName(c.method)}${chainName(c.request)}`
   $('pay-amt').hidden = !(ln || btc ? c.price != null : m)

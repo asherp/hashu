@@ -479,7 +479,7 @@ struct Inner {
     /// Where `state` is saved, if anywhere.
     persist: Option<PathBuf>,
     active: AtomicBool,
-    /// Set by `cancel_wait_invoice`; checked every tick so a cancel that
+    /// Set by `cancel_payment_event_stream`; checked every tick so a cancel that
     /// lands mid-poll is not lost.
     stop: AtomicBool,
     cancel: Notify,
@@ -681,6 +681,7 @@ impl MintPayment for TetherPayments {
             unit: TIH.to_string(),
             bolt11: None,
             bolt12: None,
+            onchain: None,
             custom,
         })
     }
@@ -695,10 +696,15 @@ impl MintPayment for TetherPayments {
         if custom.method != self.inner.rail.coin.method() {
             return Err(Error::UnsupportedPaymentOption);
         }
-        if *custom.amount.unit() != tih_unit() {
+        let Some(amount) = custom.amount.as_ref() else {
+            return Err(Error::Custom(
+                "a stablecoin quote must name an amount".into(),
+            ));
+        };
+        if *amount.unit() != tih_unit() {
             return Err(Error::UnsupportedUnit);
         }
-        let (id, req) = self.open_quote(custom.amount.value())?;
+        let (id, req) = self.open_quote(amount.value())?;
         Ok(CreateIncomingPaymentResponse {
             request_lookup_id: PaymentIdentifier::CustomId(id),
             request: self.inner.rail.payment_uri(req.amount_micro),
@@ -758,11 +764,11 @@ impl MintPayment for TetherPayments {
         })))
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         self.inner.active.load(Ordering::SeqCst)
     }
 
-    fn cancel_wait_invoice(&self) {
+    fn cancel_payment_event_stream(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
         self.inner.cancel.notify_waiters();
     }
@@ -877,9 +883,11 @@ mod tests {
         IncomingPaymentOptions::Custom(Box::new(CustomIncomingPaymentOptions {
             method: METHOD.to_string(),
             description: None,
-            amount: Amount::new(tih, tih_unit()),
+            amount: Some(Amount::new(tih, tih_unit())),
             unix_expiry: None,
             extra_json: None,
+            quote_id: cdk::mint::QuoteId::new(),
+            pubkey: None,
         }))
     }
 
@@ -959,7 +967,7 @@ mod tests {
         let (p, _) = backend();
         let mut sat = mint_opts(1);
         if let IncomingPaymentOptions::Custom(c) = &mut sat {
-            c.amount = Amount::new(1, CurrencyUnit::Sat);
+            c.amount = Some(Amount::new(1, CurrencyUnit::Sat));
         }
         assert!(p.create_incoming_payment_request(sat).await.is_err());
         let mut other = mint_opts(1);
@@ -1074,18 +1082,21 @@ mod tests {
         src.push(vec![transfer("0xee", details(&r).amount_micro)]);
 
         let mut events = p.wait_payment_event().await.unwrap();
-        assert!(p.is_wait_invoice_active());
+        assert!(p.is_payment_event_stream_active());
         let Event::PaymentReceived(got) =
             tokio::time::timeout(Duration::from_secs(2), events.next())
                 .await
                 .unwrap()
-                .unwrap();
+                .unwrap()
+        else {
+            panic!("expected a received payment")
+        };
         assert_eq!(got.payment_identifier, r.request_lookup_id);
         assert_eq!(got.payment_amount, Amount::new(1, tih_unit()));
 
-        p.cancel_wait_invoice();
+        p.cancel_payment_event_stream();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while p.is_wait_invoice_active() {
+            while p.is_payment_event_stream_active() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1100,10 +1111,12 @@ mod tests {
             cdk::cdk_payment::CustomOutgoingPaymentOptions {
                 method: METHOD.into(),
                 request: "x".into(),
+                amount: None,
                 max_fee_amount: None,
                 timeout_secs: None,
                 melt_options: None,
                 extra_json: None,
+                quote_id: cdk::mint::QuoteId::new(),
             },
         ));
         assert!(p
@@ -1267,9 +1280,9 @@ mod tests {
             .unwrap();
         let quote = mint
             .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                method: METHOD.to_string(),
+                method: cdk::nuts::PaymentMethod::Custom(METHOD.to_string()),
                 request: cdk::nuts::MintQuoteCustomRequest {
-                    amount: cdk::Amount::from(2),
+                    amount: Some(cdk::Amount::from(2)),
                     unit: tih_unit(),
                     description: None,
                     pubkey: None,
@@ -1281,7 +1294,7 @@ mod tests {
         let cdk::mint::MintQuoteResponse::Custom { response, .. } = quote else {
             panic!("expected a custom quote");
         };
-        assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Unpaid);
+        assert_eq!(response.amount_paid, cdk::Amount::ZERO);
         // $5.00 for 2 TiH at $2.50, plus the sub-cent tag.
         let amount_micro: u64 = response
             .request
@@ -1298,7 +1311,7 @@ mod tests {
         let cdk::mint::MintQuoteResponse::Custom { response, .. } = checked else {
             panic!("expected a custom quote");
         };
-        assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Paid);
+        assert!(response.amount_paid > cdk::Amount::ZERO);
     }
 
     /// The JSON-RPC source against a scripted node: the happy path, a

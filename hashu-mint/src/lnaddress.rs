@@ -508,6 +508,7 @@ impl MintPayment for LnAddressRail {
                 invoice_description: false,
             }),
             bolt12: None,
+            onchain: None,
             custom: HashMap::new(),
         })
     }
@@ -621,11 +622,11 @@ impl MintPayment for LnAddressRail {
         )
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    fn cancel_wait_invoice(&self) {
+    fn cancel_payment_event_stream(&self) {
         if let Some(cancel) = self.cancel.lock().expect("cancel lock").as_ref() {
             let _ = cancel.send(true);
         }
@@ -793,10 +794,12 @@ mod tests {
                 cdk::cdk_payment::CustomOutgoingPaymentOptions {
                     method: "bolt11".into(),
                     request: "lnbc1".into(),
+                    amount: None,
                     max_fee_amount: None,
                     timeout_secs: None,
                     melt_options: None,
                     extra_json: None,
+                    quote_id: cdk::mint::QuoteId::new(),
                 },
             ))
         };
@@ -840,7 +843,10 @@ mod tests {
         let Event::PaymentReceived(p) = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_identifier, PaymentIdentifier::PaymentHash(hash));
         assert_eq!(p.payment_amount, Amount::new(21_000, CurrencyUnit::Msat));
     }
@@ -884,13 +890,13 @@ mod tests {
             .is_empty());
         // Waiting can be cancelled, and the stream ends.
         let mut events = rail.wait_payment_event().await.unwrap();
-        assert!(rail.is_wait_invoice_active());
-        rail.cancel_wait_invoice();
+        assert!(rail.is_payment_event_stream_active());
+        rail.cancel_payment_event_stream();
         let end = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
             .unwrap();
         assert!(end.is_none());
-        assert!(!rail.is_wait_invoice_active());
+        assert!(!rail.is_payment_event_stream_active());
     }
 
     #[tokio::test]

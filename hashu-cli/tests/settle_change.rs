@@ -55,6 +55,45 @@ struct Harness {
 }
 
 /// Mint on an ephemeral port, and a wallet holding `tih` TiH from it.
+/// A stock cdk wallet at `url` holding `tih` freshly bought TiH.
+async fn funded_wallet(url: &str, tih: u64) -> Wallet {
+    let wallet = Wallet::new(
+        url,
+        CurrencyUnit::Custom("tih".into()),
+        Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+        std::array::from_fn(|_| rand::random()),
+        None,
+    )
+    .unwrap();
+    let quote = wallet
+        .mint_quote(
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            Some(Amount::from(tih)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // The fake node marks the invoice paid on its own, shortly after.
+    // Allow up to 30 s: a coverage-instrumented build running the tests in
+    // parallel on a CI runner can take well over the usual few hundred ms.
+    let mut minted = None;
+    for _ in 0..300 {
+        // Ask the mint to check the node first, as the checkout page does:
+        // the fake node can report the payment before the mint has stored
+        // the quote, and then only a check finds it.
+        let _ = wallet.check_mint_quote_status(&quote.id).await;
+        if let Ok(p) = wallet.mint(&quote.id, SplitTarget::default(), None).await {
+            minted = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(minted.is_some(), "mint quote never paid");
+    assert_eq!(u64::from(wallet.total_balance().await.unwrap()), tih);
+    wallet
+}
+
 async fn harness(tih: u64) -> Harness {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
@@ -118,40 +157,7 @@ async fn harness(tih: u64) -> Harness {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let wallet = Wallet::new(
-        &url,
-        CurrencyUnit::Custom("tih".into()),
-        Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
-        std::array::from_fn(|_| rand::random()),
-        None,
-    )
-    .unwrap();
-    let quote = wallet
-        .mint_quote(
-            PaymentMethod::Known(KnownMethod::Bolt11),
-            Some(Amount::from(tih)),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    // The fake node marks the invoice paid on its own, shortly after.
-    // Allow up to 30 s: a coverage-instrumented build running the tests in
-    // parallel on a CI runner can take well over the usual few hundred ms.
-    let mut minted = None;
-    for _ in 0..300 {
-        // Ask the mint to check the node first, as the checkout page does:
-        // the fake node can report the payment before the mint has stored
-        // the quote, and then only a check finds it.
-        let _ = wallet.check_mint_quote_status(&quote.id).await;
-        if let Ok(p) = wallet.mint(&quote.id, SplitTarget::default(), None).await {
-            minted = Some(p);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(minted.is_some(), "mint quote never paid");
-    assert_eq!(u64::from(wallet.total_balance().await.unwrap()), tih);
+    let wallet = funded_wallet(&url, tih).await;
 
     Harness {
         ledger,
@@ -1109,9 +1115,17 @@ async fn stock_wallet_redeems_by_paying_a_payment_request() {
     let status_url = format!("{api}/{id}");
     assert_eq!(get_json(&status_url).await["state"], "unpaid");
 
-    // The stock wallet pays it.
-    h.wallet.pay_request(req.clone(), None).await.unwrap();
-    assert_eq!(u64::from(h.wallet.total_balance().await.unwrap()), 2);
+    // A stock wallet at the mine's public URL pays it: cdk 0.18 wallets
+    // refuse a request that names another mint.
+    let stock = funded_wallet(&mine, 10).await;
+    stock
+        .prepare_pay_request(req.clone(), None)
+        .await
+        .unwrap()
+        .confirm()
+        .await
+        .unwrap();
+    assert_eq!(u64::from(stock.total_balance().await.unwrap()), 2);
     let paid = get_json(&status_url).await;
     assert_eq!(paid["state"], "paid", "{paid}");
     assert_eq!(paid["amount_tih"], 8);
@@ -1129,7 +1143,7 @@ async fn stock_wallet_redeems_by_paying_a_payment_request() {
     assert_eq!(order["change"]["state"], "open", "{order}");
 
     // Paid once: another payment is refused and spends nothing.
-    let left = h.wallet.get_unspent_proofs().await.unwrap();
+    let left = stock.get_unspent_proofs().await.unwrap();
     let payload =
         |id: &str| serde_json::json!({ "id": id, "mint": mine, "unit": "tih", "proofs": left });
     let (code, v) = post_raw(&format!("{api}/{id}/pay"), payload(&id)).await;

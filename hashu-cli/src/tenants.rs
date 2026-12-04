@@ -366,7 +366,7 @@ impl Tenants {
                 tih_unit(),
                 PaymentMethod::Custom(HASHRATE.into()),
                 MintMeltLimits::new(self.cfg.min_redeem_tih.max(1), self.cfg.max_tih),
-                Arc::new({
+                hashu_mint::detail::public({
                     let m = HashrateMelter::new(self.cfg.ledger.clone())
                         .with_supplier(name)
                         .with_min_tih(self.cfg.min_redeem_tih)
@@ -387,7 +387,7 @@ impl Tenants {
                     tih_unit(),
                     PaymentMethod::Custom(EPOCH.into()),
                     MintMeltLimits::new(1, self.cfg.max_tih),
-                    Arc::new(EpochConverter::new(e.clone())),
+                    hashu_mint::detail::public(EpochConverter::new(e.clone())),
                 )
                 .await
                 .context("register epoch conversion")?;
@@ -449,7 +449,7 @@ impl Tenants {
                     tih_unit(),
                     PaymentMethod::Custom(hashu_mint::onchain::METHOD.into()),
                     MintMeltLimits::new(MIN_PURCHASE_TIH, self.cfg.max_tih),
-                    Arc::new(rail),
+                    hashu_mint::detail::public(rail),
                 )
                 .await
                 .context("register on-chain rail")?;
@@ -504,6 +504,7 @@ impl Tenants {
         let mut app = cdk_axum::create_mint_router(mint.clone(), methods)
             .await
             .context("build mint HTTP router")?
+            .layer(axum::middleware::from_fn(crate::refusals::restore))
             .merge(supplier_router(SupplierCtx {
                 name: name.to_string(),
                 tenants: self.me.clone(),
@@ -1613,7 +1614,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|m| m["method"] == "onchain")
+                .any(|m| m["method"] == hashu_mint::onchain::METHOD)
         };
         assert!(has("4") && !has("5"), "{info}");
         t.stop_all().await;

@@ -39,7 +39,7 @@ url = "2"
 rand = "0.8"
 # `mint` feature pulls in cdk-signatory, which has a build script that
 # invokes `protoc`. Make sure `protoc` is on PATH or `PROTOC` is set.
-cdk = { version = "0.16", features = ["mint", "wallet", "nostr"] }
+cdk = { version = "0.18.4", features = ["mint", "wallet", "nostr"] }
 bitcoin = "0.32"
 # On-chain rail: BIP-157/158 compact block filter light client (matches
 # our scripts locally; peers never learn our addresses).
@@ -50,8 +50,8 @@ bip157 = "0.9"
 testing = []
 
 [dev-dependencies]
-cdk-sqlite = "0.16"
-cdk-fake-wallet = "0.16"
+cdk-sqlite = "0.18.4"
+cdk-fake-wallet = "0.18.4"
 wiremock = "0.6"
 tokio = { workspace = true, features = ["macros", "rt"] }
 tempfile = { workspace = true }

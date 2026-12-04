@@ -2,7 +2,7 @@
 //! address derived from the operator's xpub.
 //!
 //! cdk sees this as a payment backend registered for
-//! `(TiH, PaymentMethod::Custom("onchain"))`:
+//! `(TiH, PaymentMethod::Custom("btc"))` (cdk 0.18 reserves `onchain` for NUT-26):
 //!
 //! - **mint quote** (`create_incoming_payment_request`): the wallet asks for
 //!   N `TiH`. A [`TihPricer`] (the Lightning rail's sats price) prices that
@@ -80,7 +80,7 @@ use tokio::sync::{mpsc, Notify};
 use crate::pricing::{PricingError, TihPricer};
 
 /// Method name as it appears in mint requests and NUT-04 settings.
-pub const METHOD: &str = "onchain";
+pub const METHOD: &str = "btc";
 
 /// Default blocks a payment must be buried under. One block is the usual
 /// merchant setting; operators selling large orders can ask for more.
@@ -1178,6 +1178,7 @@ impl MintPayment for OnchainPayments {
             unit: TIH.to_string(),
             bolt11: None,
             bolt12: None,
+            onchain: None,
             custom,
         })
     }
@@ -1192,11 +1193,16 @@ impl MintPayment for OnchainPayments {
         if custom.method != METHOD {
             return Err(Error::UnsupportedPaymentOption);
         }
-        if *custom.amount.unit() != tih_unit() {
+        let Some(amount) = custom.amount.as_ref() else {
+            return Err(Error::Custom(
+                "an on-chain quote must name an amount".into(),
+            ));
+        };
+        if *amount.unit() != tih_unit() {
             return Err(Error::UnsupportedUnit);
         }
         let (tip, branch) = self.tip_and_branch().await?;
-        let (id, req) = self.open_quote(custom.amount.value(), tip, branch)?;
+        let (id, req) = self.open_quote(amount.value(), tip, branch)?;
         Ok(CreateIncomingPaymentResponse {
             request_lookup_id: PaymentIdentifier::CustomId(id),
             request: Self::payment_uri(&req.address, req.amount_sats),
@@ -1256,11 +1262,11 @@ impl MintPayment for OnchainPayments {
         })))
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         self.inner.active.load(Ordering::SeqCst)
     }
 
-    fn cancel_wait_invoice(&self) {
+    fn cancel_payment_event_stream(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
         self.inner.cancel.notify_waiters();
     }
@@ -1547,9 +1553,11 @@ mod tests {
         IncomingPaymentOptions::Custom(Box::new(CustomIncomingPaymentOptions {
             method: METHOD.to_string(),
             description: None,
-            amount: Amount::new(tih, tih_unit()),
+            amount: Some(Amount::new(tih, tih_unit())),
             unix_expiry: None,
             extra_json: None,
+            quote_id: cdk::mint::QuoteId::new(),
+            pubkey: None,
         }))
     }
 
@@ -1725,7 +1733,7 @@ mod tests {
         assert!(p.create_incoming_payment_request(other).await.is_err());
         let mut sat = mint_opts(2_000);
         if let IncomingPaymentOptions::Custom(c) = &mut sat {
-            c.amount = Amount::new(2_000, CurrencyUnit::Sat);
+            c.amount = Some(Amount::new(2_000, CurrencyUnit::Sat));
         }
         assert!(p.create_incoming_payment_request(sat).await.is_err());
         // A configured minimum below dust is raised to dust.
@@ -1947,10 +1955,12 @@ mod tests {
             cdk::cdk_payment::CustomOutgoingPaymentOptions {
                 method: METHOD.into(),
                 request: "bc1q".into(),
+                amount: None,
                 max_fee_amount: None,
                 timeout_secs: None,
                 melt_options: None,
                 extra_json: None,
+                quote_id: cdk::mint::QuoteId::new(),
             },
         ));
         assert!(p
@@ -2003,9 +2013,12 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), events.next())
                 .await
                 .unwrap()
-                .unwrap();
+                .unwrap()
+        else {
+            panic!("expected a received payment")
+        };
         assert_eq!(got.payment_identifier, r.request_lookup_id);
-        p.cancel_wait_invoice();
+        p.cancel_payment_event_stream();
     }
 
     #[tokio::test]
@@ -2040,9 +2053,9 @@ mod tests {
             .unwrap();
         let quote = mint
             .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                method: METHOD.to_string(),
+                method: cdk::nuts::PaymentMethod::Custom(METHOD.to_string()),
                 request: cdk::nuts::MintQuoteCustomRequest {
-                    amount: cdk::Amount::from(150),
+                    amount: Some(cdk::Amount::from(150)),
                     unit: tih_unit(),
                     description: None,
                     pubkey: None,
@@ -2054,15 +2067,15 @@ mod tests {
         let cdk::mint::MintQuoteResponse::Custom { response, .. } = quote else {
             panic!("expected a custom quote");
         };
-        assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Unpaid);
+        assert_eq!(response.amount_paid, cdk::Amount::ZERO);
         assert!(response
             .request
             .starts_with(&format!("bitcoin:{ZPUB_ADDR0}?amount=")));
         let quote2 = mint
             .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                method: METHOD.to_string(),
+                method: cdk::nuts::PaymentMethod::Custom(METHOD.to_string()),
                 request: cdk::nuts::MintQuoteCustomRequest {
-                    amount: cdk::Amount::from(100),
+                    amount: Some(cdk::Amount::from(100)),
                     unit: tih_unit(),
                     description: None,
                     pubkey: None,
@@ -2089,7 +2102,7 @@ mod tests {
             let cdk::mint::MintQuoteResponse::Custom { response, .. } = checked else {
                 panic!("expected a custom quote");
             };
-            assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Paid);
+            assert!(response.amount_paid > cdk::Amount::ZERO);
         }
     }
 

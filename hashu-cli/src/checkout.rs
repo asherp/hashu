@@ -58,7 +58,7 @@ use cdk::amount::SplitTarget;
 use cdk::mint_url::MintUrl;
 use cdk::nuts::nut00::KnownMethod;
 use cdk::nuts::{CurrencyUnit, MintQuoteState, PaymentMethod, State as ProofSpentState, Token};
-use cdk::wallet::{KeysetFilter, Wallet};
+use cdk::wallet::Wallet;
 use cdk::Amount;
 use hashu_core::availability::RigsDown;
 use hashu_core::redemption::{Pauser, RedemptionId, RedemptionLedger, HASHES_PER_TIH};
@@ -171,14 +171,36 @@ async fn mint_in_process(
     )?)
 }
 
+/// Every TiH keyset the mint has published, active or not, so a token from
+/// before a rotation still resolves.
+async fn all_keysets(wallet: &Wallet) -> Result<Vec<cdk::nuts::KeySetInfo>, cdk::Error> {
+    Ok(wallet
+        .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
+        .await?
+        .into_iter()
+        .map(|k| cdk::nuts::KeySetInfo {
+            id: k.id,
+            unit: k.unit,
+            active: k.active.unwrap_or(false),
+            input_fee_ppk: k.input_fee_ppk,
+            final_expiry: k.final_expiry,
+        })
+        .collect())
+}
+
 /// Whether a quote is paid, asked of the mint directly.
 async fn quote_paid(s: &CheckoutState, quote_id: &str) -> anyhow::Result<bool> {
     let id = cdk::mint::QuoteId::from_str(quote_id)?;
     let q = s.mint.check_mint_quote(&id).await?;
     let state = match q {
         cdk::mint::MintQuoteResponse::Bolt11(r) => r.state,
-        cdk::mint::MintQuoteResponse::Bolt12(_) => return Ok(false),
-        cdk::mint::MintQuoteResponse::Custom { response, .. } => response.state,
+        cdk::mint::MintQuoteResponse::Bolt12(_) | cdk::mint::MintQuoteResponse::Onchain(_) => {
+            return Ok(false)
+        }
+        // Custom quotes report what was paid, not a state (cdk 0.18).
+        cdk::mint::MintQuoteResponse::Custom { response, .. } => {
+            return Ok(response.amount_paid > Amount::ZERO)
+        }
     };
     Ok(matches!(
         state,
@@ -213,9 +235,9 @@ async fn new_quote(
     let resp = s
         .mint
         .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-            method: method.to_string(),
+            method: PaymentMethod::Custom(method.to_string()),
             request: cdk::nuts::MintQuoteCustomRequest {
-                amount: Amount::from(amount_tih),
+                amount: Some(Amount::from(amount_tih)),
                 unit: unit.clone(),
                 description: None,
                 pubkey: None,
@@ -1427,8 +1449,7 @@ pub(crate) async fn inspect_token(wallet: &Wallet, raw: &str) -> Result<CheckedT
     // The token names the mint's public URL; resolve its proofs against our
     // keysets over loopback. Every keyset, not just the active ones, so a
     // token from before a rotation works.
-    let keysets = wallet
-        .get_mint_keysets(KeysetFilter::All)
+    let keysets = all_keysets(wallet)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
     let Ok(proofs) = token.proofs(&keysets) else {
@@ -2161,7 +2182,7 @@ async fn change_state(s: &CheckoutState, o: &Order) -> anyhow::Result<Change> {
         let quote = cdk::mint::QuoteId::from_str(&o.quote_id)?;
         let mut state = cdk::nuts::MeltQuoteState::Unknown;
         for _ in 0..2 {
-            state = s.mint.check_melt_quote(&quote).await?.state;
+            state = s.mint.check_melt_quote(&quote).await?.state();
             if state == cdk::nuts::MeltQuoteState::Paid {
                 break;
             }
@@ -3041,7 +3062,7 @@ mod tests {
             // Same proofs, other mint URL: not in `m`.
             let tok = Token::from_str(&t).unwrap();
             let w = fresh_wallet(&s.internal_url).await.unwrap();
-            let keysets = w.get_mint_keysets(KeysetFilter::All).await.unwrap();
+            let keysets = all_keysets(&w).await.unwrap();
             let moved = Token::new(
                 MintUrl::from_str("https://other.example").unwrap(),
                 tok.proofs(&keysets).unwrap(),

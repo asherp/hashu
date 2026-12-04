@@ -258,6 +258,9 @@ pub fn default_tls_config() -> Arc<ClientConfig> {
 /// TLS 1.2 or 1.3 client config with the `ring` provider and `roots`.
 /// Pinning the provider avoids depending on a process-wide default, which
 /// rustls refuses to guess when more than one is compiled in.
+// rustls 0.23.48 deprecates ring's provider for lacking post-quantum key
+// exchange; upstream pools speak classical TLS, so ring stays for now.
+#[allow(deprecated)]
 pub fn client_config(roots: rustls::RootCertStore) -> ClientConfig {
     ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
@@ -376,6 +379,7 @@ mod tests {
             .map(|c| c.unwrap())
             .collect();
         let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
+        #[allow(deprecated)]
         let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

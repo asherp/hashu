@@ -273,7 +273,7 @@ impl HashrateMelter {
     /// custom units whenever it serialises them (mint info, database,
     /// wire): a wallet's `TiH` arrives as `Custom("tih")`.
     pub fn unit() -> CurrencyUnit {
-        CurrencyUnit::Custom(TIH.to_lowercase())
+        CurrencyUnit::Custom(TIH.to_lowercase().into())
     }
 
     fn check_unit(&self, unit: &CurrencyUnit) -> Result<(), Error> {
@@ -506,6 +506,7 @@ impl MintPayment for HashrateMelter {
             unit: TIH.to_string(),
             bolt11: None,
             bolt12: None,
+            onchain: None,
             custom,
         })
     }
@@ -543,6 +544,9 @@ impl MintPayment for HashrateMelter {
             amount: Amount::new(floor, unit.clone()),
             fee: Amount::new(req.amount_tih - floor, unit.clone()),
             state: MeltQuoteState::Unpaid,
+            extra_json: None,
+            estimated_blocks: None,
+            fee_options: None,
         })
     }
 
@@ -594,11 +598,11 @@ impl MintPayment for HashrateMelter {
         Ok(Box::pin(stream::pending()))
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         false
     }
 
-    fn cancel_wait_invoice(&self) {}
+    fn cancel_payment_event_stream(&self) {}
 
     async fn check_incoming_payment_status(
         &self,
@@ -709,10 +713,12 @@ mod tests {
         OutgoingPaymentOptions::Custom(Box::new(cdk::cdk_payment::CustomOutgoingPaymentOptions {
             method: METHOD.to_string(),
             request,
+            amount: None,
             max_fee_amount: None,
             timeout_secs: None,
             melt_options: None,
             extra_json: None,
+            quote_id: cdk::mint::QuoteId::new(),
         }))
     }
 
@@ -1030,10 +1036,12 @@ mod tests {
             cdk::cdk_payment::CustomOutgoingPaymentOptions {
                 method: "paypal".into(),
                 request: request(1),
+                amount: None,
                 max_fee_amount: None,
                 timeout_secs: None,
                 melt_options: None,
                 extra_json: None,
+                quote_id: cdk::mint::QuoteId::new(),
             },
         ));
         assert!(m
@@ -1141,7 +1149,7 @@ mod tests {
     #[tokio::test]
     async fn incoming_side_is_unsupported() {
         let (m, _) = melter();
-        assert!(!m.is_wait_invoice_active());
+        assert!(!m.is_payment_event_stream_active());
         assert!(m
             .check_incoming_payment_status(&PaymentIdentifier::CustomId("x".into()))
             .await
@@ -1167,6 +1175,8 @@ mod tests {
             None,
             None,
             cdk::nuts::PaymentMethod::Custom(method.into()),
+            None,
+            None,
         );
         q.state = state;
         q
