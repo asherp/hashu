@@ -2516,7 +2516,7 @@ mod tests {
             let Json(v) = info(State(s.clone())).await;
             assert_eq!(v["delivery"]["hashrate_source"], "operator_rigs");
             assert_eq!(v["delivery"]["hashrate_hs"], 1.5e12);
-            assert_eq!(v["delivery"]["window_s"], 120);
+            assert_eq!(v["delivery"]["window_s"], 300);
         }
 
         #[tokio::test]
