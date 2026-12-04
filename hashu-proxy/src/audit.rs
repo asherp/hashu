@@ -17,6 +17,9 @@
 //! its leaf count stays in memory, and [`ShareAudit::head`] and
 //! [`ShareAudit::proof`] rebuild it from the journal on request. Without
 //! this, memory grew with every share ever credited.
+//!
+//! Every appended leaf is also published to [`ShareAudit::subscribe`], so
+//! the wallet that redeemed can be streamed its shares as they are mined.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -29,6 +32,23 @@ use hashu_core::journal::Journal;
 use hashu_core::redemption::RedemptionId;
 use hashu_core::share::{Hash, InclusionProof, MerkleTree, ShareLeaf};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+/// Share events buffered per subscriber before it lags (and then catches
+/// up from [`ShareAudit::page`]).
+pub const SHARE_EVENTS_BUFFER: usize = 1024;
+
+/// One leaf as it was appended, for live subscribers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareEvent {
+    pub id: RedemptionId,
+    pub leaf: ShareLeaf,
+    /// When it was appended, ms since the Unix epoch.
+    pub credited_ms: u64,
+    /// The redemption's delivered hashes right after this share was
+    /// credited, when the caller knew it.
+    pub accumulated_hashes: Option<u128>,
+}
 
 /// One redemption's tree plus the leaves behind it.
 #[derive(Debug, Default)]
@@ -94,15 +114,33 @@ impl Entry {
 }
 
 /// All redemptions' trees, shared by every connection and the control API.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ShareAudit {
     trees: Mutex<HashMap<RedemptionId, Entry>>,
     journal: Option<Journal>,
+    events: broadcast::Sender<ShareEvent>,
+}
+
+impl Default for ShareAudit {
+    fn default() -> Self {
+        Self {
+            trees: Mutex::default(),
+            journal: None,
+            events: broadcast::channel(SHARE_EVENTS_BUFFER).0,
+        }
+    }
 }
 
 impl ShareAudit {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Every leaf appended from now on, for every redemption. A receiver
+    /// that falls more than [`SHARE_EVENTS_BUFFER`] behind gets
+    /// `Lagged` and should re-read what it missed with [`Self::page`].
+    pub fn subscribe(&self) -> broadcast::Receiver<ShareEvent> {
+        self.events.subscribe()
     }
 
     /// Trees backed by the journal at `path`: rebuilt from it now, and
@@ -150,6 +188,19 @@ impl ShareAudit {
     /// Append one credited share to `id`'s tree. `seq` is assigned here
     /// (0, 1, 2, … per redemption) and returned.
     pub fn append(&self, id: RedemptionId, preimage: Vec<u8>, target_bits: u32, ntime: u32) -> u64 {
+        self.append_credited(id, preimage, target_bits, ntime, None)
+    }
+
+    /// Like [`Self::append`], telling subscribers the redemption's
+    /// delivered hashes after this share.
+    pub fn append_credited(
+        &self,
+        id: RedemptionId,
+        preimage: Vec<u8>,
+        target_bits: u32,
+        ntime: u32,
+        accumulated_hashes: Option<u128>,
+    ) -> u64 {
         let mut trees = self.lock();
         if let Some(j) = &self.journal {
             // Written under the tree lock, so file order = seq order.
@@ -163,7 +214,24 @@ impl ShareAudit {
                 tracing::error!(error = %e, path = ?j.path(), "share audit journal write failed");
             }
         }
-        push(&mut trees, id, preimage, target_bits, ntime)
+        let event = (self.events.receiver_count() > 0).then(|| ShareLeaf {
+            preimage: preimage.clone(),
+            target_bits,
+            ntime,
+            seq: 0,
+        });
+        let seq = push(&mut trees, id, preimage, target_bits, ntime);
+        if let Some(mut leaf) = event {
+            leaf.seq = seq;
+            // Sent under the tree lock, so subscribers see seq order.
+            let _ = self.events.send(ShareEvent {
+                id,
+                leaf,
+                credited_ms: now_ms(),
+                accumulated_hashes,
+            });
+        }
+        seq
     }
 
     /// Drop `id`'s tree and leaves from memory, keeping only its leaf
@@ -295,6 +363,13 @@ impl ShareAudit {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 impl RedemptionTree {
@@ -469,6 +544,28 @@ mod tests {
         assert_eq!(p.leaves.iter().map(|l| l.seq).collect::<Vec<_>>(), [3, 4]);
         assert!(a.page(&id(1), 5, 10).leaves.is_empty());
         assert!(a.page(&id(1), u64::MAX, 10).leaves.is_empty());
+    }
+
+    #[test]
+    fn subscribers_get_each_leaf_in_seq_order() {
+        let a = ShareAudit::new();
+        // Nobody listening: nothing is built or sent.
+        a.append(id(1), vec![9; 80], 0x1d00_ffff, 1);
+        let mut rx = a.subscribe();
+        a.append(id(1), vec![1; 80], 0x1d00_ffff, 2);
+        a.append_credited(id(2), vec![2; 80], 0x1c00_ffff, 3, Some(1 << 40));
+        let e = rx.try_recv().unwrap();
+        assert_eq!((e.id, e.leaf.seq, e.leaf.ntime), (id(1), 1, 2));
+        assert_eq!(e.leaf.preimage, vec![1; 80]);
+        assert_eq!(e.accumulated_hashes, None);
+        assert!(e.credited_ms > 0);
+        let e = rx.try_recv().unwrap();
+        assert_eq!(
+            (e.id, e.leaf.seq, e.leaf.target_bits),
+            (id(2), 0, 0x1c00_ffff)
+        );
+        assert_eq!(e.accumulated_hashes, Some(1 << 40));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
