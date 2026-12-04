@@ -466,9 +466,40 @@ impl Leg {
     fn ingest_pool(&mut self, line: &str, ctx: &Ctx) -> Option<f64> {
         self.session.try_absorb_subscribe_response(line);
         match self.session.ingest(line, Direction::P2M) {
-            SessionEvent::SubmitRejected { id } => {
-                self.submits.remove(&id);
+            SessionEvent::SubmitRejected {
+                id,
+                submit,
+                job,
+                extranonce1,
+                reason,
+            } => {
+                let (bound, _pool) = self.submits.remove(&id).unwrap_or_default();
                 self.reject_streak = self.reject_streak.saturating_add(1);
+                if let (Some(credit), Some(rid)) = (&ctx.credit, bound) {
+                    // Kept for the redeemer's wallet; never credited.
+                    let header = match (job, extranonce1) {
+                        (Some(job), Some(en1)) => {
+                            let fields = SubmitFields {
+                                extranonce2: submit.extranonce2.clone(),
+                                ntime: submit.ntime,
+                                nonce: submit.nonce,
+                                version_mask: submit.version_mask,
+                            };
+                            build_block_header(job.as_ref(), &en1, &fields).to_vec()
+                        }
+                        _ => Vec::new(),
+                    };
+                    credit.crediter.audit().reject(
+                        rid,
+                        header,
+                        submit
+                            .difficulty_at_submit
+                            .map(target_bits_from_difficulty)
+                            .unwrap_or(0x1d00_ffff),
+                        submit.ntime,
+                        reason,
+                    );
+                }
                 None
             }
             SessionEvent::SubmitAccepted {

@@ -1,23 +1,31 @@
 //! `GET /checkout/api/redemption/{id}/shares/ws`: a redemption's shares
-//! pushed to its wallet over a WebSocket as they are mined.
+//! pushed to its wallet over a WebSocket as they happen.
 //!
-//! The HTTP shares route (`.../shares?from=n`) answers pages on request;
-//! this one sends the same shares the moment the proxy credits them, so the
-//! wallet can store each one and draw it arriving. Messages are JSON text:
+//! The HTTP shares routes (`.../shares?from=n`, `.../shares/rejected`)
+//! answer pages on request; this one sends the same shares the moment the
+//! pool answers them, so the wallet can store each one and draw it
+//! arriving. Messages are JSON text:
 //!
-//! - `{"type":"shares", ...}`: what the mine already holds from `from` on,
-//!   in the HTTP route's page shape (`from`, `next`, `leaf_count`, `more`,
-//!   `root`, `shares`) plus `filled_tih`, `amount_tih` and `state`. Sent
-//!   first (even when empty) and again whenever the stream has to catch up.
+//! - `{"type":"shares", ...}`: credited shares the mine already holds from
+//!   `from` on, in the HTTP route's page shape (`from`, `next`,
+//!   `leaf_count`, `more`, `root`, `shares`) plus `filled_tih`,
+//!   `amount_tih` and `state`. Sent first (even when empty) and again
+//!   whenever the stream has to catch up.
 //! - `{"type":"share", seq, header, target_bits, ntime, credited_ms,
 //!   filled_tih}`: one share, just credited. `filled_tih` is the
 //!   redemption's delivered total right after it.
-//! - `{"type":"end", leaf_count, root, filled_tih, state}`: the redemption
-//!   has finished and every share was sent; the mine then closes.
+//! - `{"type":"rejected_shares", from, next, count, shares}`: shares the
+//!   pool refused, from `rejected_from` on (sent at the start when there
+//!   are any, and on catch-up).
+//! - `{"type":"rejected", seq, header, target_bits, ntime, at_ms,
+//!   reason}`: one share the pool just refused (never credited).
+//! - `{"type":"end", leaf_count, root, rejected_count, filled_tih,
+//!   state}`: the redemption has finished and every share was sent; the
+//!   mine then closes.
 //!
-//! Shares are sent in `seq` order with no gaps. Nothing names a pool or
-//! worker. Anything the wallet sends is ignored. The mine pings every
-//! [`PING_EVERY`] and holds at most [`MAX_SHARE_STREAMS`] streams.
+//! Each kind is sent in its own `seq` order with no gaps. Nothing names a
+//! pool or worker. Anything the wallet sends is ignored. The mine pings
+//! every [`PING_EVERY`] and holds at most [`MAX_SHARE_STREAMS`] streams.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,12 +35,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use hashu_core::redemption::{RedemptionId, RedemptionLedger, HASHES_PER_TIH};
-use hashu_proxy::audit::{ShareAudit, ShareEvent};
+use hashu_proxy::audit::{ShareAudit, ShareKind};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
-use crate::checkout::{CheckoutState, SHARES_PAGE_MAX};
+use crate::checkout::{rejected_json, share_json, CheckoutState, SHARES_PAGE_MAX};
 
 /// Most share streams the mine holds open at once.
 pub const MAX_SHARE_STREAMS: usize = 256;
@@ -44,11 +52,14 @@ pub const FINISH_CHECK: Duration = Duration::from_secs(5);
 /// credited just before the end is in the tree.
 pub const END_GRACE: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct StreamQuery {
-    /// First share (by `seq`) to send; the wallet passes what it holds.
+    /// First credited share (by `seq`) to send; the wallet passes what it
+    /// holds.
     pub from: u64,
+    /// First rejected share (by its own `seq`) to send.
+    pub rejected_from: u64,
 }
 
 /// Timings of one stream (tests shorten them).
@@ -89,17 +100,7 @@ pub async fn shares_ws(
         return crate::checkout::err(StatusCode::SERVICE_UNAVAILABLE, "too many share streams");
     };
     let ledger = s.ledger.clone();
-    ws.on_upgrade(move |socket| {
-        serve(
-            socket,
-            permit,
-            ledger,
-            audit,
-            rid,
-            q.from,
-            Timing::default(),
-        )
-    })
+    ws.on_upgrade(move |socket| serve(socket, permit, ledger, audit, rid, q, Timing::default()))
 }
 
 fn open(s: &CheckoutState, id: &str) -> Result<(RedemptionId, Arc<ShareAudit>), Response> {
@@ -127,7 +128,7 @@ pub async fn serve(
     ledger: Arc<RedemptionLedger>,
     audit: Arc<ShareAudit>,
     rid: RedemptionId,
-    from: u64,
+    from: StreamQuery,
     timing: Timing,
 ) {
     let (tx, mut rx) = mpsc::channel::<Value>(64);
@@ -165,62 +166,75 @@ fn filled_tih(hashes: u128) -> f64 {
     hashes as f64 / HASHES_PER_TIH as f64
 }
 
-fn share_json(e: &ShareEvent, filled: f64) -> Value {
-    json!({
-        "type": "share",
-        "seq": e.leaf.seq,
-        "header": hex::encode(&e.leaf.preimage),
-        "target_bits": e.leaf.target_bits,
-        "ntime": e.leaf.ntime,
-        "credited_ms": e.credited_ms,
-        "filled_tih": filled,
-    })
+/// Where one stream has got to.
+struct Stream<'a> {
+    ledger: &'a RedemptionLedger,
+    audit: &'a ShareAudit,
+    rid: RedemptionId,
+    out: &'a mpsc::Sender<Value>,
+    /// Next credited and rejected `seq` to send.
+    next: u64,
+    rnext: u64,
 }
 
-/// Sends every share from `*next` the tree holds now, in pages, and moves
-/// `*next` past them. The first page goes out even when empty. False once
-/// the wallet has gone.
-async fn catch_up(
-    ledger: &RedemptionLedger,
-    audit: &ShareAudit,
-    rid: &RedemptionId,
-    next: &mut u64,
-    out: &mpsc::Sender<Value>,
-    always: bool,
-) -> bool {
-    let mut first = always;
-    loop {
-        let page = audit.page(rid, *next, SHARES_PAGE_MAX);
-        if page.leaves.is_empty() && !first {
-            return true;
+impl Stream<'_> {
+    async fn send(&self, v: Value) -> bool {
+        self.out.send(v).await.is_ok()
+    }
+
+    /// Sends every share from where it is that the mine holds now, in
+    /// pages. The first credited page goes out even when empty if
+    /// `always`. False once the wallet has gone.
+    async fn catch_up(&mut self, always: bool) -> bool {
+        let mut first = always;
+        loop {
+            let page = self.audit.page(&self.rid, self.next, SHARES_PAGE_MAX);
+            if page.leaves.is_empty() && !first {
+                break;
+            }
+            first = false;
+            let from = self.next;
+            self.next += page.leaves.len() as u64;
+            let r = self.ledger.get(&self.rid);
+            let msg = json!({
+                "type": "shares",
+                "id": self.rid.to_string(),
+                "from": from,
+                "next": self.next,
+                "leaf_count": page.leaf_count,
+                "more": self.next < page.leaf_count,
+                "root": page.root.map(hex::encode),
+                "shares": page.leaves.iter().zip(&page.info).map(|(l, i)| share_json(l, i)).collect::<Vec<_>>(),
+                "filled_tih": r.as_ref().map(|r| filled_tih(r.accumulated_hashes)),
+                "amount_tih": r.as_ref().map(|r| r.amount_tih),
+                "state": r.as_ref().map(|r| r.state.as_str()),
+            });
+            if !self.send(msg).await {
+                return false;
+            }
+            if page.leaves.is_empty() || self.next >= page.leaf_count {
+                break;
+            }
         }
-        first = false;
-        let from = *next;
-        *next += page.leaves.len() as u64;
-        let r = ledger.get(rid);
-        let msg = json!({
-            "type": "shares",
-            "id": rid.to_string(),
-            "from": from,
-            "next": *next,
-            "leaf_count": page.leaf_count,
-            "more": *next < page.leaf_count,
-            "root": page.root.map(hex::encode),
-            "shares": page.leaves.iter().map(|l| json!({
-                "seq": l.seq,
-                "header": hex::encode(&l.preimage),
-                "target_bits": l.target_bits,
-                "ntime": l.ntime,
-            })).collect::<Vec<_>>(),
-            "filled_tih": r.as_ref().map(|r| filled_tih(r.accumulated_hashes)),
-            "amount_tih": r.as_ref().map(|r| r.amount_tih),
-            "state": r.as_ref().map(|r| r.state.as_str()),
-        });
-        if out.send(msg).await.is_err() {
-            return false;
-        }
-        if page.leaves.is_empty() || *next >= page.leaf_count {
-            return true;
+        loop {
+            let page = self
+                .audit
+                .rejected_page(&self.rid, self.rnext, SHARES_PAGE_MAX);
+            if page.shares.is_empty() {
+                return true;
+            }
+            let from = self.rnext;
+            self.rnext += page.shares.len() as u64;
+            let msg = json!({
+                "type": "rejected_shares",
+                "from": from,
+                "next": self.rnext,
+                "count": page.count,
+                "shares": page.shares.iter().map(rejected_json).collect::<Vec<_>>(),
+            });
+            if !self.send(msg).await {
+                return false;
+            }
         }
     }
 }
@@ -231,14 +245,21 @@ pub async fn pump(
     ledger: Arc<RedemptionLedger>,
     audit: Arc<ShareAudit>,
     rid: RedemptionId,
-    from: u64,
+    from: StreamQuery,
     out: mpsc::Sender<Value>,
     timing: Timing,
 ) {
     // Subscribe before reading the tree, so nothing falls between.
     let mut events = audit.subscribe();
-    let mut next = from;
-    if !catch_up(&ledger, &audit, &rid, &mut next, &out, true).await {
+    let mut st = Stream {
+        ledger: &ledger,
+        audit: &audit,
+        rid,
+        out: &out,
+        next: from.from,
+        rnext: from.rejected_from,
+    };
+    if !st.catch_up(true).await {
         return;
     }
     let mut check = tokio::time::interval(timing.finish_check);
@@ -246,7 +267,7 @@ pub async fn pump(
     loop {
         if ledger.get(&rid).is_none_or(|r| r.is_finished()) {
             tokio::time::sleep(timing.end_grace).await;
-            if !catch_up(&ledger, &audit, &rid, &mut next, &out, false).await {
+            if !st.catch_up(false).await {
                 return;
             }
             let head = audit.head(&rid);
@@ -256,6 +277,7 @@ pub async fn pump(
                     "type": "end",
                     "leaf_count": head.leaf_count,
                     "root": head.root.map(hex::encode),
+                    "rejected_count": audit.rejected_page(&rid, 0, 0).count,
                     "filled_tih": r.as_ref().map(|r| filled_tih(r.accumulated_hashes)),
                     "state": r.as_ref().map(|r| r.state.as_str()),
                 }))
@@ -263,29 +285,41 @@ pub async fn pump(
             return;
         }
         tokio::select! {
-            ev = events.recv() => match ev {
-                Ok(e) if e.id != rid || e.leaf.seq < next => {}
-                Ok(e) if e.leaf.seq == next => {
-                    let filled = match e.accumulated_hashes {
-                        Some(h) => filled_tih(h),
-                        None => ledger
-                            .get(&rid)
-                            .map(|r| filled_tih(r.accumulated_hashes))
-                            .unwrap_or_default(),
-                    };
-                    if out.send(share_json(&e, filled)).await.is_err() {
-                        return;
-                    }
-                    next += 1;
+            ev = events.recv() => {
+                let sent = match ev {
+                    Ok(e) if e.id != rid => true,
+                    Ok(e) => match e.kind {
+                        ShareKind::Accepted { leaf, .. } if leaf.seq < st.next => true,
+                        ShareKind::Accepted { leaf, info } if leaf.seq == st.next => {
+                            let mut v = share_json(&leaf, &info);
+                            v["type"] = json!("share");
+                            if v["filled_tih"].is_null() {
+                                v["filled_tih"] = json!(ledger
+                                    .get(&rid)
+                                    .map(|r| filled_tih(r.accumulated_hashes))
+                                    .unwrap_or_default());
+                            }
+                            st.next += 1;
+                            st.send(v).await
+                        }
+                        ShareKind::Rejected(r) if r.seq < st.rnext => true,
+                        ShareKind::Rejected(r) if r.seq == st.rnext => {
+                            let mut v = rejected_json(&r);
+                            v["type"] = json!("rejected");
+                            st.rnext += 1;
+                            st.send(v).await
+                        }
+                        // A gap: re-read from the tree.
+                        _ => st.catch_up(false).await,
+                    },
+                    // It fell behind: re-read from the tree.
+                    Err(RecvError::Lagged(_)) => st.catch_up(false).await,
+                    Err(RecvError::Closed) => return,
+                };
+                if !sent {
+                    return;
                 }
-                // A gap (it fell behind): re-read from the tree.
-                Ok(_) | Err(RecvError::Lagged(_)) => {
-                    if !catch_up(&ledger, &audit, &rid, &mut next, &out, false).await {
-                        return;
-                    }
-                }
-                Err(RecvError::Closed) => return,
-            },
+            }
             _ = check.tick() => {}
             _ = out.closed() => return,
         }
@@ -299,6 +333,13 @@ mod tests {
 
     fn rid(n: u8) -> RedemptionId {
         RedemptionId::from_bytes([n; 16])
+    }
+
+    fn q(from: u64) -> StreamQuery {
+        StreamQuery {
+            from,
+            rejected_from: 0,
+        }
     }
 
     fn fast() -> Timing {
@@ -338,7 +379,14 @@ mod tests {
         // Another redemption's share is never sent.
         audit.append(rid(2), vec![7; 80], 0x1d00_ffff, 0);
         let (tx, mut rx) = mpsc::channel(64);
-        let task = tokio::spawn(pump(ledger.clone(), audit.clone(), rid(1), 1, tx, fast()));
+        let task = tokio::spawn(pump(
+            ledger.clone(),
+            audit.clone(),
+            rid(1),
+            q(1),
+            tx,
+            fast(),
+        ));
 
         let first = recv(&mut rx).await;
         assert_eq!(first["type"], "shares");
@@ -388,6 +436,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_shares_stream_too() {
+        let (ledger, audit) = setup(8);
+        for i in 0..3u32 {
+            audit.reject(
+                rid(1),
+                vec![i as u8; 80],
+                0x1d00_ffff,
+                i,
+                Some(format!("r{i}")),
+            );
+        }
+        let (tx, mut rx) = mpsc::channel(64);
+        let from = StreamQuery {
+            from: 0,
+            rejected_from: 1,
+        };
+        let task = tokio::spawn(pump(
+            ledger.clone(),
+            audit.clone(),
+            rid(1),
+            from,
+            tx,
+            fast(),
+        ));
+        assert_eq!(recv(&mut rx).await["type"], "shares");
+        let r = recv(&mut rx).await;
+        assert_eq!(r["type"], "rejected_shares");
+        assert_eq!(
+            (r["from"].as_u64(), r["next"].as_u64(), r["count"].as_u64()),
+            (Some(1), Some(3), Some(3))
+        );
+        assert_eq!(r["shares"][0]["reason"], "r1");
+
+        audit.reject(rid(2), vec![], 0x1d00_ffff, 0, None);
+        audit.reject(rid(1), vec![], 0x1d00_ffff, 9, None);
+        let r = recv(&mut rx).await;
+        assert_eq!(
+            (r["type"].as_str(), r["seq"].as_u64()),
+            (Some("rejected"), Some(3))
+        );
+        assert!(r["header"].is_null() && r["reason"].is_null());
+
+        audit.append(rid(1), vec![1; 80], 0x1d00_ffff, 1);
+        assert_eq!(recv(&mut rx).await["type"], "share");
+        ledger.credit_share(&rid(1), 1e9).unwrap();
+        let end = recv(&mut rx).await;
+        assert_eq!(end["type"], "end");
+        assert_eq!(end["rejected_count"], 4);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_gap_is_read_back_from_the_journal() {
+        let (ledger, audit) = setup(8);
+        // Room for the first page only, so the broadcast overflows.
+        let (tx, mut rx) = mpsc::channel(1);
+        let task = tokio::spawn(pump(
+            ledger.clone(),
+            audit.clone(),
+            rid(1),
+            q(0),
+            tx,
+            fast(),
+        ));
+        recv(&mut rx).await;
+        let n = hashu_proxy::audit::SHARE_EVENTS_BUFFER as u32 + 5;
+        for i in 0..n {
+            audit.reject(rid(1), vec![], 0x1d00_ffff, i, None);
+        }
+        let mut seqs = Vec::new();
+        while seqs.len() < n as usize {
+            let m = recv(&mut rx).await;
+            match m["type"].as_str() {
+                Some("rejected") => seqs.push(m["seq"].as_u64().unwrap()),
+                Some("rejected_shares") => seqs.extend(
+                    m["shares"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s["seq"].as_u64().unwrap()),
+                ),
+                Some("shares") => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(seqs, (0..u64::from(n)).collect::<Vec<_>>());
+        drop(rx);
+        audit.reject(rid(1), vec![], 0x1d00_ffff, 0, None);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_finished_redemption_sends_everything_and_ends() {
         let (ledger, audit) = setup(1);
         for i in 0..(SHARES_PAGE_MAX as u32 + 2) {
@@ -395,7 +538,7 @@ mod tests {
         }
         ledger.credit_share(&rid(1), 1e9).unwrap();
         let (tx, mut rx) = mpsc::channel(64);
-        pump(ledger, audit, rid(1), 0, tx, fast()).await;
+        pump(ledger, audit, rid(1), q(0), tx, fast()).await;
         let a = recv(&mut rx).await;
         assert_eq!(a["shares"].as_array().unwrap().len(), SHARES_PAGE_MAX);
         assert_eq!(a["more"], true);
@@ -414,7 +557,14 @@ mod tests {
         // Room for the first page only: the pump blocks while the
         // broadcast buffer overflows behind it.
         let (tx, mut rx) = mpsc::channel(1);
-        let task = tokio::spawn(pump(ledger.clone(), audit.clone(), rid(1), 0, tx, fast()));
+        let task = tokio::spawn(pump(
+            ledger.clone(),
+            audit.clone(),
+            rid(1),
+            q(0),
+            tx,
+            fast(),
+        ));
         let first = recv(&mut rx).await;
         assert_eq!(first["leaf_count"], 0);
         let n = hashu_proxy::audit::SHARE_EVENTS_BUFFER as u32 + 10;
@@ -455,11 +605,18 @@ mod tests {
         // Gone before the first page.
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
-        pump(ledger.clone(), audit.clone(), rid(1), 0, tx, fast()).await;
+        pump(ledger.clone(), audit.clone(), rid(1), q(0), tx, fast()).await;
 
         // Gone while waiting for shares.
         let (tx, mut rx) = mpsc::channel(1);
-        let task = tokio::spawn(pump(ledger.clone(), audit.clone(), rid(1), 0, tx, fast()));
+        let task = tokio::spawn(pump(
+            ledger.clone(),
+            audit.clone(),
+            rid(1),
+            q(0),
+            tx,
+            fast(),
+        ));
         recv(&mut rx).await;
         drop(rx);
         tokio::time::timeout(Duration::from_secs(5), task)
@@ -469,7 +626,14 @@ mod tests {
 
         // Gone before a live share is sent.
         let (tx, mut rx) = mpsc::channel(1);
-        let task = tokio::spawn(pump(ledger.clone(), audit.clone(), rid(1), 0, tx, fast()));
+        let task = tokio::spawn(pump(
+            ledger.clone(),
+            audit.clone(),
+            rid(1),
+            q(0),
+            tx,
+            fast(),
+        ));
         recv(&mut rx).await;
         let closer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -489,7 +653,7 @@ mod tests {
         let ledger = Arc::new(RedemptionLedger::new());
         let audit = Arc::new(ShareAudit::new());
         let (tx, mut rx) = mpsc::channel(8);
-        pump(ledger, audit, rid(9), 0, tx, fast()).await;
+        pump(ledger, audit, rid(9), q(0), tx, fast()).await;
         let first = recv(&mut rx).await;
         assert!(first["state"].is_null());
         assert_eq!(recv(&mut rx).await["type"], "end");
