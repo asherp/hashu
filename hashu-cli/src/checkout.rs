@@ -19,6 +19,9 @@
 //! - `POST /checkout/api/redeem` `{ token, pool_url, worker_name, outputs?,
 //!   stop_hash? }`.
 //! - `GET  /checkout/api/redemption/{id}`: progress and delivered work.
+//! - `GET  /checkout/api/redemption/{id}/shares?from=n&limit=m`: the shares
+//!   mined for it so far (block headers, from the share audit tree) and the
+//!   tree's root, so the redeeming wallet can keep and check its own copy.
 //! - `POST /api/redeem` `{ pool_url, worker_name, amount_tih? }`: the same
 //!   redemption paid over HTTP 402 (Cashu NUT-24): no `X-Cashu` header
 //!   gets a `402` with a payment request, a `cashuB` TiH token in
@@ -58,6 +61,7 @@ use hashu_mint::capacity::{LiveView, MIN_PURCHASE_TIH};
 use hashu_mint::melt::{redemption_id_for, METHOD as HASHRATE};
 use hashu_mint::onchain::{OnchainPayments, METHOD as ONCHAIN};
 use hashu_mint::tether::{METHOD as USDT, USDC_METHOD as USDC};
+use hashu_proxy::audit::ShareAudit;
 use hashu_proxy::meter::HashrateMeter;
 use hashu_proxy::router::upstream_for_pool_url;
 use serde_json::{json, Value};
@@ -299,6 +303,9 @@ pub struct CheckoutState {
     pub epochs: Option<Arc<hashu_mint::epoch::Epochs>>,
     /// Redemption payment requests (NUT-18) waiting for TiH.
     pub(crate) redeem_requests: crate::redeem_request::RequestBook,
+    /// Every redemption's share tree, served to its wallet. Unset: the
+    /// shares route answers 404.
+    pub audit: Option<Arc<ShareAudit>>,
     checkouts: Mutex<HashMap<String, Arc<Mutex<Checkout>>>>,
 }
 
@@ -340,6 +347,7 @@ impl CheckoutState {
             onchain: None,
             epochs: None,
             redeem_requests: Default::default(),
+            audit: None,
             checkouts: Mutex::new(HashMap::new()),
         }
     }
@@ -370,6 +378,11 @@ impl CheckoutState {
 
     pub fn with_onchain(mut self, onchain: Option<OnchainPayments>) -> Self {
         self.onchain = onchain;
+        self
+    }
+
+    pub fn with_audit(mut self, audit: Arc<ShareAudit>) -> Self {
+        self.audit = Some(audit);
         self
     }
 
@@ -425,6 +438,10 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
         .route(
             "/checkout/api/redemption/{id}",
             get(redemption).layer(from_fn(allow_any_origin)),
+        )
+        .route(
+            "/checkout/api/redemption/{id}/shares",
+            get(shares).layer(from_fn(allow_any_origin)),
         )
         .route(
             "/checkout/api/redemption/{id}/{action}",
@@ -1584,6 +1601,77 @@ async fn redemption(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>)
     }
 }
 
+/// Most shares one `shares` call returns.
+pub const SHARES_PAGE_MAX: usize = 1000;
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct SharesQuery {
+    /// First share (by `seq`) to return.
+    pub from: u64,
+    /// At most this many; 0 or above [`SHARES_PAGE_MAX`] means the max.
+    pub limit: usize,
+}
+
+/// `GET /checkout/api/redemption/{id}/shares?from=n&limit=m`: the shares
+/// credited to a redemption from `from` on, in credit order, with the root
+/// and leaf count of its whole share tree at the same moment.
+///
+/// Each share is the 80-byte block header the rig hashed, the compact
+/// share target it was credited against, its ntime and seq: the leaf
+/// fields of [`hashu_core::share::ShareLeaf`]. Nothing names a pool or
+/// worker (the progress route already shows those to whoever has the id).
+/// A wallet that pages to `leaf_count` can rebuild `root` itself
+/// (RFC 6962 split, `SHA256(left || right)` inner nodes) and check every
+/// header meets its target. The mint keeps no balance for this: it is the
+/// share audit journal it already writes.
+async fn shares(
+    State(s): State<Arc<CheckoutState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<SharesQuery>,
+) -> Response {
+    let Some(rid) = parse_id(&id) else {
+        return err(StatusCode::BAD_REQUEST, "bad redemption id");
+    };
+    let Some(audit) = s.audit.as_ref() else {
+        return err(StatusCode::NOT_FOUND, "this mine keeps no share record");
+    };
+    if s.ledger.get(&rid).is_none() {
+        return err(StatusCode::NOT_FOUND, "unknown redemption");
+    }
+    let limit = match q.limit {
+        0 => SHARES_PAGE_MAX,
+        n => n.min(SHARES_PAGE_MAX),
+    };
+    let page = audit.page(&rid, q.from, limit);
+    let next = q.from.saturating_add(page.leaves.len() as u64);
+    let shares: Vec<Value> = page
+        .leaves
+        .iter()
+        .map(|l| {
+            json!({
+                "seq": l.seq,
+                "header": hex::encode(&l.preimage),
+                "target_bits": l.target_bits,
+                "ntime": l.ntime,
+            })
+        })
+        .collect();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": id,
+            "from": q.from,
+            "next": next,
+            "leaf_count": page.leaf_count,
+            "more": next < page.leaf_count,
+            "root": page.root.map(hex::encode),
+            "shares": shares,
+        })),
+    )
+        .into_response()
+}
+
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2321,6 +2409,99 @@ mod tests {
                 Ok(c) => c.unspent_tih,
                 Err(_) => 0,
             }
+        }
+
+        async fn get_shares(
+            s: &Arc<CheckoutState>,
+            id: &str,
+            q: SharesQuery,
+        ) -> (StatusCode, Value) {
+            let r = shares(
+                State(s.clone()),
+                Path(id.to_string()),
+                axum::extract::Query(q),
+            )
+            .await;
+            let (parts, body) = r.into_parts();
+            let bytes = axum::body::to_bytes(body, 1 << 22).await.unwrap();
+            (parts.status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        #[tokio::test]
+        async fn shares_page_through_the_redemptions_tree() {
+            use hashu_core::redemption::Redemption;
+            use hashu_core::share::{verify_inclusion, MerkleTree, ShareLeaf};
+            let rid = RedemptionId::from_bytes([7; 16]);
+            let id = rid.to_string();
+            let q = |from, limit| SharesQuery { from, limit };
+
+            // A mine that keeps no share record.
+            let bare = start().await;
+            let (code, v) = get_shares(&bare, &id, q(0, 0)).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "{v}");
+
+            let audit = Arc::new(ShareAudit::new());
+            let mut st = Arc::try_unwrap(start().await).ok().unwrap();
+            st = st.with_audit(audit.clone());
+            let s = Arc::new(st);
+            let (code, _) = get_shares(&s, "xyz", q(0, 0)).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            let (code, _) = get_shares(&s, &id, q(0, 0)).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "not in the ledger");
+
+            s.ledger
+                .open(Redemption::new(
+                    rid,
+                    8,
+                    "stratum+tcp://p:3333".into(),
+                    "w".into(),
+                ))
+                .unwrap();
+            let (code, v) = get_shares(&s, &id, q(0, 0)).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(v["leaf_count"], 0);
+            assert!(v["root"].is_null());
+            assert_eq!(v["more"], false);
+
+            for i in 0..(SHARES_PAGE_MAX as u32 + 5) {
+                audit.append(rid, vec![(i % 251) as u8; 80], 0x1d00_ffff, i);
+            }
+            // Paging: capped at the max, then the rest.
+            let (_, v) = get_shares(&s, &id, q(0, 5000)).await;
+            assert_eq!(v["shares"].as_array().unwrap().len(), SHARES_PAGE_MAX);
+            assert_eq!(v["more"], true);
+            assert_eq!(v["next"], SHARES_PAGE_MAX);
+            let (_, tail) = get_shares(&s, &id, q(SHARES_PAGE_MAX as u64, 0)).await;
+            assert_eq!(tail["shares"].as_array().unwrap().len(), 5);
+            assert_eq!(tail["more"], false);
+
+            // The wallet's rebuild of every leaf gives the served root.
+            let mut tree = MerkleTree::new();
+            for page in [&v, &tail] {
+                for sh in page["shares"].as_array().unwrap() {
+                    tree.push(&ShareLeaf {
+                        preimage: hex::decode(sh["header"].as_str().unwrap()).unwrap(),
+                        target_bits: sh["target_bits"].as_u64().unwrap() as u32,
+                        ntime: sh["ntime"].as_u64().unwrap() as u32,
+                        seq: sh["seq"].as_u64().unwrap(),
+                    });
+                }
+            }
+            let root = hex::encode(tree.root().unwrap());
+            assert_eq!(tail["root"], root);
+            assert_eq!(tail["leaf_count"], SHARES_PAGE_MAX + 5);
+            let p = audit.proof(&rid, 3).unwrap();
+            assert!(verify_inclusion(&p.leaf_hash, &p.proof, &p.root));
+
+            // A small explicit limit.
+            let (_, v) = get_shares(&s, &id, q(2, 3)).await;
+            let seqs: Vec<u64> = v["shares"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["seq"].as_u64().unwrap())
+                .collect();
+            assert_eq!(seqs, [2, 3, 4]);
         }
 
         #[tokio::test]

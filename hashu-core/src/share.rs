@@ -195,6 +195,40 @@ pub fn verify_inclusion(leaf_hash: &Hash, proof: &InclusionProof, expected_root:
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Shared test vector with the hashu.me wallet
+    /// (`src/js/__tests__/share-proofs.test.ts`): three leaves of the
+    /// genesis block header. The wallet rebuilds the same root.
+    #[test]
+    fn wallet_test_vector() {
+        let header = hex::decode(
+            "0100000000000000000000000000000000000000000000000000000000000000\
+             000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa\
+             4b1e5e4a29ab5f49ffff001d1dac2b7c",
+        )
+        .unwrap();
+        let mut tree = MerkleTree::new();
+        for seq in 0..3 {
+            let leaf = ShareLeaf {
+                preimage: header.clone(),
+                target_bits: 0x1d00_ffff,
+                ntime: 1_231_006_505,
+                seq,
+            };
+            if seq == 0 {
+                assert_eq!(
+                    hex::encode(leaf.leaf_hash()),
+                    "8d501e7dfa444aa3e9cad6eeb888461ae3667024c317fdbf142b109328bd4d4e"
+                );
+            }
+            tree.push(&leaf);
+        }
+        assert_eq!(
+            hex::encode(tree.root().unwrap()),
+            "07003fa6155047e8d0b6122668a54804d13589bebb2db4040d1e73609760ffc1"
+        );
+    }
 
     #[test]
     fn precomputed_leaves_count() {
@@ -204,7 +238,6 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!(t.leaf_at(1), Some(&[2; 32]));
     }
-    use super::*;
 
     fn mk_leaf(seq: u64) -> ShareLeaf {
         ShareLeaf {

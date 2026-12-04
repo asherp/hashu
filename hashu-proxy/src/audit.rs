@@ -54,6 +54,17 @@ pub struct LeafProof {
     pub proof: InclusionProof,
 }
 
+/// A run of one redemption's leaves, with the root and leaf count of the
+/// whole tree they were read from (one snapshot, so a wallet that has
+/// every leaf up to `leaf_count` can rebuild `root` exactly).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafPage {
+    pub root: Option<Hash>,
+    pub leaf_count: u64,
+    /// Leaves `from..from + leaves.len()`, in `seq` order.
+    pub leaves: Vec<ShareLeaf>,
+}
+
 /// One journaled leaf. `seq` is implied by line order per redemption.
 #[derive(Debug, Serialize, Deserialize)]
 struct LeafRecord {
@@ -222,6 +233,34 @@ impl ShareAudit {
             Entry::Evicted { .. } => {}
         }
         prove(&self.load(id)?)
+    }
+
+    /// Up to `limit` leaves of `id`'s tree from `from` on, plus the whole
+    /// tree's root and leaf count. A redemption with no shares (or one this
+    /// audit has never seen) answers an empty page with no root.
+    pub fn page(&self, id: &RedemptionId, from: u64, limit: usize) -> LeafPage {
+        let cut = |t: &RedemptionTree| {
+            let start = usize::try_from(from)
+                .unwrap_or(usize::MAX)
+                .min(t.leaves.len());
+            let end = start.saturating_add(limit).min(t.leaves.len());
+            LeafPage {
+                root: t.tree.root(),
+                leaf_count: t.leaves.len() as u64,
+                leaves: t.leaves[start..end].to_vec(),
+            }
+        };
+        let empty = LeafPage {
+            root: None,
+            leaf_count: 0,
+            leaves: Vec::new(),
+        };
+        match self.lock().get(id) {
+            Some(Entry::Live(t)) => return cut(t),
+            Some(Entry::Evicted { .. }) => {}
+            None => return empty,
+        }
+        self.load(id).as_ref().map(cut).unwrap_or(empty)
     }
 
     /// Rebuild an evicted redemption's tree from the journal (not cached).
@@ -412,6 +451,37 @@ mod tests {
         assert_eq!(a.live_ids(), vec![id(2)]);
         assert_eq!(a.head(&id(1)).root, root);
         assert_eq!(a.head(&id(1)).leaf_count, 3);
+    }
+
+    #[test]
+    fn pages_cover_the_tree_and_carry_its_root() {
+        let a = ShareAudit::new();
+        assert_eq!(a.page(&id(1), 0, 10).leaf_count, 0);
+        assert!(a.page(&id(1), 0, 10).root.is_none());
+        for i in 0..5u8 {
+            a.append(id(1), vec![i; 80], 0x1d00_ffff, u32::from(i));
+        }
+        let head = a.head(&id(1));
+        let p = a.page(&id(1), 0, 2);
+        assert_eq!((p.root, p.leaf_count), (head.root, 5));
+        assert_eq!(p.leaves.iter().map(|l| l.seq).collect::<Vec<_>>(), [0, 1]);
+        let p = a.page(&id(1), 3, 10);
+        assert_eq!(p.leaves.iter().map(|l| l.seq).collect::<Vec<_>>(), [3, 4]);
+        assert!(a.page(&id(1), 5, 10).leaves.is_empty());
+        assert!(a.page(&id(1), u64::MAX, 10).leaves.is_empty());
+    }
+
+    #[test]
+    fn evicted_pages_come_from_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-audit.jsonl");
+        let a = ShareAudit::persistent(&path).unwrap();
+        for i in 0..4u8 {
+            a.append(id(1), vec![i; 80], 0x1d00_ffff, u32::from(i));
+        }
+        let live = a.page(&id(1), 1, 2);
+        assert!(a.evict(&id(1)));
+        assert_eq!(a.page(&id(1), 1, 2), live);
     }
 
     #[test]

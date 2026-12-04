@@ -1417,7 +1417,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .with_stratum(stratum.clone())
         .with_rigs(rigs.clone())
         .with_onchain(onchain_rail.clone())
-        .with_epochs(epochs.clone()),
+        .with_epochs(epochs.clone())
+        .with_audit(audit.clone()),
     );
 
     let waitlist = if args.waitlist {
