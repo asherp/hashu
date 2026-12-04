@@ -25,13 +25,19 @@
 //!   payment and return the token, to rehearse a redemption on a live mint.
 //!   It counts as issued ecash (an obligation) like any other TiH.
 //! - `POST /api/test-redeem` `{ token, pool_url, worker_name }`: redeem it.
-//! - `POST /api/inbox/send-hashes` `{ "peer", "amount_tih", "note"? }`: mint
+//! - `POST /api/inbox/send-hashes` `{ "peer", "amount_tih", "note"?,
+//!   "epoch"? }`: mint
 //!   hashes the same way and send them to `peer` (npub or hex) in a NIP-17
 //!   direct message from the mint whose content is a NUT-18 payment payload
 //!   `{mint, unit, memo, proofs}`, the note as its memo. Cashu wallets that
 //!   take NUT-18 payments over Nostr (Cashu.me, hashu.me) receive it as an
 //!   incoming payment. If the message cannot be sent the hashes come back
-//!   as a `cashuB` token in the error so they are not lost.
+//!   as a `cashuB` token in the error so they are not lost. With epochs on,
+//!   `epoch` dates them to a future epoch within the horizon (#126): checked
+//!   against that epoch's capacity, owed in it rather than now, and signed
+//!   with its keyset, so wallets can spend them only once it starts (Hashu's
+//!   wallet can pass them on before). Left out, or the current epoch, sells
+//!   as before.
 //! - `GET /api/capacity`: rented hashrate, TiH it can still deliver, TiH
 //!   owed and TiH available to sell (see `hashu_mint::capacity`).
 //! - `GET /api/operator` also carries `heat`: the heat the hashrate turned
@@ -790,7 +796,7 @@ async fn test_mint(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response
     }
 }
 
-/// `POST /api/inbox/send-hashes` `{ peer, amount_tih, note? }`: mint hashes
+/// `POST /api/inbox/send-hashes` `{ peer, amount_tih, note?, epoch? }`: mint hashes
 /// like the test mint and send them to `peer` as a token in a direct
 /// message. The token is in the answer either way.
 async fn send_hashes(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
@@ -812,15 +818,26 @@ async fn send_hashes(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respon
     if note.chars().count() > 1000 {
         return bad("note longer than 1000 characters".into());
     }
+    let future = match future_epoch(&s, &v["epoch"]) {
+        Ok(f) => f,
+        Err(e) => return bad(e),
+    };
     // Relays are checked before minting, so nothing is minted to go nowhere.
     if rel.configured_relays().is_empty() {
         return bad("no Nostr relays configured (HASHU_NOSTR_RELAYS)".into());
     }
-    let (proofs, quote) = match checkout::operator_mint_proofs(&s.checkout, &s.mint, amount).await {
+    let minted = match &future {
+        Some((epochs, e)) => {
+            checkout::operator_mint_future_proofs(&s.checkout, &s.mint, epochs, *e, amount).await
+        }
+        None => checkout::operator_mint_proofs(&s.checkout, &s.mint, amount).await,
+    };
+    let (proofs, quote) = match minted {
         Ok(x) => x,
         Err((code, msg)) => return (code, Json(json!({ "error": msg }))).into_response(),
     };
-    let memo = hashes_memo(note, amount, &s.checkout.public_url);
+    let epoch = future.as_ref().map(|(_, e)| *e);
+    let memo = hashes_memo(note, amount, &s.checkout.public_url, epoch);
     // The token too: shown if the message cannot be sent.
     let token = match cdk::mint_url::MintUrl::from_str(&s.checkout.public_url) {
         Ok(u) => cdk::nuts::Token::new(
@@ -834,26 +851,70 @@ async fn send_hashes(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respon
     };
     let text = hashes_payload(&s.checkout.public_url, &memo, &proofs);
     match rel.send_reply(OPERATOR_MINT, &peer, &text).await {
-        Ok(m) => Json(json!({ "message": m, "token": token, "amount_tih": amount, "quote": quote }))
-            .into_response(),
+        Ok(m) => Json(json!({
+            "message": m,
+            "token": token,
+            "amount_tih": amount,
+            "epoch": epoch,
+            "quote": quote,
+        }))
+        .into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({
                 "error": format!("minted, but the message was not sent: {e}. The token is below: send it another way or redeem it."),
                 "token": token,
                 "amount_tih": amount,
+                "epoch": epoch,
             })),
         )
             .into_response(),
     }
 }
 
-/// The note sent with hashes: the operator's, or one naming the amount.
-fn hashes_memo(note: &str, amount_tih: u64, mint_url: &str) -> String {
-    if note.is_empty() {
-        format!("{} of hashes from {mint_url}", fmt_hashes(amount_tih))
-    } else {
-        note.to_string()
+/// The future epoch `epoch` (a send-hashes field) asks for, with the
+/// mine's epochs: `None` for the current epoch (absent, null or the
+/// current number), which sells as before.
+#[allow(clippy::type_complexity)]
+fn future_epoch(
+    s: &OperatorState,
+    epoch: &Value,
+) -> Result<Option<(Arc<hashu_mint::epoch::Epochs>, u64)>, String> {
+    if epoch.is_null() {
+        return Ok(None);
+    }
+    let e = epoch
+        .as_u64()
+        .ok_or("epoch must be a whole number, or left out for the current one")?;
+    let epochs = s
+        .checkout
+        .epochs
+        .clone()
+        .ok_or("this mine doesn't date hashes to epochs (HASHU_EPOCHS=true turns it on)")?;
+    let current = epochs
+        .clock()
+        .ok_or("the epoch clock has not read the chain yet")?
+        .current();
+    match e.cmp(&current) {
+        std::cmp::Ordering::Less => Err(format!("epoch {e} has ended")),
+        std::cmp::Ordering::Equal => Ok(None),
+        std::cmp::Ordering::Greater => Ok(Some((epochs, e))),
+    }
+}
+
+/// The note sent with hashes: the operator's, or one naming the amount
+/// (and the epoch, for hashes dated to one that hasn't started).
+fn hashes_memo(note: &str, amount_tih: u64, mint_url: &str, epoch: Option<u64>) -> String {
+    if !note.is_empty() {
+        return note.to_string();
+    }
+    let base = format!("{} of hashes from {mint_url}", fmt_hashes(amount_tih));
+    match epoch {
+        Some(e) => format!(
+            "{base}, dated to epoch {e} (from block {})",
+            fmt_thousands(hashu_core::epoch::start_height(e))
+        ),
+        None => base,
     }
 }
 
@@ -1551,10 +1612,14 @@ mod tests {
         assert_eq!(fmt_hashes(1536), "1.5 PiH (1,536 TiH)");
         assert_eq!(fmt_hashes(1 << 22), "4 EiH (4,194,304 TiH)");
         assert_eq!(
-            hashes_memo("", 1024, "https://mint.example"),
+            hashes_memo("", 1024, "https://mint.example", None),
             "1 PiH (1,024 TiH) of hashes from https://mint.example"
         );
-        assert_eq!(hashes_memo("Thanks!", 1, "u"), "Thanks!");
+        assert_eq!(
+            hashes_memo("", 12, "https://mint.example", Some(461)),
+            "12 TiH of hashes from https://mint.example, dated to epoch 461 (from block 929,376)"
+        );
+        assert_eq!(hashes_memo("Thanks!", 1, "u", Some(461)), "Thanks!");
         let proof: cdk::nuts::Proof = serde_json::from_value(json!({
             "amount": 1024,
             "id": "00ad268c4d1f5826",

@@ -398,34 +398,22 @@ async fn sign(
     }
 }
 
-/// `POST /v1/hashu/epochs/{epoch}/mint/quote/{method}`.
-async fn future_quote(
-    State(c): State<Ctx>,
-    Path((epoch, method)): Path<(u64, String)>,
-    Json(payload): Json<Value>,
-) -> Response {
+/// Open a mint quote for a future epoch over rail `method` (`payload` as
+/// `POST /v1/mint/quote/{method}` takes it), skipping the live-stock check:
+/// the epoch's own capacity is checked by the caller. Its id, payment
+/// deadline (unix s) and the rail's answer.
+pub(crate) async fn new_future_quote(
+    mint: &Mint,
+    method: &str,
+    payload: Value,
+) -> Result<(String, u64, Value), String> {
     use cdk::nuts::{MintQuoteBolt11Request, MintQuoteBolt11Response, MintQuoteCustomRequest};
-    let amount = payload["amount"].as_u64().unwrap_or(0);
-    if amount == 0 {
-        return error(StatusCode::BAD_REQUEST, "amount (TiH) is required");
-    }
-    if !payload["pubkey"].is_null() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "future-epoch quotes can't be locked to a key (NUT-20)",
-        );
-    }
-    // Refuse before billing anyone; checked again when reserved.
-    if let Err(e) = c.epochs.reserve_check(epoch, amount) {
-        return error(StatusCode::CONFLICT, e);
-    }
-    let created = FUTURE_EPOCH_QUOTE
+    FUTURE_EPOCH_QUOTE
         .scope((), async {
             if method == "bolt11" {
-                let req: MintQuoteBolt11Request = serde_json::from_value(payload.clone())
+                let req: MintQuoteBolt11Request = serde_json::from_value(payload)
                     .map_err(|e| format!("bad bolt11 quote request: {e}"))?;
-                let q = c
-                    .mint
+                let q = mint
                     .get_mint_quote(req.into())
                     .await
                     .map_err(|e| e.to_string())?;
@@ -437,12 +425,11 @@ async fn future_quote(
                     serde_json::to_value(r).unwrap_or_default(),
                 ))
             } else {
-                let req: MintQuoteCustomRequest = serde_json::from_value(payload.clone())
+                let req: MintQuoteCustomRequest = serde_json::from_value(payload)
                     .map_err(|e| format!("bad {method} quote request: {e}"))?;
-                let q = c
-                    .mint
+                let q = mint
                     .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                        method: method.clone(),
+                        method: method.to_string(),
                         request: req,
                     })
                     .await
@@ -457,7 +444,30 @@ async fn future_quote(
                 }
             }
         })
-        .await;
+        .await
+}
+
+/// `POST /v1/hashu/epochs/{epoch}/mint/quote/{method}`.
+async fn future_quote(
+    State(c): State<Ctx>,
+    Path((epoch, method)): Path<(u64, String)>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let amount = payload["amount"].as_u64().unwrap_or(0);
+    if amount == 0 {
+        return error(StatusCode::BAD_REQUEST, "amount (TiH) is required");
+    }
+    if !payload["pubkey"].is_null() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "future-epoch quotes can't be locked to a key (NUT-20)",
+        );
+    }
+    // Refuse before billing anyone; checked again when reserved.
+    if let Err(e) = c.epochs.reserve_check(epoch, amount) {
+        return error(StatusCode::CONFLICT, e);
+    }
+    let created = new_future_quote(&c.mint, &method, payload).await;
     let (id, expiry, body) = match created {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
@@ -480,65 +490,71 @@ async fn future_mint(
     Path(quote): Path<String>,
     Json(body): Json<SignBody>,
 ) -> Response {
-    use cdk::nuts::MintQuoteState;
     let Some(p) = c.epochs.purchase(&quote) else {
         return error(
             StatusCode::NOT_FOUND,
             "no future-epoch purchase with that quote",
         );
     };
-    let Ok(qid) = quote.parse::<cdk::mint::QuoteId>() else {
-        return error(StatusCode::BAD_REQUEST, "bad quote id");
-    };
-    let total: u64 = body.outputs.iter().map(|o| u64::from(o.amount)).sum();
-    let db = c.mint.localstore();
-    let result: Result<Vec<cdk::nuts::BlindSignature>, (StatusCode, String)> = async {
-        let internal =
-            |e: cdk::cdk_database::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        let mut tx = db.begin_transaction().await.map_err(internal)?;
-        let mut q = tx
-            .get_mint_quote(&qid)
-            .await
-            .map_err(internal)?
-            .ok_or((StatusCode::NOT_FOUND, "unknown quote".to_string()))?;
-        match q.state() {
-            MintQuoteState::Unpaid => {
-                return Err((StatusCode::CONFLICT, "the quote is not paid yet".into()))
-            }
-            MintQuoteState::Issued => {
-                // A retry: the same outputs get their signatures back.
-                return c
-                    .epochs
-                    .sign_purchase(&quote, &body.outputs, true)
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e));
-            }
-            MintQuoteState::Paid => {}
-        }
-        let mintable = q.amount_mintable().value();
-        if total != mintable || total != p.dated.amount_tih {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("outputs add up to {total} TiH; the quote is for {mintable} TiH"),
-            ));
-        }
-        let sigs = c
-            .epochs
-            .sign_purchase(&quote, &body.outputs, false)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        q.add_issuance(cdk::Amount::new(total, tih_unit()))
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        tx.update_mint_quote(&mut q).await.map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
-        Ok(sigs)
-    }
-    .await;
-    match result {
+    match issue_purchase(&c.epochs, &c.mint, &quote, &p, &body.outputs).await {
         Ok(sigs) => {
-            tracing::info!(quote = %quote, epoch = p.dated.epoch, amount_tih = total, "future epoch issued");
+            tracing::info!(quote = %quote, epoch = p.dated.epoch, amount_tih = p.dated.amount_tih, "future epoch issued");
             Json(json!({ "signatures": sigs })).into_response()
         }
         Err((status, e)) => error(status, e),
     }
+}
+
+/// Issue paid future-epoch quote `quote` (purchase `p`): sign `outputs`
+/// with the epoch's key and mark the quote issued in cdk's database. A
+/// retry with the same outputs gets the same signatures.
+pub(crate) async fn issue_purchase(
+    epochs: &Epochs,
+    mint: &Mint,
+    quote: &str,
+    p: &hashu_mint::epoch::Purchase,
+    outputs: &[BlindedMessage],
+) -> Result<Vec<cdk::nuts::BlindSignature>, (StatusCode, String)> {
+    use cdk::nuts::MintQuoteState;
+    let qid = quote
+        .parse::<cdk::mint::QuoteId>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "bad quote id".to_string()))?;
+    let total: u64 = outputs.iter().map(|o| u64::from(o.amount)).sum();
+    let db = mint.localstore();
+    let internal = |e: cdk::cdk_database::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut tx = db.begin_transaction().await.map_err(internal)?;
+    let mut q = tx
+        .get_mint_quote(&qid)
+        .await
+        .map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "unknown quote".to_string()))?;
+    match q.state() {
+        MintQuoteState::Unpaid => {
+            return Err((StatusCode::CONFLICT, "the quote is not paid yet".into()))
+        }
+        MintQuoteState::Issued => {
+            // A retry: the same outputs get their signatures back.
+            return epochs
+                .sign_purchase(quote, outputs, true)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e));
+        }
+        MintQuoteState::Paid => {}
+    }
+    let mintable = q.amount_mintable().value();
+    if total != mintable || total != p.dated.amount_tih {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("outputs add up to {total} TiH; the quote is for {mintable} TiH"),
+        ));
+    }
+    let sigs = epochs
+        .sign_purchase(quote, outputs, false)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    q.add_issuance(cdk::Amount::new(total, tih_unit()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.update_mint_quote(&mut q).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(sigs)
 }
 
 /// NUT-00 error code for vouchers dated to an epoch that hasn't started.

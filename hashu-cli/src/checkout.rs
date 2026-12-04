@@ -1548,22 +1548,7 @@ pub(crate) async fn operator_mint_proofs(
     }
     let (quote_id, _) = quote.map_err(|e| bad_gw(format!("mint refused the quote: {e}")))?;
 
-    let lookup = mint
-        .mint_quotes()
-        .await
-        .map_err(|e| bad_gw(e.to_string()))?
-        .into_iter()
-        .find(|q| q.id.to_string() == quote_id)
-        .map(|q| q.request_lookup_id)
-        .ok_or_else(|| bad_gw("quote not found in the mint".into()))?;
-    let payment_id = format!("operator-test-{}", hex::encode(rand::random::<[u8; 8]>()));
-    mint.pay_mint_quote_for_request_id(cdk::cdk_payment::WaitPaymentResponse {
-        payment_identifier: lookup,
-        payment_amount: cdk::Amount::new(amount_tih, hashu_mint::payment::tih_unit()),
-        payment_id: payment_id.clone(),
-    })
-    .await
-    .map_err(|e| bad_gw(format!("marking the quote paid failed: {e}")))?;
+    let payment_id = mark_operator_paid(mint, &quote_id, amount_tih).await?;
 
     let proofs = if method == "bolt11" {
         wallet
@@ -1587,6 +1572,122 @@ pub(crate) async fn operator_mint_proofs(
         quote = %quote_id,
         %payment_id,
         "operator minted test TiH without payment"
+    );
+    Ok((proofs, quote_id))
+}
+
+/// Mark mint quote `quote_id` paid from inside the mint, as an operator
+/// test payment (an `operator-test-` payment id). The payment id.
+async fn mark_operator_paid(
+    mint: &cdk::mint::Mint,
+    quote_id: &str,
+    amount_tih: u64,
+) -> Result<String, (StatusCode, String)> {
+    let bad_gw = |e: String| (StatusCode::BAD_GATEWAY, e);
+    let lookup = mint
+        .mint_quotes()
+        .await
+        .map_err(|e| bad_gw(e.to_string()))?
+        .into_iter()
+        .find(|q| q.id.to_string() == quote_id)
+        .map(|q| q.request_lookup_id)
+        .ok_or_else(|| bad_gw("quote not found in the mint".into()))?;
+    let payment_id = format!("operator-test-{}", hex::encode(rand::random::<[u8; 8]>()));
+    mint.pay_mint_quote_for_request_id(cdk::cdk_payment::WaitPaymentResponse {
+        payment_identifier: lookup,
+        payment_amount: cdk::Amount::new(amount_tih, hashu_mint::payment::tih_unit()),
+        payment_id: payment_id.clone(),
+    })
+    .await
+    .map_err(|e| bad_gw(format!("marking the quote paid failed: {e}")))?;
+
+    Ok(payment_id)
+}
+
+/// Like [`operator_mint_proofs`], dated to future epoch `epoch` (#126):
+/// checked against that epoch's capacity instead of the live stock,
+/// reserved there like a future-epoch purchase (so it is owed in that
+/// epoch, not now) and signed with the epoch's key. The proofs carry that
+/// epoch's keyset: wallets can't spend them until it starts, except in a
+/// swap that stays inside the epoch (Hashu's wallet).
+pub(crate) async fn operator_mint_future_proofs(
+    s: &CheckoutState,
+    mint: &cdk::mint::Mint,
+    epochs: &hashu_mint::epoch::Epochs,
+    epoch: u64,
+    amount_tih: u64,
+) -> Result<(cdk::nuts::Proofs, String), (StatusCode, String)> {
+    use cdk::nuts::PreMintSecrets;
+    let bad_gw = |e: String| (StatusCode::BAD_GATEWAY, e);
+    let Some(method) = s.methods.first().cloned() else {
+        return Err((
+            StatusCode::CONFLICT,
+            "no payment rail is enabled, so there is no quote to mark paid".into(),
+        ));
+    };
+    epochs
+        .reserve_check(epoch, amount_tih)
+        .map_err(|e| (StatusCode::CONFLICT, e))?;
+    let keyset = epochs.keys_for(epoch).ok_or((
+        StatusCode::CONFLICT,
+        "epochs are not anchored yet".to_string(),
+    ))?;
+    let paused = s.controls.issuance_paused();
+    if paused {
+        s.controls.set_issuance_paused(false);
+    }
+    let quote = crate::epochs::new_future_quote(
+        mint,
+        &method,
+        json!({ "amount": amount_tih, "unit": "tih" }),
+    )
+    .await;
+    if paused {
+        s.controls.set_issuance_paused(true);
+    }
+    let (quote_id, expiry, _) =
+        quote.map_err(|e| bad_gw(format!("mint refused the quote: {e}")))?;
+    let purchase = epochs
+        .reserve_purchase(&quote_id, epoch, amount_tih, expiry)
+        .map_err(|e| (StatusCode::CONFLICT, e))?;
+    let issued = async {
+        let payment_id = mark_operator_paid(mint, &quote_id, amount_tih).await?;
+        let amounts: Vec<u64> = keyset.keys.iter().map(|(a, _)| u64::from(*a)).collect();
+        let premint = PreMintSecrets::random(
+            keyset.id,
+            Amount::from(amount_tih),
+            &fewest_proofs(amount_tih),
+            &(0u64, amounts).into(),
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let sigs = crate::epochs::issue_purchase(
+            epochs,
+            mint,
+            &quote_id,
+            &purchase,
+            &premint.blinded_messages(),
+        )
+        .await?;
+        let proofs =
+            cdk::dhke::construct_proofs(sigs, premint.rs(), premint.secrets(), &keyset.keys)
+                .map_err(|e| bad_gw(format!("minting failed: {e}")))?;
+        Ok::<_, (StatusCode, String)>((proofs, payment_id))
+    }
+    .await;
+    let (proofs, payment_id) = match issued {
+        Ok(v) => v,
+        Err(e) => {
+            // Nothing was handed out: free the epoch's room again.
+            epochs.drop_purchase(&quote_id);
+            return Err(e);
+        }
+    };
+    tracing::warn!(
+        amount_tih,
+        epoch,
+        quote = %quote_id,
+        %payment_id,
+        "operator minted future-epoch TiH without payment"
     );
     Ok((proofs, quote_id))
 }
