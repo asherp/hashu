@@ -150,7 +150,7 @@ pub async fn run(
     let mut first = true;
     loop {
         // Wake on a new reading, and at least every minute so a rotation
-        // that waited for open redemptions is retried.
+        // that failed is retried.
         if !first {
             let _ = tokio::time::timeout(TICK, clock.changed()).await;
         }
@@ -163,17 +163,8 @@ pub async fn run(
             continue;
         };
         on_tick(now);
-        let open_redemption = match mint.melt_quotes().await {
-            Ok(q) => q
-                .iter()
-                .any(|q| q.unit == tih_unit() && q.state == MeltQuoteState::Pending),
-            Err(e) => {
-                tracing::warn!(error = %e, "epochs: could not read melt quotes");
-                true
-            }
-        };
         prune_purchases(&epochs, &mint).await;
-        match epochs.sync(&mint, keys.as_ref(), !open_redemption).await {
+        match epochs.sync(&mint, keys.as_ref()).await {
             Ok(r) if !r.is_empty() => on_rotate(),
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "epochs: keyset sync failed"),

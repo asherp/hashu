@@ -1972,6 +1972,7 @@ dependencies = [
  "bs58 0.5.1",
  "cdk",
  "cdk-fake-wallet",
+ "cdk-signatory",
  "cdk-sqlite",
  "futures",
  "hashu-core",

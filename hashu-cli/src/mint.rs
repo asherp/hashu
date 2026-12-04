@@ -1319,11 +1319,17 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         );
     }
 
+    // With epochs on, the signatory also signs the change of redemptions
+    // that outlive their epoch (the keyset rotates on schedule).
     let mint = Arc::new(
-        builder
-            .build_with_seed(db.clone(), &seed)
-            .await
-            .context("build mint")?,
+        match &epochs {
+            Some(e) => {
+                let units = [(tih_unit(), (0, DENOMS.to_vec()))].into_iter().collect();
+                hashu_mint::epoch::build_mint(builder, db.clone(), &seed, units, e.clone()).await
+            }
+            None => builder.build_with_seed(db.clone(), &seed).await,
+        }
+        .context("build mint")?,
     );
     refresh_stored_mint_info(&mint, info).await?;
     mint.start().await.context("start mint")?;

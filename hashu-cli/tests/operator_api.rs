@@ -177,7 +177,7 @@ async fn start_full(
             carried_tih: 0.0,
             horizon_hours: 168.0 + 3.0 * 336.0,
         }));
-        e.sync(&mint, keys.as_ref(), true).await.unwrap();
+        e.sync(&mint, keys.as_ref()).await.unwrap();
         Some(e)
     } else {
         None
@@ -908,10 +908,7 @@ async fn send_hashes_dated_to_a_future_epoch() {
         .await
         .is_err());
     epochs.set_clock(EpochClock::new(11 * 2016 + 5));
-    epochs
-        .sync(&api.mint, api.keys.as_ref(), true)
-        .await
-        .unwrap();
+    epochs.sync(&api.mint, api.keys.as_ref()).await.unwrap();
     let got = wallet().await.receive(&encoded, opts).await.unwrap();
     assert_eq!(u64::from(got), 1536);
 }
