@@ -269,7 +269,7 @@ function showRate(i) {
   const d = i.delivery || {};
   if (d.hashrate_hs == null) { $('s-rate').innerHTML = '<small>not reported</small>'; return; }
   const r = fmtRate(d.hashrate_hs);
-  const avg = d.hashrate_source === 'operator_rigs' ? `live, ${Math.round((d.window_s || 120) / 60)} min average` : `accepted work, last ${Math.round((d.window_s || 300) / 60)} min`;
+  const avg = d.hashrate_source === 'operator_rigs' ? `live, ${Math.round((d.window_s || 300) / 60)} min average` : `accepted work, last ${Math.round((d.window_s || 300) / 60)} min`;
   const rented = i.rented_ths > 0 ? `<div class="sub">${fmt(i.rented_ths, 1)} TH/s of it rented</div>` : '';
   const n = d.open_redemptions || 0;
   const queue = d.hashrate_hs > 0

@@ -116,9 +116,10 @@ pub const TARGET_RUN: Duration = Duration::from_secs(60);
 /// small order is not left waiting behind big ones forever.
 pub const STARVE_AFTER: Duration = Duration::from_secs(120);
 
-/// Time constant of the per-connection hashrate EWMA. Long enough to
-/// smooth share noise, short enough to notice a rig going offline.
-pub const RIG_RATE_TAU: Duration = Duration::from_secs(120);
+/// Time constant of the per-connection hashrate EWMA: the mine's reported
+/// hashrate is a 5 minute average. Long enough to smooth share noise on
+/// small rigs, short enough to notice a rig going offline.
+pub const RIG_RATE_TAU: Duration = Duration::from_secs(300);
 
 /// Accepted shares a connection needs before its hashrate is trusted.
 pub const MIN_RATE_SHARES: u32 = 4;
