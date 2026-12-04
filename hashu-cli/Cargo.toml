@@ -45,7 +45,7 @@ uuid = { version = "1", features = ["v4"] }
 cdk-sqlite = "0.16"
 # Operator dashboard telemetry in the ops database (src/telemetry.rs).
 tokio-postgres = "0.7"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 futures = "0.3"
 cdk-fake-wallet = "0.16"
@@ -66,3 +66,4 @@ base64 = "0.22"
 tempfile = { workspace = true }
 reqwest = { workspace = true }
 wiremock = "0.6"
+tokio-tungstenite = "0.29"

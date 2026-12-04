@@ -76,9 +76,15 @@ async fn fake_pool(listener: TcpListener) {
             return;
         }
         let id = request_id(&line);
-        w.write_all(format!("{{\"id\":{id},\"result\":true,\"error\":null}}\n").as_bytes())
-            .await
-            .unwrap();
+        // Nonce 000000ff is refused, like a pool's low-difficulty share.
+        let answer = if line.contains("000000ff") {
+            format!(
+                "{{\"id\":{id},\"result\":null,\"error\":[23,\"Low difficulty share\",null]}}\n"
+            )
+        } else {
+            format!("{{\"id\":{id},\"result\":true,\"error\":null}}\n")
+        };
+        w.write_all(answer.as_bytes()).await.unwrap();
     }
 }
 
@@ -146,6 +152,21 @@ async fn accepted_shares_fill_bound_redemption() {
     assert_eq!(r.accumulated_hashes, 500_000 * HASHES_PER_DIFF_ONE);
     assert!(completions.try_recv().is_err());
 
+    // Refused by the pool: journaled for the wallet, never credited.
+    submit(&mut w, 6, "000000ff").await;
+    assert!(read_line(&mut br).await.contains("Low difficulty"));
+    assert_eq!(
+        ledger.get(&rid).unwrap().accumulated_hashes,
+        500_000 * HASHES_PER_DIFF_ONE
+    );
+    let rejected = crediter_audit.rejected_page(&rid, 0, 10);
+    assert_eq!(rejected.count, 1);
+    assert_eq!(rejected.shares[0].header.len(), 80);
+    assert_eq!(
+        rejected.shares[0].reason.as_deref(),
+        Some("Low difficulty share")
+    );
+
     submit(&mut w, 5, "00000003").await;
     assert!(read_line(&mut br).await.contains("\"result\":true"));
     let r = ledger.get(&rid).unwrap();
@@ -163,6 +184,12 @@ async fn accepted_shares_fill_bound_redemption() {
     let audit = crediter_audit;
     let head = audit.head(&rid);
     assert_eq!(head.leaf_count, 2);
+    let page = audit.page(&rid, 0, 10);
+    assert_eq!(
+        page.info[0].filled_hashes,
+        Some(500_000 * HASHES_PER_DIFF_ONE)
+    );
+    assert!(page.info[1].credited_ms.is_some());
     let root = head.root.unwrap();
     for i in 0..2 {
         let p = audit.proof(&rid, i).unwrap();

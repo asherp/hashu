@@ -22,6 +22,11 @@
 //! - `GET  /checkout/api/redemption/{id}/shares?from=n&limit=m`: the shares
 //!   mined for it so far (block headers, from the share audit tree) and the
 //!   tree's root, so the redeeming wallet can keep and check its own copy.
+//! - `GET  /checkout/api/redemption/{id}/shares/rejected?from=n&limit=m`:
+//!   shares the pool refused for it, with the pool's reason (never
+//!   credited).
+//! - `GET  /checkout/api/redemption/{id}/shares/ws?from=n&rejected_from=m`:
+//!   both pushed over a WebSocket as they happen ([`crate::share_stream`]).
 //! - `POST /api/redeem` `{ pool_url, worker_name, amount_tih? }`: the same
 //!   redemption paid over HTTP 402 (Cashu NUT-24): no `X-Cashu` header
 //!   gets a `402` with a payment request, a `cashuB` TiH token in
@@ -306,6 +311,8 @@ pub struct CheckoutState {
     /// Every redemption's share tree, served to its wallet. Unset: the
     /// shares route answers 404.
     pub audit: Option<Arc<ShareAudit>>,
+    /// Open share streams (see [`crate::share_stream`]), capped.
+    pub(crate) share_streams: Arc<tokio::sync::Semaphore>,
     checkouts: Mutex<HashMap<String, Arc<Mutex<Checkout>>>>,
 }
 
@@ -348,6 +355,9 @@ impl CheckoutState {
             epochs: None,
             redeem_requests: Default::default(),
             audit: None,
+            share_streams: Arc::new(tokio::sync::Semaphore::new(
+                crate::share_stream::MAX_SHARE_STREAMS,
+            )),
             checkouts: Mutex::new(HashMap::new()),
         }
     }
@@ -442,6 +452,14 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
         .route(
             "/checkout/api/redemption/{id}/shares",
             get(shares).layer(from_fn(allow_any_origin)),
+        )
+        .route(
+            "/checkout/api/redemption/{id}/shares/rejected",
+            get(rejected_shares).layer(from_fn(allow_any_origin)),
+        )
+        .route(
+            "/checkout/api/redemption/{id}/shares/ws",
+            get(crate::share_stream::shares_ws),
         )
         .route(
             "/checkout/api/redemption/{id}/{action}",
@@ -1749,14 +1767,8 @@ async fn shares(
     let shares: Vec<Value> = page
         .leaves
         .iter()
-        .map(|l| {
-            json!({
-                "seq": l.seq,
-                "header": hex::encode(&l.preimage),
-                "target_bits": l.target_bits,
-                "ntime": l.ntime,
-            })
-        })
+        .zip(&page.info)
+        .map(|(l, i)| share_json(l, i))
         .collect();
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -1768,6 +1780,73 @@ async fn shares(
             "more": next < page.leaf_count,
             "root": page.root.map(hex::encode),
             "shares": shares,
+        })),
+    )
+        .into_response()
+}
+
+/// One credited share as the shares routes send it: the leaf fields, when
+/// it was credited and the redemption's delivered TiH right after it (both
+/// null for shares journaled before the mine recorded them).
+pub(crate) fn share_json(
+    l: &hashu_core::share::ShareLeaf,
+    i: &hashu_proxy::audit::LeafInfo,
+) -> Value {
+    json!({
+        "seq": l.seq,
+        "header": hex::encode(&l.preimage),
+        "target_bits": l.target_bits,
+        "ntime": l.ntime,
+        "credited_ms": i.credited_ms,
+        "filled_tih": i.filled_hashes.map(|h| h as f64 / HASHES_PER_TIH as f64),
+    })
+}
+
+/// One rejected share as the routes send it.
+pub(crate) fn rejected_json(r: &hashu_proxy::audit::RejectedShare) -> Value {
+    json!({
+        "seq": r.seq,
+        "header": (!r.header.is_empty()).then(|| hex::encode(&r.header)),
+        "target_bits": r.target_bits,
+        "ntime": r.ntime,
+        "at_ms": r.at_ms,
+        "reason": r.reason,
+    })
+}
+
+/// `GET /checkout/api/redemption/{id}/shares/rejected?from=n&limit=m`: the
+/// shares the pool refused for a redemption, in the order they came, with
+/// the pool's reason. They were never credited and are in no tree; the
+/// header is null when the proxy no longer knew the share's job.
+async fn rejected_shares(
+    State(s): State<Arc<CheckoutState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<SharesQuery>,
+) -> Response {
+    let Some(rid) = parse_id(&id) else {
+        return err(StatusCode::BAD_REQUEST, "bad redemption id");
+    };
+    let Some(audit) = s.audit.as_ref() else {
+        return err(StatusCode::NOT_FOUND, "this mine keeps no share record");
+    };
+    if s.ledger.get(&rid).is_none() {
+        return err(StatusCode::NOT_FOUND, "unknown redemption");
+    }
+    let limit = match q.limit {
+        0 => SHARES_PAGE_MAX,
+        n => n.min(SHARES_PAGE_MAX),
+    };
+    let page = audit.rejected_page(&rid, q.from, limit);
+    let next = q.from.saturating_add(page.shares.len() as u64);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": id,
+            "from": q.from,
+            "next": next,
+            "count": page.count,
+            "more": next < page.count,
+            "shares": page.shares.iter().map(rejected_json).collect::<Vec<_>>(),
         })),
     )
         .into_response()
@@ -2167,7 +2246,7 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
     }))
 }
 
-fn parse_id(s: &str) -> Option<RedemptionId> {
+pub(crate) fn parse_id(s: &str) -> Option<RedemptionId> {
     let bytes = hex::decode(s).ok()?;
     let arr: [u8; 16] = bytes.try_into().ok()?;
     Some(RedemptionId::from_bytes(arr))
@@ -2545,6 +2624,184 @@ mod tests {
             let (parts, body) = r.into_parts();
             let bytes = axum::body::to_bytes(body, 1 << 22).await.unwrap();
             (parts.status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        #[tokio::test]
+        async fn shares_stream_over_a_websocket() {
+            use futures::{SinkExt, StreamExt};
+            use hashu_core::redemption::Redemption;
+            use tokio_tungstenite::tungstenite::Message as WsMsg;
+            let rid = RedemptionId::from_bytes([8; 16]);
+            let id = rid.to_string();
+            let serve = |s: Arc<CheckoutState>| async move {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = l.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(l, router(s)).await });
+                addr
+            };
+            let status = |addr: std::net::SocketAddr, id: &str| {
+                let url = format!("ws://{addr}/checkout/api/redemption/{id}/shares/ws");
+                async move {
+                    match tokio_tungstenite::connect_async(url).await {
+                        Ok(_) => 101,
+                        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => r.status().as_u16(),
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            };
+
+            // A mine that keeps no share record.
+            let bare = serve(start().await).await;
+            assert_eq!(status(bare, &id).await, 404);
+
+            let audit = Arc::new(ShareAudit::new());
+            let st = Arc::try_unwrap(start().await)
+                .ok()
+                .unwrap()
+                .with_audit(audit.clone());
+            let s = Arc::new(st);
+            let addr = serve(s.clone()).await;
+            assert_eq!(status(addr, "xyz").await, 400);
+            assert_eq!(status(addr, &id).await, 404, "not in the ledger");
+            s.ledger
+                .open(Redemption::new(
+                    rid,
+                    8,
+                    "stratum+tcp://p:3333".into(),
+                    "w".into(),
+                ))
+                .unwrap();
+            // A plain GET is not an upgrade.
+            let plain = reqwest::get(format!(
+                "http://{addr}/checkout/api/redemption/{id}/shares/ws"
+            ))
+            .await
+            .unwrap();
+            assert!(plain.status().is_client_error());
+
+            audit.append(rid, vec![1; 80], 0x1d00_ffff, 1);
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/checkout/api/redemption/{id}/shares/ws?from=0"
+            ))
+            .await
+            .unwrap();
+            async fn next<S>(ws: &mut S) -> Value
+            where
+                S: futures::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>>
+                    + Unpin,
+            {
+                loop {
+                    match ws.next().await.unwrap().unwrap() {
+                        WsMsg::Text(t) => return serde_json::from_str::<Value>(&t).unwrap(),
+                        WsMsg::Close(_) => return Value::Null,
+                        _ => {}
+                    }
+                }
+            }
+            let page = next(&mut ws).await;
+            assert_eq!(page["type"], "shares");
+            assert_eq!(page["leaf_count"], 1);
+            audit.append(rid, vec![2; 80], 0x1d00_ffff, 2);
+            let share = next(&mut ws).await;
+            assert_eq!(
+                (share["type"].as_str(), share["seq"].as_u64()),
+                (Some("share"), Some(1))
+            );
+
+            // Full: the next one is turned away until a stream closes.
+            let permits = s
+                .share_streams
+                .clone()
+                .acquire_many_owned(s.share_streams.available_permits() as u32)
+                .await
+                .unwrap();
+            assert_eq!(status(addr, &id).await, 503);
+            drop(permits);
+
+            // The wallet's messages are ignored; its close ends the stream.
+            ws.send(WsMsg::Text("hello".into())).await.unwrap();
+            audit.append(rid, vec![3; 80], 0x1d00_ffff, 3);
+            assert_eq!(next(&mut ws).await["seq"], 2);
+            let before = s.share_streams.available_permits();
+            ws.close(None).await.unwrap();
+            for _ in 0..100 {
+                if s.share_streams.available_permits() > before {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(s.share_streams.available_permits(), before + 1);
+        }
+
+        #[tokio::test]
+        async fn rejected_shares_and_credit_times_are_served() {
+            use hashu_core::redemption::Redemption;
+            let rid = RedemptionId::from_bytes([9; 16]);
+            let id = rid.to_string();
+            let call = |s: Arc<CheckoutState>, id: String, from: u64, limit: usize| async move {
+                let r = rejected_shares(
+                    State(s),
+                    Path(id),
+                    axum::extract::Query(SharesQuery { from, limit }),
+                )
+                .await;
+                let (parts, body) = r.into_parts();
+                let bytes = axum::body::to_bytes(body, 1 << 22).await.unwrap();
+                (
+                    parts.status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap(),
+                )
+            };
+            let bare = start().await;
+            assert_eq!(call(bare, id.clone(), 0, 0).await.0, StatusCode::NOT_FOUND);
+            let audit = Arc::new(ShareAudit::new());
+            let s = Arc::new(
+                Arc::try_unwrap(start().await)
+                    .ok()
+                    .unwrap()
+                    .with_audit(audit.clone()),
+            );
+            assert_eq!(
+                call(s.clone(), "x".into(), 0, 0).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(s.clone(), id.clone(), 0, 0).await.0,
+                StatusCode::NOT_FOUND
+            );
+            s.ledger
+                .open(Redemption::new(
+                    rid,
+                    8,
+                    "stratum+tcp://p:3333".into(),
+                    "w".into(),
+                ))
+                .unwrap();
+            audit.reject(rid, vec![5; 80], 0x1d00_ffff, 1, Some("stale".into()));
+            audit.reject(rid, vec![], 0x1d00_ffff, 2, None);
+            let (code, v) = call(s.clone(), id.clone(), 0, 0).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(v["count"], 2);
+            assert_eq!(v["more"], false);
+            assert_eq!(v["shares"][0]["reason"], "stale");
+            assert_eq!(v["shares"][0]["header"], hex::encode([5u8; 80]));
+            assert!(v["shares"][1]["header"].is_null());
+            assert!(v["shares"][1]["at_ms"].as_u64().unwrap() > 0);
+            let (_, v) = call(s.clone(), id.clone(), 1, 5000).await;
+            assert_eq!(
+                (v["next"].as_u64(), v["shares"].as_array().unwrap().len()),
+                (Some(2), 1)
+            );
+            let (_, v) = call(s.clone(), id.clone(), 0, 1).await;
+            assert_eq!(v["more"], true);
+
+            // Credited shares carry their time and the total after them.
+            audit.append_credited(rid, vec![1; 80], 0x1d00_ffff, 1, Some(HASHES_PER_TIH * 3));
+            audit.append(rid, vec![2; 80], 0x1d00_ffff, 2);
+            let (_, v) = get_shares(&s, &id, SharesQuery { from: 0, limit: 0 }).await;
+            assert_eq!(v["shares"][0]["filled_tih"], 3.0);
+            assert!(v["shares"][0]["credited_ms"].as_u64().unwrap() > 0);
+            assert!(v["shares"][1]["filled_tih"].is_null());
         }
 
         #[tokio::test]

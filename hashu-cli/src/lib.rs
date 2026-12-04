@@ -30,6 +30,7 @@ pub mod planner;
 pub mod proxy;
 pub mod redeem_request;
 pub mod reliability;
+pub mod share_stream;
 pub mod stratum_addr;
 pub mod supplier;
 pub mod supply;

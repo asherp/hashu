@@ -76,9 +76,30 @@ pub enum SessionEvent {
         job: Box<JobTemplate>,
         extranonce1: Vec<u8>,
     },
+    /// The pool refused a submit. `job` and `extranonce1` are there when
+    /// the proxy still knows them (then the header can be rebuilt);
+    /// `reason` is the pool's error message.
     SubmitRejected {
         id: i64,
+        submit: PendingSubmit,
+        job: Option<Box<JobTemplate>>,
+        extranonce1: Option<Vec<u8>>,
+        reason: Option<String>,
     },
+}
+
+/// A pool's error as text: `[code, "message", ...]` (stratum v1), a string,
+/// or anything else as JSON. `None` for a missing or null error.
+pub fn reject_reason(e: Option<&Value>) -> Option<String> {
+    match e? {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => match a.get(1) {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => Some(Value::Array(a.clone()).to_string()),
+        },
+        other => Some(other.to_string()),
+    }
 }
 
 impl SessionState {
@@ -148,7 +169,13 @@ impl SessionState {
         };
         let accepted = matches!(v.get("result").and_then(|r| r.as_bool()), Some(true));
         if !accepted {
-            return SessionEvent::SubmitRejected { id };
+            return SessionEvent::SubmitRejected {
+                id,
+                job: self.jobs.get(&pending.job_id).cloned().map(Box::new),
+                extranonce1: self.extranonce1.clone(),
+                submit: pending,
+                reason: reject_reason(v.get("error")),
+            };
         }
 
         let job = match self.jobs.get(&pending.job_id) {
@@ -520,10 +547,48 @@ mod tests {
         let submit = r#"{"id":7,"method":"mining.submit","params":["w","J1","11223344","60000000","deadbeef"]}"#;
         s.ingest(submit, Direction::M2P);
         let resp = r#"{"id":7,"result":false,"error":[23,"Invalid","trace"]}"#;
-        assert!(matches!(
-            s.ingest(resp, Direction::P2M),
-            SessionEvent::SubmitRejected { id: 7 }
-        ));
+        match s.ingest(resp, Direction::P2M) {
+            SessionEvent::SubmitRejected {
+                id,
+                submit,
+                job,
+                extranonce1,
+                reason,
+            } => {
+                assert_eq!(id, 7);
+                assert_eq!(submit.nonce, 0xdead_beef);
+                assert_eq!(job.unwrap().job_id, "J1");
+                assert!(extranonce1.is_some());
+                assert_eq!(reason.as_deref(), Some("Invalid"));
+            }
+            other => panic!("expected SubmitRejected, got {other:?}"),
+        }
+        // A rejected submit for a job the proxy never saw.
+        let submit = r#"{"id":8,"method":"mining.submit","params":["w","JX","11223344","60000000","deadbeef"]}"#;
+        s.ingest(submit, Direction::M2P);
+        match s.ingest(r#"{"id":8,"result":null,"error":"stale"}"#, Direction::P2M) {
+            SessionEvent::SubmitRejected { job, reason, .. } => {
+                assert!(job.is_none());
+                assert_eq!(reason.as_deref(), Some("stale"));
+            }
+            other => panic!("expected SubmitRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reject_reasons_read_as_text() {
+        use serde_json::json;
+        assert_eq!(reject_reason(None), None);
+        assert_eq!(reject_reason(Some(&json!(null))), None);
+        assert_eq!(
+            reject_reason(Some(&json!([21, "Job not found"]))).as_deref(),
+            Some("Job not found")
+        );
+        assert_eq!(reject_reason(Some(&json!([21]))).as_deref(), Some("[21]"));
+        assert_eq!(
+            reject_reason(Some(&json!({"code": 1}))).as_deref(),
+            Some(r#"{"code":1}"#)
+        );
     }
 
     #[test]

@@ -190,8 +190,13 @@ impl ShareCrediter {
                     .unwrap_or_default();
                 r.record(&mint, now, difficulty, &evidence.preimage);
             }
-            self.audit
-                .append(*id, evidence.preimage, evidence.target_bits, evidence.ntime);
+            self.audit.append_credited(
+                *id,
+                evidence.preimage,
+                evidence.target_bits,
+                evidence.ntime,
+                Some(outcome.accumulated_hashes),
+            );
             if outcome.newly_completed {
                 // No more leaves will come: free its tree (it stays in the
                 // journal).
