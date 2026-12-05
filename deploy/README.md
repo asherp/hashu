@@ -43,6 +43,66 @@ phoenixd never gets a host port. Hashu talks to it with phoenixd's
 **limited-access** password, which can create invoices and read payments
 but cannot send, so even a compromised mint cannot spend the wallet.
 
+## Quick start
+
+On a fresh Ubuntu or Debian server (2 GB RAM is enough) whose ports 22,
+80, 443 and 3335 are open, with an A record for your mine's domain
+pointing at it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/asherp/hashu/main/deploy/install.sh | sudo bash -s -- --auto-update
+```
+
+[`install.sh`](install.sh) installs Docker if needed, clones the code to
+`/opt/hashu`, asks for the two settings only you can choose (the mine's
+domain and the pool your rigs mine to when idle), generates the phoenixd,
+database and operator passwords into `deploy/.env` (mode 600), pulls the
+published images and starts the stack. It prints the operator password
+once: store it. Then back up the two seeds (step 4 below). An existing
+`.env` is kept, so running it again only updates and restarts.
+
+Without a terminal (cloud-init, scripts) it takes the answers from the
+environment and stops naming any that is missing: `HASHU_DOMAIN`,
+`HASHU_UPSTREAM`, optionally `OPERATOR_PASSWORD`, `HASHU_MINT_NAME`,
+`HASHU_MINT_CONTACT`. [`cloud-init.yaml`](cloud-init.yaml) is a template
+to paste as a new server's user data, so it comes up running.
+
+Everything optional (payment rails, pricing, your rigs' secret,
+suppliers, terms) is a line in `deploy/.env`, listed below; after an
+edit, `docker compose up -d` applies it.
+
+### Updates
+
+[`deploy.sh`](deploy.sh) deploys new images safely:
+
+```bash
+/opt/hashu/deploy/deploy.sh --git      # --dry-run shows what would change
+```
+
+It pulls the code and images and restarts only the services whose image or
+compose definition changed. When the change touches more than the wallet
+(caddy), it first waits for open redemptions to finish (`--wait`, default
+an hour; then it exits 75 and changes nothing, or `--force` deploys anyway:
+redemptions resume after a restart). When the mint image changed, it stops
+`hashu` and archives its data volume (mint seed, cdk database, redemption
+journal) to `deploy/backups/` before the new version can migrate the
+database, keeping the newest 10. Miners stay connected on the relay.
+
+`install.sh --auto-update` runs it every 15 minutes from a systemd timer
+(`systemctl list-timers hashu-deploy.timer`, logs in
+`journalctl -u hashu-deploy`), never during a redemption. To deploy from
+GitHub right after your own images build instead, set the secrets listed
+in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) in
+your fork; keep the timer too, so a deploy put off by a redemption still
+happens.
+
+To pin a build, set `HASHU_IMAGE_TAG=sha-<commit>` in `.env`. To restore a
+backup: `docker compose stop hashu`, then
+`docker run --rm -v hashu_hashu_data:/data -v /opt/hashu/deploy/backups:/b alpine:3 sh -c 'find /data -mindepth 1 -delete && tar xzf /b/<archive> -C /data'`,
+then `docker compose up -d hashu`.
+
+The sections from "Configuration" on cover the same steps by hand.
+
 ## Configuration
 
 Copy [`.env.example`](.env.example) to `.env`. Five variables are
@@ -542,8 +602,9 @@ docker compose logs -f hashu            # mint + proxy
 docker compose logs -f relay            # miners' connections (resumes across deploys)
 docker compose logs -f phoenixd
 docker compose restart hashu            # open redemptions resume after the restart
-# deploy a new version: CI-published images (after the `images` workflow is green)
-git pull && docker compose pull && docker compose up -d
+# deploy a new version: CI-published images (after the `images` workflow is green),
+# waiting for open redemptions and backing up the mint first (see "Updates")
+./deploy.sh --git
 # or build from this checkout
 git pull && docker compose up -d --build
 ```

@@ -32,3 +32,7 @@ mint-secret*
 
 # Node
 node_modules/
+
+# deploy/deploy.sh: mint data backups (hold the mint seed) and its lock
+deploy/backups/
+deploy/.deploy.lock

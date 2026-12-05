@@ -351,8 +351,16 @@ hashu mint run \
   Per-pool redemption guides (OCEAN, Braiins, ViaBTC, F2Pool, solo pools,
   Testnet4) are in [docs/redeem/](docs/redeem/README.md).
 
-To run it live on an internet-facing machine (Docker Compose with
-phoenixd and Caddy for TLS), see [deploy/README.md](deploy/README.md).
+To run your own mine on an internet-facing server (Docker Compose with
+phoenixd and Caddy for TLS), one command on a fresh Ubuntu/Debian box
+installs Docker, asks for your domain and pool, generates the passwords
+and starts it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/asherp/hashu/main/deploy/install.sh | sudo bash -s -- --auto-update
+```
+
+See [deploy/README.md](deploy/README.md) for the details and every setting.
 
 Rehearse the whole loop without money or hardware:
 
