@@ -42,7 +42,7 @@ pub async fn run_with(
     tracing::info!(bind = %cfg.bind, upstream = %cfg.upstream, "stratum proxy listening");
 
     loop {
-        let (sock, peer) = listener.accept().await.context("accept")?;
+        let (sock, peer) = accept_retrying(|| listener.accept(), ACCEPT_PAUSE).await;
         metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
         let upstream = cfg.upstream.clone();
         let metrics = metrics.clone();
@@ -97,7 +97,7 @@ pub async fn run_routed_on(
     let _abort_on_exit = AbortOnDrop(reconciler);
 
     loop {
-        let (sock, peer) = listener.accept().await.context("accept")?;
+        let (sock, peer) = accept_retrying(|| listener.accept(), ACCEPT_PAUSE).await;
         metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
         let router = router.clone();
         let metrics = metrics.clone();
@@ -110,6 +110,33 @@ pub async fn run_routed_on(
                 Err(e) => tracing::warn!(%peer, %conn, error = %e, "connection ended with error"),
             }
         });
+    }
+}
+
+/// How long the accept loop waits after a failed accept before trying
+/// again.
+pub const ACCEPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Accept the next connection, riding out failures. A failed accept is
+/// either about one connection (it was reset before we took it) or about
+/// the process (out of file descriptors, `EMFILE`, when every miner holds
+/// two sockets). Neither should stop the proxy, and before this the whole
+/// mine exited on the first one (found by loadtest/: about 10,000 miners
+/// against a 20,000-descriptor limit). Waiting `pause` lets connections
+/// close and descriptors free up instead of spinning.
+pub async fn accept_retrying<T, F, Fut>(mut accept: F, pause: std::time::Duration) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(v) => return v,
+            Err(e) => {
+                tracing::warn!(error = %e, "stratum accept failed; retrying");
+                tokio::time::sleep(pause).await;
+            }
+        }
     }
 }
 
@@ -132,6 +159,28 @@ pub fn strip_stratum_prefix(s: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    /// Failed accepts are waited out, not returned.
+    #[tokio::test]
+    async fn accept_retrying_rides_out_failures() {
+        let mut calls = 0;
+        let got = super::accept_retrying(
+            || {
+                calls += 1;
+                let n = calls;
+                async move {
+                    if n < 3 {
+                        Err(std::io::Error::from_raw_os_error(24))
+                    } else {
+                        Ok(n)
+                    }
+                }
+            },
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(got, 3);
+    }
+
     use super::*;
 
     #[test]

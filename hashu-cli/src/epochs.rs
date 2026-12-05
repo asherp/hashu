@@ -824,6 +824,12 @@ pub async fn list_future_keysets(
         return next.run(req).await;
     }
     let path = req.uri().path().to_string();
+    if path != "/v1/keysets" && !path.starts_with("/v1/keys/") {
+        // Every other GET passes straight through: this layer wraps the
+        // whole mine, and deriving the future keysets on each request made
+        // them the mine's main CPU cost (see loadtest/RESULTS.md).
+        return next.run(req).await;
+    }
     let future: Vec<_> = epochs
         .future_epochs()
         .filter_map(|e| epochs.keyset_for(e))
