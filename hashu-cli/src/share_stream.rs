@@ -26,6 +26,15 @@
 //! Each kind is sent in its own `seq` order with no gaps. Nothing names a
 //! pool or worker. Anything the wallet sends is ignored. The mine pings
 //! every [`PING_EVERY`] and holds at most [`MAX_SHARE_STREAMS`] streams.
+//!
+//! Memory: a stream reads its next page only once the socket has taken
+//! everything queued before it, pages hold at most [`STREAM_PAGE_MAX`]
+//! shares, and messages wait as compact JSON text. So a stream holds one
+//! page and [`STREAM_BUFFER`] small messages at most, however long the
+//! redemption's backlog and however slowly the wallet reads. (Building every page up front, as
+//! `serde_json::Value`s in a 64-message channel, kept about 1 KB per share
+//! per watcher: 250 wallets opening at `from=0` on a 2,000-share
+//! redemption took ~500 MB.)
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,10 +49,17 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
-use crate::checkout::{rejected_json, share_json, CheckoutState, SHARES_PAGE_MAX};
+use crate::checkout::{rejected_json, share_json, CheckoutState};
 
 /// Most share streams the mine holds open at once.
 pub const MAX_SHARE_STREAMS: usize = 256;
+/// Most shares in one `shares` or `rejected_shares` page of a stream
+/// (the HTTP route's pages can be larger).
+pub const STREAM_PAGE_MAX: usize = 100;
+/// Messages a stream queues ahead of its socket. Live `share` messages
+/// (a few hundred bytes each) use them all; a page waits for the queue to
+/// empty, so a stream holds one page at most.
+pub const STREAM_BUFFER: usize = 64;
 /// How often the mine pings an open stream.
 pub const PING_EVERY: Duration = Duration::from_secs(20);
 /// How often a quiet stream checks whether its redemption has ended.
@@ -131,7 +147,7 @@ pub async fn serve(
     from: StreamQuery,
     timing: Timing,
 ) {
-    let (tx, mut rx) = mpsc::channel::<Value>(64);
+    let (tx, mut rx) = mpsc::channel::<String>(STREAM_BUFFER);
     let pump = tokio::spawn(pump(ledger, audit, rid, from, tx, timing));
     let mut ping = tokio::time::interval(timing.ping_every);
     ping.tick().await;
@@ -139,7 +155,7 @@ pub async fn serve(
         tokio::select! {
             m = rx.recv() => match m {
                 Some(v) => {
-                    if socket.send(Message::Text(v.to_string().into())).await.is_err() {
+                    if socket.send(Message::Text(v.into())).await.is_err() {
                         break;
                     }
                 }
@@ -171,15 +187,23 @@ struct Stream<'a> {
     ledger: &'a RedemptionLedger,
     audit: &'a ShareAudit,
     rid: RedemptionId,
-    out: &'a mpsc::Sender<Value>,
+    out: &'a mpsc::Sender<String>,
     /// Next credited and rejected `seq` to send.
     next: u64,
     rnext: u64,
 }
 
-impl Stream<'_> {
+impl<'a> Stream<'a> {
     async fn send(&self, v: Value) -> bool {
-        self.out.send(v).await.is_ok()
+        self.out.send(v.to_string()).await.is_ok()
+    }
+
+    /// Room for a page: waits until the socket has taken everything
+    /// queued, so the stream never holds more than one page (and the page
+    /// waits as share records, before it is turned into JSON).
+    async fn slot(&self) -> Option<mpsc::Permit<'a, String>> {
+        let mut all = self.out.reserve_many(self.out.max_capacity()).await.ok()?;
+        all.next()
     }
 
     /// Sends every share from where it is that the mine holds now, in
@@ -188,10 +212,13 @@ impl Stream<'_> {
     async fn catch_up(&mut self, always: bool) -> bool {
         let mut first = always;
         loop {
-            let page = self.audit.page(&self.rid, self.next, SHARES_PAGE_MAX);
+            let page = self.audit.page(&self.rid, self.next, STREAM_PAGE_MAX);
             if page.leaves.is_empty() && !first {
                 break;
             }
+            let Some(slot) = self.slot().await else {
+                return false;
+            };
             first = false;
             let from = self.next;
             self.next += page.leaves.len() as u64;
@@ -209,9 +236,7 @@ impl Stream<'_> {
                 "amount_tih": r.as_ref().map(|r| r.amount_tih),
                 "state": r.as_ref().map(|r| r.state.as_str()),
             });
-            if !self.send(msg).await {
-                return false;
-            }
+            slot.send(msg.to_string());
             if page.leaves.is_empty() || self.next >= page.leaf_count {
                 break;
             }
@@ -219,10 +244,13 @@ impl Stream<'_> {
         loop {
             let page = self
                 .audit
-                .rejected_page(&self.rid, self.rnext, SHARES_PAGE_MAX);
+                .rejected_page(&self.rid, self.rnext, STREAM_PAGE_MAX);
             if page.shares.is_empty() {
                 return true;
             }
+            let Some(slot) = self.slot().await else {
+                return false;
+            };
             let from = self.rnext;
             self.rnext += page.shares.len() as u64;
             let msg = json!({
@@ -232,9 +260,7 @@ impl Stream<'_> {
                 "count": page.count,
                 "shares": page.shares.iter().map(rejected_json).collect::<Vec<_>>(),
             });
-            if !self.send(msg).await {
-                return false;
-            }
+            slot.send(msg.to_string());
         }
     }
 }
@@ -246,7 +272,7 @@ pub async fn pump(
     audit: Arc<ShareAudit>,
     rid: RedemptionId,
     from: StreamQuery,
-    out: mpsc::Sender<Value>,
+    out: mpsc::Sender<String>,
     timing: Timing,
 ) {
     // Subscribe before reading the tree, so nothing falls between.
@@ -272,7 +298,7 @@ pub async fn pump(
             }
             let head = audit.head(&rid);
             let r = ledger.get(&rid);
-            let _ = out
+            let _ = st
                 .send(json!({
                     "type": "end",
                     "leaf_count": head.leaf_count,
@@ -363,11 +389,96 @@ mod tests {
         (ledger, Arc::new(ShareAudit::new()))
     }
 
-    async fn recv(rx: &mut mpsc::Receiver<Value>) -> Value {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    async fn recv(rx: &mut mpsc::Receiver<String>) -> Value {
+        let text = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("a message")
-            .expect("stream open")
+            .expect("stream open");
+        serde_json::from_str(&text).expect("JSON text")
+    }
+
+    /// The load test's leak: every stream built its whole backlog at once.
+    /// Now a stream holds one page ahead of its socket, however long the
+    /// backlog, and the pages still join up with no gaps.
+    #[tokio::test]
+    async fn a_long_backlog_is_built_one_page_at_a_time() {
+        let (ledger, audit) = setup(8);
+        let n = STREAM_PAGE_MAX * 20 + 7;
+        for i in 0..n as u32 {
+            audit.append(rid(1), vec![(i % 200) as u8; 80], 0x1d00_ffff, i);
+        }
+        let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+        let task = tokio::spawn(pump(
+            ledger.clone(),
+            audit.clone(),
+            rid(1),
+            q(0),
+            tx,
+            fast(),
+        ));
+        // A wallet that doesn't read: the stream waits with one page ready.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rx.len(), 1, "one page queued, the rest unread");
+        assert!(!task.is_finished());
+
+        let mut next = 0;
+        while next < n {
+            let page = recv(&mut rx).await;
+            assert_eq!(page["type"], "shares");
+            assert_eq!(page["from"], next);
+            let shares = page["shares"].as_array().unwrap();
+            assert!(!shares.is_empty() && shares.len() <= STREAM_PAGE_MAX);
+            assert!(rx.len() <= 1, "never more than one page ahead");
+            next += shares.len();
+            assert_eq!(page["more"], next < n);
+        }
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wallet_gone_between_pages_stops_the_backlog() {
+        let (ledger, audit) = setup(8);
+        for i in 0..(STREAM_PAGE_MAX * 3) as u32 {
+            audit.append(rid(1), vec![1; 80], 0x1d00_ffff, i);
+        }
+        for i in 0..(STREAM_PAGE_MAX * 3) as u32 {
+            audit.reject(rid(1), vec![], 0x1d00_ffff, i, None);
+        }
+        // Gone after the first credited page.
+        let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+        let task = tokio::spawn(pump(
+            ledger.clone(),
+            audit.clone(),
+            rid(1),
+            q(0),
+            tx,
+            fast(),
+        ));
+        assert_eq!(recv(&mut rx).await["type"], "shares");
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Gone after the first rejected page.
+        let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+        let from = StreamQuery {
+            from: (STREAM_PAGE_MAX * 3) as u64,
+            rejected_from: 0,
+        };
+        let task = tokio::spawn(pump(ledger, audit, rid(1), from, tx, fast()));
+        assert_eq!(recv(&mut rx).await["type"], "shares");
+        assert_eq!(recv(&mut rx).await["type"], "rejected_shares");
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -533,22 +644,23 @@ mod tests {
     #[tokio::test]
     async fn a_finished_redemption_sends_everything_and_ends() {
         let (ledger, audit) = setup(1);
-        for i in 0..(SHARES_PAGE_MAX as u32 + 2) {
+        for i in 0..(STREAM_PAGE_MAX as u32 + 2) {
             audit.append(rid(1), vec![(i % 200) as u8; 80], 0x1d00_ffff, i);
         }
         ledger.credit_share(&rid(1), 1e9).unwrap();
-        let (tx, mut rx) = mpsc::channel(64);
-        pump(ledger, audit, rid(1), q(0), tx, fast()).await;
+        let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+        let task = tokio::spawn(pump(ledger, audit, rid(1), q(0), tx, fast()));
         let a = recv(&mut rx).await;
-        assert_eq!(a["shares"].as_array().unwrap().len(), SHARES_PAGE_MAX);
+        assert_eq!(a["shares"].as_array().unwrap().len(), STREAM_PAGE_MAX);
         assert_eq!(a["more"], true);
         let b = recv(&mut rx).await;
-        assert_eq!(b["from"], SHARES_PAGE_MAX);
+        assert_eq!(b["from"], STREAM_PAGE_MAX);
         assert_eq!(b["shares"].as_array().unwrap().len(), 2);
         let end = recv(&mut rx).await;
         assert_eq!(end["type"], "end");
-        assert_eq!(end["leaf_count"], SHARES_PAGE_MAX + 2);
+        assert_eq!(end["leaf_count"], STREAM_PAGE_MAX + 2);
         assert!(rx.recv().await.is_none());
+        task.await.unwrap();
     }
 
     #[tokio::test]

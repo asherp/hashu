@@ -17,7 +17,7 @@ runs; nothing is estimated unless it says so.
 | Swap + checkstate | 238 swaps/s + 238 checkstates/s, 0 errors, mine CPU 30% | the load generator (three JS threads), not the mine |
 | Proxy, miners each sending 1 share/s | 8,000 miners, 7,995 shares/s, p99 4.4 ms, mine CPU 44%, 277 MB | open-file limit: each miner holds 2 descriptors; at 20,000 the mine **exited** (fixed here) |
 | Redemptions | 200 at once to one pool with 400 rigs: all filled, melt quote p99 1.3 s, mine CPU 46% | none hit; fill time (~57 s) is the router's one-minute pacing |
-| Share stream (WebSocket) | 256 watchers, 14,077 messages/s, p99 175 ms | the 256-stream cap (503 above it, by design); **memory kept after watchers leave** (see below) |
+| Share stream (WebSocket) | 256 watchers, 14,077 messages/s, p99 175 ms | the 256-stream cap (503 above it, by design); memory grew with watchers × backlog (fixed since, see below) |
 | NUT-18 redeem requests | 17.9 paid requests/s at 64 payers, 0 errors | none hit (pay p99 1.2 s at 64) |
 
 ## What broke
@@ -47,21 +47,30 @@ runs; nothing is estimated unless it says so.
    cat /proc/1/limits`): it sets how many miners the droplet can hold, at
    two descriptors per miner.
 
-3. **Share-stream memory is not given back** (not fixed). Each share
-   message sent to a watching wallet leaves about 1 KB in the mine after
-   the wallet disconnects:
+3. **Share-stream memory grew with every watcher** (fixed in a follow-up
+   PR). Each stage below opens 250 wallets at `from=0` on one redemption
+   with 50 rigs, for 10 s:
 
-   | Run (1 CPU) | messages per stage | peak RSS after each stage |
-   |---|---|---|
-   | 6 × 250 watchers, 50 rigs | ~137,500 | 79, 204, 323, 313, 617, 746 MB |
-   | 4 × 250 watchers, 50 rigs, `MALLOC_ARENA_MAX=1` | ~137,500 | 79, 204, 338, 451 MB |
-   | 3 × 250 watchers, 5 rigs | 12,750 | 68, 80, 92 MB |
-   | 6 × 1 watcher, 50 rigs | ~550 | 34–38 MB, flat |
+   | Build (1 CPU) | peak RSS per stage | mine CPU per stage | credited → received p50 |
+   |---|---|---|---|
+   | before | 82, 219, 324, 467, 562, 674 MB | 9, 12, 16, 19, 20, 23% | 28–40 ms |
+   | after | 77, 94, 94, 94, 94, 97 MB | 9, 13, 15, 17, 20, 24% | 22–39 ms |
 
-   It grows with messages sent, not shares mined or streams opened, and
-   limiting glibc arenas doesn't change it, so it looks like a real
-   retention rather than allocator slack. Sockets and tasks do close
-   (open files fall back). Needs a heap profile (heaptrack) to find.
+   It was not a leak but a peak: a heap profile (heaptrack) put 169 MB of
+   a 282 MB peak in `serde_json` maps built in the share stream. Each new
+   stream built its whole backlog at once (pages of 1,000 shares as
+   `serde_json::Value`, about 1 KB a share, into a 64-message queue), so
+   250 wallets opening together held 250 copies of a backlog that grew
+   by ~550 shares a stage. glibc then kept the freed pages, so RSS stayed
+   up. Now a stream reads its next page (100 shares) only once its socket
+   has taken everything queued, and queues compact JSON text, so a stream
+   holds one page at most.
+
+   Smaller pages first cost twice the CPU: every page read rehashed the
+   redemption's whole Merkle tree for the root (`MerkleTree::root` was
+   O(shares), under the audit lock). The tree now keeps the roots of its
+   perfect subtrees as shares are appended, so the root costs O(log n);
+   the HTTP shares route and proofs gain the same.
 
 4. **Thousands of miners connecting in the same instant** (a mine restart):
    at 4,000 at once, 130 (3%) were closed during the handshake with
