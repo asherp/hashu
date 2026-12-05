@@ -63,7 +63,7 @@ use super::header::{build_block_header, SubmitFields};
 use super::observe::{observe_line, Direction, PendingSubmits};
 use super::replay::{force_clean, JobGate, PoolLine};
 use super::session::{SessionEvent, SessionState};
-use super::startdiff::{password_with_difficulty, WorkRate};
+use super::startdiff::{floor_set_difficulty, password_with_difficulty, WorkRate};
 use crate::credit::{ConnectionId, CreditContext, ShareEvidence};
 use crate::router::{Route, Router, Signal, SwitchMode, REJECT_LIMIT};
 use crate::upstream::{dial, dial_reach, PoolStream};
@@ -323,6 +323,8 @@ struct MinerFacts {
     authorize_answered: bool,
     extranonce_subscribed: bool,
     suggest_difficulty: Option<Value>,
+    /// Lowest difficulty to hand the miner (`mindiff=` in its password).
+    min_difficulty: Option<f64>,
     /// Extranonce the miner is working with.
     downstream: Option<Extranonce>,
     /// Extranonce a Stratum relay asked to keep (see [`RESUME_METHOD`]).
@@ -805,6 +807,11 @@ impl Conn {
             return Ok(());
         }
         for l in lines {
+            let floored = self
+                .miner
+                .min_difficulty
+                .and_then(|f| floor_set_difficulty(l, f));
+            let l = floored.as_deref().unwrap_or(l);
             self.mw.write_all(l.as_bytes()).await?;
         }
         self.mw.flush().await
@@ -855,6 +862,11 @@ impl Conn {
                     }
                     router.identify(self.ctx.conn, p);
                 }
+                m.min_difficulty = params
+                    .as_ref()
+                    .and_then(|p| p.get(1))
+                    .and_then(Value::as_str)
+                    .and_then(crate::home::min_difficulty);
                 m.authorize_params = params;
                 m.authorize_id = id;
             }
@@ -918,6 +930,13 @@ impl Conn {
             let ok = v.as_ref().and_then(|v| v.get("result")) == Some(&Value::Bool(true));
             if !ok {
                 self.report_pool_failed("authorize refused");
+            } else if let Some(f) = self.miner.min_difficulty {
+                // Ask the pool to start at the miner's floor, so it
+                // credits shares at what they are worth sooner. Sent
+                // after the authorize result: ckpool ignores it before.
+                let l =
+                    json!({"id": ID_SUGGEST, "method": "mining.suggest_difficulty", "params": [f]});
+                self.cur.send(&format!("{l}\n")).await?;
             }
         }
 
@@ -1137,7 +1156,12 @@ impl Conn {
         // Start the new pool near the miner's measured difficulty (see
         // [`super::startdiff`]); without an estimate yet, pass on the
         // miner's own suggestion.
-        let start = self.work.start_difficulty(Instant::now());
+        let measured = self.work.start_difficulty(Instant::now());
+        let floor = m.min_difficulty.map(|f| f.ceil() as u64);
+        let start = match (measured, floor) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let suggest = start
             .map(|d| json!([d]))
             .or_else(|| m.suggest_difficulty.clone());
