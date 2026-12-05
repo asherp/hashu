@@ -285,3 +285,23 @@ jobs:
           name: nut-conformance
           path: conformance/conformance.xml
           if-no-files-found: ignore
+
+  # The operator scripts (deploy/install.sh, deploy/deploy.sh): shellcheck,
+  # then their tests against a fake docker (no daemon needed).
+  deploy-scripts:
+    name: deploy scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck deploy/*.sh deploy/tests/*.sh
+      - name: Tests
+        run: deploy/tests/run.sh
+      - name: Compose file renders with the example settings
+        run: |
+          cp deploy/.env.example /tmp/ci.env
+          for kv in HASHU_DOMAIN=mint.example.com HASHU_UPSTREAM=stratum+tcp://pool.example.com:3333 \
+                    PHOENIXD_PASSWORD=a PHOENIXD_LIMITED_PASSWORD=b OPS_DB_PASSWORD=c; do
+            sed -i "s|^${kv%%=*}=.*|$kv|" /tmp/ci.env
+          done
+          docker compose -f deploy/docker-compose.yml --env-file /tmp/ci.env config --quiet

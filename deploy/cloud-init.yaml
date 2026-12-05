@@ -1,0 +1,22 @@
+#cloud-config
+# Paste as "user data" when creating a server (DigitalOcean: Advanced
+# options > Add initialization scripts; most clouds have the same field)
+# to have it install and start a Hashu mine on first boot. Fill in the
+# values first. Ubuntu 24.04, 2 GB RAM is enough.
+#
+# Progress: ssh in and run `tail -f /var/log/hashu-install.log`. The
+# generated operator password is printed at the end of that log (and only
+# there): store it, then `shred -u /var/log/hashu-install.log`.
+#
+# Point the domain's A record at the server first (or use
+# <ip-with-dashes>.sslip.io), and open ports 22, 80, 443 and 3335.
+runcmd:
+  - >-
+    curl -fsSL https://raw.githubusercontent.com/asherp/hashu/main/deploy/install.sh
+    | HASHU_NONINTERACTIVE=1
+    HASHU_DOMAIN=mint.example.com
+    HASHU_UPSTREAM=stratum+tcp://pool.example.com:3333
+    HASHU_MINT_NAME="Example mine"
+    HASHU_MINT_CONTACT=email:ops@example.com
+    bash -s -- --auto-update > /var/log/hashu-install.log 2>&1
+  - chmod 600 /var/log/hashu-install.log
