@@ -35,7 +35,7 @@
 //!   pending; vouchers sold in that gap carry the previous epoch's keyset
 //!   and convert like any expired voucher.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -189,12 +189,30 @@ pub struct Epochs {
     path: Option<PathBuf>,
     xpriv: Xpriv,
     amounts: Vec<u64>,
+    /// Keysets already derived, by derivation index and version. Deriving
+    /// one is a BIP-32 child and a point per amount, and the epoch routes
+    /// ask for several per request: without this, `GET /v1/hashu/epochs`
+    /// was the mine's most CPU-hungry read (see loadtest/RESULTS.md).
+    derived: Mutex<HashMap<(u32, KeySetVersion), MintKeySet>>,
 }
+
+/// Most derived keysets [`Epochs`] keeps; past it the cache starts over.
+/// Requests name epochs only from the anchor to the horizon, so this is
+/// far more than a running mine needs.
+const MAX_DERIVED: usize = 256;
 
 impl std::fmt::Debug for Epochs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Epochs").finish_non_exhaustive()
     }
+}
+
+/// One signing context for every derivation: making one precomputes
+/// tables, which costs more than the derivation it is used for.
+fn secp() -> &'static bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::All> {
+    static SECP: std::sync::OnceLock<bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::All>> =
+        std::sync::OnceLock::new();
+    SECP.get_or_init(bitcoin::secp256k1::Secp256k1::new)
 }
 
 fn derivation_path(unit: &CurrencyUnit, index: u32) -> DerivationPath {
@@ -230,6 +248,7 @@ impl Epochs {
             path,
             xpriv,
             amounts,
+            derived: Mutex::new(HashMap::new()),
         })
     }
 
@@ -307,17 +326,27 @@ impl Epochs {
         let index = anchor
             .index
             .checked_add(u32::try_from(epoch.checked_sub(anchor.epoch)?).ok()?)?;
+        let version = *self.version.lock().unwrap();
+        if let Some(k) = self.derived.lock().unwrap().get(&(index, version)) {
+            return Some(k.clone());
+        }
         let unit = tih_unit();
-        Some(MintKeySet::generate_from_xpriv(
-            &bitcoin::secp256k1::Secp256k1::new(),
+        let keyset = MintKeySet::generate_from_xpriv(
+            secp(),
             self.xpriv,
             &self.amounts,
             unit.clone(),
             derivation_path(&unit, index),
             0,
             None,
-            *self.version.lock().unwrap(),
-        ))
+            version,
+        );
+        let mut derived = self.derived.lock().unwrap();
+        if derived.len() >= MAX_DERIVED {
+            derived.clear();
+        }
+        derived.insert((index, version), keyset.clone());
+        Some(keyset)
     }
 
     /// Public keys of epoch `epoch`'s keyset.
@@ -1100,6 +1129,40 @@ mod tests {
         assert_ne!(k10, k11);
         assert_eq!(e.epoch_of_keyset(&k11.to_string()), Some(11));
         assert!(e.keyset_for(9).is_none());
+    }
+
+    /// Derived keysets are kept: asking again gives the same keys, a
+    /// version change derives afresh, and a full cache starts over without
+    /// changing any answer.
+    #[test]
+    fn derived_keysets_are_kept_and_match_a_fresh_derivation() {
+        let e = epochs();
+        let first = e.keyset_for(11).unwrap();
+        assert_eq!(e.derived.lock().unwrap().len(), 1);
+        assert_eq!(e.keyset_for(11).unwrap(), first);
+        assert_eq!(e.derived.lock().unwrap().len(), 1);
+        // A fresh Epochs from the same seed derives the same keyset.
+        assert_eq!(epochs().keyset_for(11).unwrap(), first);
+
+        *e.version.lock().unwrap() = KeySetVersion::Version00;
+        let v0 = e.keyset_for(11).unwrap();
+        assert_ne!(v0.id, first.id);
+        assert_eq!(e.derived.lock().unwrap().len(), 2);
+        *e.version.lock().unwrap() = KeySetVersion::Version01;
+
+        // One amount keeps the many derivations below quick.
+        let small = Epochs::open(&[7u8; 32], vec![1], None).unwrap();
+        small.inner.lock().unwrap().anchor = Some(Anchor {
+            epoch: 10,
+            index: 2,
+        });
+        let k11 = small.keyset_for(11).unwrap();
+        for epoch in 10..10 + MAX_DERIVED as u64 + 5 {
+            small.keyset_for(epoch).unwrap();
+        }
+        assert!(small.derived.lock().unwrap().len() <= MAX_DERIVED);
+        assert_eq!(small.keyset_for(11).unwrap(), k11);
+        assert_eq!(e.keyset_for(11).unwrap(), first);
     }
 
     #[test]

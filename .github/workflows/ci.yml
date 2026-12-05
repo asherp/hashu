@@ -223,7 +223,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: conformance/package-lock.json
+          cache-dependency-path: |
+            conformance/package-lock.json
+            loadtest/package-lock.json
 
       - name: Build the mine
         run: cargo build -p hashu --bin hashu --locked
@@ -234,6 +236,25 @@ jobs:
 
       - name: Check the mine against the NUTs it declares
         run: conformance/run.sh target/debug/hashu
+
+      # The load harness (loadtest/): its own tests, then a few seconds of
+      # each fast scenario against the same mine, so an API change that
+      # breaks it shows here. Not a benchmark: CI runners vary too much.
+      - name: Load harness tests and smoke run
+        run: |
+          (cd loadtest && npm ci && npm test)
+          STAGE_SECONDS=2 READ_LEVELS=2 MINT_LEVELS=2 SWAP_LEVELS=2 MINER_LEVELS=10 REQUEST_LEVELS=2 \
+            STREAM_LEVELS=2 STREAM_RIGS=5 OUT=/tmp/loadtest-smoke.json \
+            loadtest/run.sh target/debug/hashu reads mint swap proxy streams requests
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open("/tmp/loadtest-smoke.json"))
+          bad = [n for n, s in d["scenarios"].items() if "error" in s]
+          bad += [f"{n}: {o['name']}" for n, s in d["scenarios"].items() for st in s.get("stages", [])
+                  for o in st["ops"] if o["errors"] and "WebSocket" not in o["name"]]
+          if bad:
+              sys.exit("load harness smoke run failed: " + "; ".join(bad))
+          PY
 
       - name: Job summary
         if: always()
