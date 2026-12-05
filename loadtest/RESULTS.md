@@ -47,8 +47,8 @@ runs; nothing is estimated unless it says so.
    cat /proc/1/limits`): it sets how many miners the droplet can hold, at
    two descriptors per miner.
 
-3. **Share-stream memory grew with every watcher** (fixed in a follow-up
-   PR). Each stage below opens 250 wallets at `from=0` on one redemption
+3. **Share-stream memory grew with every watcher** (fixed in #219).
+   Each stage below opens 250 wallets at `from=0` on one redemption
    with 50 rigs, for 10 s:
 
    | Build (1 CPU) | peak RSS per stage | mine CPU per stage | credited → received p50 |

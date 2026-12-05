@@ -16,15 +16,15 @@ use cdk::mint::{MintBuilder, MintMeltLimits, UnitConfig};
 use cdk::nuts::nut00::KnownMethod;
 use cdk::nuts::nut00::PreMintSecrets;
 use cdk::nuts::{BlindSignature, CurrencyUnit, KeySet, MeltQuoteState, PaymentMethod};
-use cdk::wallet::Wallet;
+use cdk::wallet::{MeltOutcome, Wallet};
 use cdk::Amount;
 use cdk_fake_wallet::FakeWallet;
 use hashu_core::epoch::{EpochClock, Supply};
 use hashu_core::hashprice::{HashpriceOracle, HashpriceSample, SampleBuffer};
-use hashu_core::redemption::RedemptionLedger;
-use hashu_mint::epoch::{EpochConverter, Epochs, PlanInput, METHOD as EPOCH};
+use hashu_core::redemption::{RedemptionLedger, HASHES_PER_TIH};
+use hashu_mint::epoch::{build_mint, EpochConverter, Epochs, PlanInput, METHOD as EPOCH};
 use hashu_mint::lightning::{add_lightning_issuance, lightning_issuer};
-use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
+use hashu_mint::melt::{redemption_id_for, HashrateMelter, METHOD as HASHRATE};
 use hashu_mint::payment::tih_unit;
 use hashu_mint::pricing::MsatPerPihFromHashprice;
 
@@ -51,6 +51,7 @@ fn tip_in(epoch: u64) -> EpochClock {
 }
 
 struct Harness {
+    ledger: Arc<RedemptionLedger>,
     mint: Arc<cdk::Mint>,
     keys: Arc<cdk_sqlite::MintSqliteDatabase>,
     epochs: Arc<Epochs>,
@@ -120,7 +121,14 @@ async fn harness() -> Harness {
     .await
     .unwrap();
     let keys = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
-    let mint = Arc::new(b.build_with_seed(keys.clone(), &SEED).await.unwrap());
+    // As `hashu mint run --epochs` builds it: the signatory also signs
+    // change on past epochs' keysets.
+    let units = [(tih_unit(), (0, denoms()))].into_iter().collect();
+    let mint = Arc::new(
+        build_mint(b, keys.clone(), &SEED, units, epochs.clone())
+            .await
+            .unwrap(),
+    );
     mint.start().await.unwrap();
 
     let app = cdk_axum::create_mint_router(mint.clone(), vec![HASHRATE.into(), EPOCH.into()])
@@ -144,6 +152,7 @@ async fn harness() -> Harness {
         axum::serve(listener, app).await.unwrap();
     });
     Harness {
+        ledger,
         mint,
         keys,
         epochs,
@@ -156,7 +165,7 @@ async fn harness() -> Harness {
 impl Harness {
     async fn sync(&self) {
         self.epochs
-            .sync(&self.mint, self.keys.as_ref(), true)
+            .sync(&self.mint, self.keys.as_ref())
             .await
             .unwrap();
     }
@@ -1031,4 +1040,108 @@ async fn epoch_routes_refuse_unknown_epochs_and_quotes() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 400);
     assert!(r.text().await.unwrap().contains("other outputs"));
+}
+
+/// A redemption open when the next epoch starts doesn't hold the keyset
+/// back: the mine rotates on schedule, sells the new epoch at once, and
+/// the redemption keeps mining. Its change comes back on the keyset its
+/// blanks named (the wallet unblinds it with that keyset's keys), and
+/// converts 1:1 into the current epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epochs_switch_on_schedule_while_a_redemption_is_open() {
+    let h = harness().await;
+    h.sync().await;
+    let k10 = h.active();
+    let wallet = h.wallet().await;
+    let bought = buy(&wallet, 10).await;
+    assert!(bought.iter().all(|p| p.keyset_id == k10));
+
+    // Redeem all 10 TiH; the stock cdk wallet sends blanks on epoch 10.
+    let request = serde_json::json!({
+        "pool_url": "stratum+tcp://pool.example:3333",
+        "worker_name": "bob.rig1",
+        "amount_tih": 10,
+    })
+    .to_string();
+    let rid = redemption_id_for(&request);
+    let quote = wallet
+        .melt_quote(PaymentMethod::Custom(HASHRATE.into()), request, None, None)
+        .await
+        .unwrap();
+    let prepared = wallet
+        .prepare_melt(&quote.id, HashMap::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        prepared.confirm_prefer_async().await.unwrap(),
+        MeltOutcome::Pending(_)
+    ));
+    let mut open = false;
+    for _ in 0..100 {
+        if h.ledger.get(&rid).is_some() {
+            open = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(open, "redemption never opened");
+    let share = |tih: u128| (HASHES_PER_TIH * tih) as f64 / (1u64 << 32) as f64;
+    h.ledger.credit_share(&rid, share(2)).unwrap();
+
+    // Epoch 11 starts with the redemption still pending: the mine rotates
+    // at once.
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    let k11 = h.active();
+    assert_eq!(k11, h.epochs.keyset_for(11).unwrap().id);
+    let index = h.get("/v1/hashu/epochs").await;
+    assert_eq!(index["epoch"], 11);
+    // New buys are the new epoch's, and epoch 12 is listed ahead of time.
+    let other = h.wallet().await;
+    assert!(buy(&other, 4).await.iter().all(|p| p.keyset_id == k11));
+    let keysets = h.get("/v1/keysets").await;
+    let listed: Vec<String> = keysets["keysets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["id"].as_str().unwrap().to_string())
+        .collect();
+    let k12 = h.epochs.keyset_for(12).unwrap().id.to_string();
+    assert!(listed.contains(&k12), "epoch 12 listed: {listed:?}");
+
+    // The redemption keeps mining in epoch 11, then settles.
+    h.ledger.credit_share(&rid, share(3)).unwrap();
+    let s = h.ledger.settle(&rid).unwrap();
+    assert_eq!((s.spent_tih, s.change_tih), (5, 5));
+    let mut state = MeltQuoteState::Unknown;
+    for _ in 0..3 {
+        state = wallet
+            .check_melt_quote_status(&quote.id)
+            .await
+            .unwrap()
+            .state;
+        if state == MeltQuoteState::Paid {
+            break;
+        }
+    }
+    assert_eq!(state, MeltQuoteState::Paid);
+    // The wallet unblinded 5 TiH of change from its epoch-10 blanks.
+    assert_eq!(u64::from(wallet.total_balance().await.unwrap()), 5);
+    let change = wallet.get_unspent_proofs().await.unwrap();
+    assert!(change.iter().all(|p| p.keyset_id == k10));
+    h.mint.verify_proofs(change).await.unwrap();
+
+    // Expired vouchers like any other: 1:1 into the current epoch.
+    wallet
+        .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
+    let (epoch, converted) = h.convert(&wallet, "auto".into(), 5).await;
+    assert_eq!(epoch, 11);
+    assert_eq!(
+        converted.iter().map(|p| u64::from(p.amount)).sum::<u64>(),
+        5
+    );
+    assert!(converted.iter().all(|p| p.keyset_id == k11));
+    h.mint.verify_proofs(converted).await.unwrap();
 }

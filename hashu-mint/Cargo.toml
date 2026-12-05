@@ -40,6 +40,9 @@ rand = "0.8"
 # `mint` feature pulls in cdk-signatory, which has a build script that
 # invokes `protoc`. Make sure `protoc` is on PATH or `PROTOC` is set.
 cdk = { version = "0.18.4", features = ["mint", "wallet", "nostr"] }
+# The mint's signatory, wrapped so a redemption that outlives its epoch
+# still gets its change signed (`epoch::EpochSignatory`).
+cdk-signatory = { version = "=0.18.4", default-features = false }
 bitcoin = "0.32"
 # On-chain rail: BIP-157/158 compact block filter light client (matches
 # our scripts locally; peers never learn our addresses).
