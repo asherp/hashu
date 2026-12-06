@@ -1232,12 +1232,15 @@ pub async fn obligations_for(
     // A hashrate melt stays pending until its redemption is filled, and its
     // inputs only count as spent then. Those TiH are owed as an open
     // redemption, so take them out of circulation to avoid counting twice.
+    // The inputs cover the quote amount (the redemption's floor) plus the
+    // fee reserve (the refundable rest), so take out both: the amount alone
+    // left all but the floor counted twice while a redemption was open.
     let melting: u64 = mint
         .melt_quotes()
         .await?
         .iter()
         .filter(|q| q.unit == tih_unit() && q.state == cdk::nuts::MeltQuoteState::Pending)
-        .map(|q| q.amount().value())
+        .map(|q| q.amount().value() + q.fee_reserve().value())
         .sum();
     // With epochs on (#126), conversions are signed outside cdk: cdk sees
     // their vouchers spent but never signed, so add them back.
