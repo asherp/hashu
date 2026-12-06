@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use super::compact::{target_bits_from_difficulty, target_from_compact};
 use super::header::{parse_be_u32_hex, parse_branch_entry_hex, parse_prev_hash_hex, JobTemplate};
 use super::observe::Direction;
 
@@ -35,6 +36,11 @@ pub struct SessionState {
     pub extranonce2_size: Option<usize>,
     pub current_difficulty: Option<f64>,
     pub jobs: HashMap<String, JobTemplate>,
+    /// Difficulty in force when each job in `jobs` arrived. Stratum V1
+    /// applies `mining.set_difficulty` to the jobs that follow it, so a
+    /// share on an older job may be held (and accepted) at that job's
+    /// difficulty rather than the latest one.
+    job_difficulty: HashMap<String, f64>,
     /// Insertion order of `jobs`, used to evict the oldest when over cap.
     job_order: Vec<String>,
     /// `id → method` map for in-flight submits, so we can credit the
@@ -56,6 +62,35 @@ pub struct PendingSubmit {
     /// Difficulty in force at the moment of submit, captured to avoid
     /// races if `mining.set_difficulty` lands between submit and ack.
     pub difficulty_at_submit: Option<f64>,
+    /// Difficulty in force when the share's job arrived (`None` if the job
+    /// is unknown or came before any `mining.set_difficulty`). Differs from
+    /// `difficulty_at_submit` when the pool moved difficulty in between.
+    pub job_difficulty: Option<f64>,
+}
+
+impl PendingSubmit {
+    /// The difficulty this share is worth: of the candidates (the one at
+    /// submit and the one its job was issued under), the highest whose
+    /// target `header` meets. `None` when it meets neither (or there is
+    /// no candidate); see [`Self::fallback_difficulty`].
+    pub fn proven_difficulty(&self, header: &[u8]) -> Option<f64> {
+        let mut be = hashu_core::reliability::header_hash(header);
+        be.reverse();
+        [self.difficulty_at_submit, self.job_difficulty]
+            .into_iter()
+            .flatten()
+            .filter(|d| be <= target_from_compact(target_bits_from_difficulty(*d)))
+            .reduce(f64::max)
+    }
+
+    /// The lower candidate difficulty: what a share is credited at when
+    /// its rebuilt header proves neither (never more than either claim).
+    pub fn fallback_difficulty(&self) -> Option<f64> {
+        [self.difficulty_at_submit, self.job_difficulty]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)
+    }
 }
 
 /// What `ingest` decided to do with a line. Carries enough info for the
@@ -141,10 +176,11 @@ impl SessionState {
             Some(p) => p,
             None => return SessionEvent::Nothing,
         };
-        let pending = match parse_submit_params(params, self.current_difficulty) {
+        let mut pending = match parse_submit_params(params, self.current_difficulty) {
             Some(p) => p,
             None => return SessionEvent::Nothing,
         };
+        pending.job_difficulty = self.job_difficulty.get(&pending.job_id).copied();
         self.pending_submits.insert(id, pending);
         SessionEvent::SubmitOpened(id)
     }
@@ -223,6 +259,7 @@ impl SessionState {
                         .unwrap_or(false);
                     if clean_jobs {
                         self.jobs.clear();
+                        self.job_difficulty.clear();
                         self.job_order.clear();
                     }
                     self.insert_job(id.clone(), job);
@@ -240,8 +277,13 @@ impl SessionState {
             while self.job_order.len() > MAX_JOBS {
                 let evict = self.job_order.remove(0);
                 self.jobs.remove(&evict);
+                self.job_difficulty.remove(&evict);
             }
         }
+        match self.current_difficulty {
+            Some(d) => self.job_difficulty.insert(id.clone(), d),
+            None => self.job_difficulty.remove(&id),
+        };
         self.jobs.insert(id, job);
     }
 
@@ -320,6 +362,7 @@ fn parse_submit_params(params: &[Value], current_difficulty: Option<f64>) -> Opt
         nonce,
         version_mask,
         difficulty_at_submit: current_difficulty,
+        job_difficulty: None,
     })
 }
 
@@ -537,6 +580,106 @@ mod tests {
             }
             other => panic!("expected SubmitAccepted, got {other:?}"),
         }
+    }
+
+    /// The bdiff difficulty whose target equals `header`'s hash.
+    fn exact_difficulty(header: &[u8]) -> f64 {
+        let mut be = hashu_core::reliability::header_hash(header);
+        be.reverse();
+        let hash = be.iter().fold(0.0f64, |acc, b| acc * 256.0 + *b as f64);
+        65535.0 * 2f64.powi(208) / hash
+    }
+
+    fn set_difficulty(s: &mut SessionState, d: f64) {
+        s.ingest(
+            &format!(r#"{{"id":null,"method":"mining.set_difficulty","params":[{d}]}}"#),
+            Direction::P2M,
+        );
+    }
+
+    #[test]
+    fn a_share_on_an_older_job_keeps_that_jobs_difficulty() {
+        let mut s = SessionState::new();
+        s.try_absorb_subscribe_response(&subscribe_response_line());
+        set_difficulty(&mut s, 8.0);
+        s.ingest(&notify_line("J1"), Direction::P2M);
+        // Vardiff moves up; J2 comes after it, J1 keeps its difficulty.
+        set_difficulty(&mut s, 64.0);
+        s.ingest(&notify_line("J2"), Direction::P2M);
+        let open = |s: &mut SessionState, id: i64, job: &str| {
+            let line = format!(
+                r#"{{"id":{id},"method":"mining.submit","params":["w","{job}","11223344","60000000","deadbeef"]}}"#
+            );
+            s.ingest(&line, Direction::M2P);
+            match s.ingest(
+                &format!(r#"{{"id":{id},"result":true,"error":null}}"#),
+                Direction::P2M,
+            ) {
+                SessionEvent::SubmitAccepted { submit, .. } => submit,
+                other => panic!("expected SubmitAccepted, got {other:?}"),
+            }
+        };
+        let old = open(&mut s, 1, "J1");
+        assert_eq!(
+            (old.difficulty_at_submit, old.job_difficulty),
+            (Some(64.0), Some(8.0))
+        );
+        let new = open(&mut s, 2, "J2");
+        assert_eq!(
+            (new.difficulty_at_submit, new.job_difficulty),
+            (Some(64.0), Some(64.0))
+        );
+        // Jobs evicted or cleared take their difficulty with them.
+        s.ingest(
+            &notify_line("J3").replace("false]", "true]"),
+            Direction::P2M,
+        );
+        assert!(s.job_difficulty.keys().eq(["J3"].iter()));
+        s.ingest(
+            r#"{"id":3,"method":"mining.submit","params":["w","J1","11223344","60000000","deadbeef"]}"#,
+            Direction::M2P,
+        );
+        assert_eq!(s.pending_submits[&3].job_difficulty, None);
+    }
+
+    #[test]
+    fn a_job_before_any_difficulty_has_none() {
+        let mut s = SessionState::new();
+        s.ingest(&notify_line("J1"), Direction::P2M);
+        assert!(s.job_difficulty.is_empty());
+    }
+
+    #[test]
+    fn proven_difficulty_is_the_highest_the_header_meets() {
+        let header = [7u8; 80];
+        let exact = exact_difficulty(&header);
+        let sub = |at_submit: Option<f64>, at_job: Option<f64>| PendingSubmit {
+            job_id: "J".into(),
+            extranonce2: vec![],
+            ntime: 0,
+            nonce: 0,
+            version_mask: None,
+            difficulty_at_submit: at_submit,
+            job_difficulty: at_job,
+        };
+        let (low, high) = (exact / 4.0, exact * 4.0);
+        // Raised after the job: the job's (lower) difficulty is the proof.
+        let s = sub(Some(high), Some(low));
+        assert_eq!(s.proven_difficulty(&header), Some(low));
+        assert_eq!(s.fallback_difficulty(), Some(low));
+        // Both met: the higher counts.
+        let s = sub(Some(low / 2.0), Some(low));
+        assert_eq!(s.proven_difficulty(&header), Some(low));
+        // Neither met: no proof; the fallback is the lower claim.
+        let s = sub(Some(high), Some(high * 2.0));
+        assert_eq!(s.proven_difficulty(&header), None);
+        assert_eq!(s.fallback_difficulty(), Some(high));
+        // Only one known.
+        let s = sub(Some(low), None);
+        assert_eq!(s.proven_difficulty(&header), Some(low));
+        let s = sub(None, None);
+        assert_eq!(s.proven_difficulty(&header), None);
+        assert_eq!(s.fallback_difficulty(), None);
     }
 
     #[test]

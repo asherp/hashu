@@ -68,6 +68,10 @@ pub fn target_from_compact(bits: u32) -> [u8; 32] {
     if mantissa == 0 || negative {
         return out;
     }
+    if size > 32 {
+        // Past 256 bits (difficulty far below 1): every hash meets it.
+        return [0xff; 32];
+    }
     if size <= 3 {
         let shift = 8 * (3 - size);
         let m = mantissa >> shift;
@@ -140,5 +144,14 @@ mod tests {
         // Such values aren't legal targets and should decode to 0.
         let t = target_from_compact(0x1d80_8000);
         assert_eq!(t, [0u8; 32]);
+    }
+
+    #[test]
+    fn targets_past_256_bits_saturate() {
+        assert_eq!(target_from_compact(0x2100_ffff), [0xff; 32]);
+        assert_eq!(
+            target_from_compact(target_bits_from_difficulty(1e-12)),
+            [0xff; 32]
+        );
     }
 }

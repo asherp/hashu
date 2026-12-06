@@ -2199,6 +2199,11 @@ async fn change_state(s: &CheckoutState, o: &Order) -> anyhow::Result<Change> {
     })
 }
 
+/// Summed hashrate of `rigs` (label, rate); `None` while none has a rate.
+fn rigs_hashrate(rigs: &[(String, Option<f64>)]) -> Option<f64> {
+    rigs.iter().filter_map(|(_, hs)| *hs).reduce(|a, b| a + b)
+}
+
 /// A redemption's progress for the page, or `None` if unknown.
 fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
     let r = s.ledger.get(rid)?;
@@ -2220,6 +2225,14 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
                 .remove(rid)
                 .unwrap_or_default()
         });
+    // The rigs' hashrate on it now (sum of their 5-minute rates, as the
+    // operator dashboard shows it); null without a router, while paused or
+    // finished, or before any rig on it has a rate.
+    let rigs_hashrate_hs = (!r.is_finished() && !r.is_paused())
+        .then(|| s.router.get())
+        .flatten()
+        .and_then(|router| router.rigs_by_redemption().remove(rid))
+        .and_then(|rigs| rigs_hashrate(&rigs));
     Some(json!({
             "id": id,
             "pool_url": r.pool_url,
@@ -2255,6 +2268,7 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
             "rigs": start.as_ref().map(|o| o.rigs),
             "waiting_for_rig": start.as_ref().is_some_and(|o| o.rigs == 0),
             "start_in_s": start.as_ref().and_then(|o| (o.rigs == 0).then_some(o.start_s).flatten()),
+            "rigs_hashrate_hs": rigs_hashrate_hs,
             // Why a stop now would be refused; null when it would go
             // through (or the redemption has ended).
             "stop_refusal": (!r.is_finished()).then(|| stop_refusal(&r, s.stop_waived(&r))).flatten(),
@@ -2276,6 +2290,20 @@ pub(crate) fn parse_id(s: &str) -> Option<RedemptionId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rigs_hashrate_sums_the_rigs_with_a_rate() {
+        assert_eq!(rigs_hashrate(&[]), None);
+        assert_eq!(rigs_hashrate(&[("a".into(), None)]), None);
+        assert_eq!(
+            rigs_hashrate(&[
+                ("a".into(), Some(9.95e12)),
+                ("b".into(), None),
+                ("c".into(), Some(5.17e12)),
+            ]),
+            Some(9.95e12 + 5.17e12)
+        );
+    }
 
     #[test]
     fn onchain_address_comes_from_the_bip21_request() {
