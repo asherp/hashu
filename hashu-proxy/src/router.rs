@@ -1485,6 +1485,10 @@ impl RedemptionBinding for Router {
     fn observe_share(&self, conn: ConnectionId, difficulty: f64, bound_to: Option<RedemptionId>) {
         Router::observe_share(self, conn, difficulty, bound_to);
     }
+
+    fn hashrate_of(&self, conn: ConnectionId) -> Option<f64> {
+        Router::hashrate_of(self, conn)
+    }
 }
 
 impl Inner {

@@ -539,6 +539,8 @@ impl Leg {
                     preimage: header.to_vec(),
                     target_bits,
                     ntime: submit.ntime,
+                    sent_ms: submit.submitted_ms,
+                    rig_hashrate_hs: None,
                 };
                 ctx.metrics.shares_committed.fetch_add(1, Ordering::Relaxed);
                 let difficulty =
