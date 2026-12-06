@@ -494,6 +494,9 @@ impl MintHosts {
 /// and `acct.rig` becomes `acct.alice.hashu.io`. The redeemer's own label is
 /// replaced. Left as typed when there is no host, or when the name looks
 /// like an email or Lightning address (`@`), whose dots are not a label.
+/// Also left as typed when the part after the dot is itself a BTC
+/// address: pools such as Rigly Block Party put their own address first
+/// and pay the address after the dot, so that part is the account.
 pub fn delivery_worker(redeemer: &str, host: Option<&str>) -> String {
     let redeemer = redeemer.trim();
     let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
@@ -502,11 +505,37 @@ pub fn delivery_worker(redeemer: &str, host: Option<&str>) -> String {
     if redeemer.contains('@') {
         return redeemer.to_string();
     }
+    if redeemer
+        .split_once('.')
+        .is_some_and(|(_, label)| looks_like_btc_address(label))
+    {
+        return redeemer.to_string();
+    }
     let account = redeemer.split('.').next().unwrap_or_default();
     if account.is_empty() {
         return redeemer.to_string();
     }
     format!("{account}.{host}")
+}
+
+/// Loose check for a mainnet or test BTC address, bech32 or base58, the
+/// same one the wallet uses (`isBtcAddress`).
+fn looks_like_btc_address(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    for hrp in ["bc1", "tb1", "bcrt1"] {
+        if let Some(data) = lower.strip_prefix(hrp) {
+            let same_case = s == lower || s == s.to_ascii_uppercase();
+            return same_case
+                && (8..=87).contains(&data.len())
+                && data
+                    .chars()
+                    .all(|c| "qpzry9x8gf2tvdw0s3jn54khce6mua7l".contains(c));
+        }
+    }
+    let mut chars = s.chars();
+    matches!(chars.next(), Some('1' | '3' | 'm' | 'n' | '2'))
+        && (25..=34).contains(&chars.clone().count())
+        && chars.all(|c| c.is_ascii_alphanumeric() && !"0OIl".contains(c))
 }
 
 /// One rig's accepted work since the proxy started.
@@ -3090,6 +3119,33 @@ mod tests {
         assert_eq!(delivery_worker("bc1qabc.hashu", None), "bc1qabc.hashu");
         assert_eq!(delivery_worker("me@getalby.com", h), "me@getalby.com");
         assert_eq!(delivery_worker(".x", h), ".x");
+        // Rigly Block Party: Rigly's address, then the payout address.
+        let rigly = "3Gk1GfP3bHA6M2ZzK5mHdqbWN1iNsqAenH.bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+        assert_eq!(delivery_worker(rigly, h), rigly);
+        let base58 = "3Gk1GfP3bHA6M2ZzK5mHdqbWN1iNsqAenH.1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2";
+        assert_eq!(delivery_worker(base58, h), base58);
+    }
+
+    #[test]
+    fn btc_address_check_is_loose_but_not_a_label() {
+        assert!(looks_like_btc_address(
+            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
+        ));
+        assert!(looks_like_btc_address(
+            "TB1QXY2KGDYGJRSQTZQ2N0YRF2493P83KKFJHX0WLH"
+        ));
+        assert!(looks_like_btc_address("bcrt1qxy2kgdygjrsqtz"));
+        assert!(!looks_like_btc_address(
+            "bc1Qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
+        ));
+        assert!(!looks_like_btc_address("bc1qshort"));
+        assert!(!looks_like_btc_address("bc1qbbbbbbbbbbbbbb"));
+        assert!(!looks_like_btc_address("hashu"));
+        assert!(!looks_like_btc_address("rig1"));
+        assert!(!looks_like_btc_address("mint.hashu.io"));
+        assert!(!looks_like_btc_address(
+            "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNV0O"
+        ));
     }
 
     #[test]
