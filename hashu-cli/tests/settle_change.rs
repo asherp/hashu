@@ -1234,3 +1234,35 @@ async fn progress_reports_the_rigs_hashrate() {
         serde_json::Value::Null
     );
 }
+
+/// What the mine owes stays what holders can still claim through a
+/// redemption: no more while it runs (its inputs are owed once, as the
+/// open redemption), and only the change once it has settled.
+#[tokio::test(flavor = "multi_thread")]
+async fn owed_counts_a_running_redemption_once() {
+    use hashu_cli::operator::obligations_for;
+    let owed = |h: &Harness| {
+        let (mint, ledger) = (h.mint.clone(), h.ledger.clone());
+        async move { obligations_for(&mint, &ledger, None, None).await.unwrap() }
+    };
+    let h = harness(10).await;
+    assert_eq!(owed(&h).await.total_owed(), 10.0);
+
+    let (quote_id, rid) = redeem_all(&h, 10).await;
+    let o = owed(&h).await;
+    assert_eq!((o.in_circulation, o.melting, o.open_count), (0, 10, 1));
+    assert_eq!(o.total_owed(), 10.0, "{o:?}");
+
+    // 3.5 TiH delivered: 6.5 left to deliver.
+    let half_share = (HASHES_PER_TIH * 7 / 2) as f64 / (1u64 << 32) as f64;
+    h.ledger.credit_share(&rid, half_share).unwrap();
+    assert_eq!(owed(&h).await.total_owed(), 6.5);
+
+    // Settled: 4 charged, 6 back as change once the melt is final.
+    h.ledger.settle(&rid).unwrap();
+    assert_eq!(paid_state(&h, &quote_id).await, MeltQuoteState::Paid);
+    let o = owed(&h).await;
+    assert_eq!((o.signed, o.spent, o.melting), (16, 10, 0), "{o:?}");
+    assert_eq!(o.total_owed(), 6.0);
+    assert_eq!(u64::from(h.wallet.total_balance().await.unwrap()), 6);
+}
