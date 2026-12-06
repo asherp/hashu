@@ -59,6 +59,16 @@ pub struct LeafInfo {
     /// When it was sent on to the pool, ms since the Unix epoch (`None`
     /// when not recorded). Always at or before `credited_ms`.
     pub sent_ms: Option<u64>,
+    /// The rig's estimated hashrate when it was credited, hashes/s (`None`
+    /// until the rig has enough shares, or when not recorded).
+    pub rig_hashrate_hs: Option<u64>,
+}
+
+/// When a credited share was sent, and how fast its rig was going.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareTiming {
+    pub sent_ms: Option<u64>,
+    pub rig_hashrate_hs: Option<u64>,
 }
 
 /// A share the pool refused for a redemption.
@@ -156,6 +166,9 @@ struct LeafRecord {
     /// When it was sent on to the pool, ms since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent_ms: Option<u64>,
+    /// The rig's hashrate when credited, hashes/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rig_hs: Option<u64>,
     /// Present on a rejected share: the pool's reason ("" when none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rejected: Option<String>,
@@ -187,6 +200,7 @@ impl LeafRecord {
                         credited_ms: self.at_ms,
                         filled_hashes: self.filled.as_deref().and_then(|f| f.parse().ok()),
                         sent_ms: self.sent_ms,
+                        rig_hashrate_hs: self.rig_hs,
                     },
                 );
             }
@@ -331,25 +345,34 @@ impl ShareAudit {
         ntime: u32,
         accumulated_hashes: Option<u128>,
     ) -> u64 {
-        self.append_credited_sent(id, preimage, target_bits, ntime, accumulated_hashes, None)
+        self.append_credited_with(
+            id,
+            preimage,
+            target_bits,
+            ntime,
+            accumulated_hashes,
+            ShareTiming::default(),
+        )
     }
 
     /// Like [`Self::append_credited`], also recording when the share was
-    /// sent on to the pool (kept no later than its credit time).
-    pub fn append_credited_sent(
+    /// sent on to the pool (kept no later than its credit time) and its
+    /// rig's hashrate.
+    pub fn append_credited_with(
         &self,
         id: RedemptionId,
         preimage: Vec<u8>,
         target_bits: u32,
         ntime: u32,
         accumulated_hashes: Option<u128>,
-        sent_ms: Option<u64>,
+        timing: ShareTiming,
     ) -> u64 {
         let credited_ms = now_ms();
         let info = LeafInfo {
             credited_ms: Some(credited_ms),
             filled_hashes: accumulated_hashes,
-            sent_ms: sent_ms.map(|s| s.min(credited_ms)),
+            sent_ms: timing.sent_ms.map(|s| s.min(credited_ms)),
+            rig_hashrate_hs: timing.rig_hashrate_hs,
         };
         let mut trees = self.lock();
         self.write(LeafRecord {
@@ -360,6 +383,7 @@ impl ShareAudit {
             at_ms: info.credited_ms,
             filled: accumulated_hashes.map(|h| h.to_string()),
             sent_ms: info.sent_ms,
+            rig_hs: info.rig_hashrate_hs,
             rejected: None,
         });
         let event = (self.events.receiver_count() > 0).then(|| ShareLeaf {
@@ -409,6 +433,7 @@ impl ShareAudit {
             at_ms: Some(at_ms),
             filled: None,
             sent_ms: None,
+            rig_hs: None,
             rejected: Some(reason.clone().unwrap_or_default()),
         });
         let share = RejectedShare {
@@ -801,17 +826,37 @@ mod tests {
     }
 
     #[test]
-    fn records_when_a_share_was_sent_and_keeps_it_across_a_restart() {
+    fn records_when_a_share_was_sent_and_its_rig_rate_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("share-audit.jsonl");
         let a = ShareAudit::persistent(&path).unwrap();
-        a.append_credited_sent(id(1), vec![1; 80], 0x1d00_ffff, 1, Some(7), Some(1_000));
+        let sent = |ms, hs| ShareTiming {
+            sent_ms: Some(ms),
+            rig_hashrate_hs: hs,
+        };
+        a.append_credited_with(
+            id(1),
+            vec![1; 80],
+            0x1d00_ffff,
+            1,
+            Some(7),
+            sent(1_000, Some(14_000_000_000_000)),
+        );
         // A sent time from the future (clock skew) is held to the credit time.
-        a.append_credited_sent(id(1), vec![2; 80], 0x1d00_ffff, 2, Some(8), Some(u64::MAX));
+        a.append_credited_with(
+            id(1),
+            vec![2; 80],
+            0x1d00_ffff,
+            2,
+            Some(8),
+            sent(u64::MAX, None),
+        );
         a.append(id(1), vec![3; 80], 0x1d00_ffff, 3);
         let check = |a: &ShareAudit| {
             let page = a.page(&id(1), 0, 10);
             assert_eq!(page.info[0].sent_ms, Some(1_000));
+            assert_eq!(page.info[0].rig_hashrate_hs, Some(14_000_000_000_000));
+            assert_eq!(page.info[1].rig_hashrate_hs, None);
             assert_eq!(page.info[1].sent_ms, page.info[1].credited_ms);
             assert_eq!(page.info[2].sent_ms, None);
         };

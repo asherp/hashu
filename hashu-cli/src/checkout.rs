@@ -1819,6 +1819,7 @@ pub(crate) fn share_json(
         "target_bits": l.target_bits,
         "ntime": l.ntime,
         "sent_ms": i.sent_ms,
+        "rig_hashrate_hs": i.rig_hashrate_hs,
         "credited_ms": i.credited_ms,
         "filled_tih": i.filled_hashes.map(|h| h as f64 / HASHES_PER_TIH as f64),
     })
@@ -2853,6 +2854,7 @@ mod tests {
             assert!(v["shares"][0]["credited_ms"].as_u64().unwrap() > 0);
             // Journaled without a sent time: sent as null.
             assert!(v["shares"][0]["sent_ms"].is_null());
+            assert!(v["shares"][0]["rig_hashrate_hs"].is_null());
             assert!(v["shares"][1]["filled_tih"].is_null());
         }
 
