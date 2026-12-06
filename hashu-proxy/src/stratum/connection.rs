@@ -515,7 +515,23 @@ impl Leg {
                     version_mask: submit.version_mask,
                 };
                 let header = build_block_header(job.as_ref(), &extranonce1, &fields);
-                let target_bits = match submit.difficulty_at_submit {
+                // The pool may hold a share on an older job to that job's
+                // (lower) difficulty: credit and record the difficulty the
+                // header actually meets, so the leaf checks out and no
+                // share is credited above its work.
+                let share_difficulty = submit.proven_difficulty(&header).or_else(|| {
+                    let d = submit.fallback_difficulty();
+                    if d.is_some() {
+                        tracing::warn!(
+                            job = %submit.job_id,
+                            at_submit = ?submit.difficulty_at_submit,
+                            at_job = ?submit.job_difficulty,
+                            "accepted share's rebuilt header meets neither difficulty"
+                        );
+                    }
+                    d
+                });
+                let target_bits = match share_difficulty {
                     Some(d) => target_bits_from_difficulty(d),
                     None => 0x1d00_ffff,
                 };
@@ -525,9 +541,8 @@ impl Leg {
                     ntime: submit.ntime,
                 };
                 ctx.metrics.shares_committed.fetch_add(1, Ordering::Relaxed);
-                let difficulty = submit
-                    .difficulty_at_submit
-                    .unwrap_or(crate::credit::DEFAULT_SHARE_DIFFICULTY);
+                let difficulty =
+                    share_difficulty.unwrap_or(crate::credit::DEFAULT_SHARE_DIFFICULTY);
                 ctx.metrics.add_accepted_work(difficulty);
                 // Credit only shares that made it into the commitment
                 // tree, so every credited hash has a leaf behind it
@@ -539,7 +554,7 @@ impl Leg {
                         ctx.conn,
                         bound,
                         pool,
-                        submit.difficulty_at_submit,
+                        share_difficulty,
                         evidence,
                         &ctx.metrics,
                     );

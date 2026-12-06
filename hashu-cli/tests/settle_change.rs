@@ -1204,6 +1204,37 @@ async fn stock_wallet_redeems_by_paying_a_payment_request() {
     assert_eq!(pre.headers()["access-control-allow-origin"], "*");
 }
 
+/// The progress page reports how many rigs are on an open redemption and,
+/// once any has a rate, their summed hashrate (what the operator sees);
+/// null before that and once paused.
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_reports_the_rigs_hashrate() {
+    use hashu_core::redemption::Pauser;
+    use hashu_proxy::credit::ConnectionId;
+    use hashu_proxy::router::Router;
+    let h = harness(4).await;
+    let (mine, state) = serve_mine(&h).await;
+    let (_, rid) = redeem_all(&h, 4).await;
+    let base = format!("{mine}/checkout/api/redemption/{rid}");
+    // No router: no rigs to report.
+    let v = get_json(&base).await;
+    assert_eq!(v["rigs_hashrate_hs"], serde_json::Value::Null);
+
+    let router = Arc::new(Router::new("default:3333", h.ledger.clone()));
+    let _ = state.router.set(router.clone());
+    let rig = serde_json::json!(["acct.rig1", "x"]);
+    router.assign_with(ConnectionId::next(), Some(&rig));
+    let v = get_json(&base).await;
+    assert_eq!(v["rigs"], 1);
+    // On it, but too few shares for a rate yet.
+    assert_eq!(v["rigs_hashrate_hs"], serde_json::Value::Null);
+    h.ledger.pause(&rid, Pauser::Operator).unwrap();
+    assert_eq!(
+        get_json(&base).await["rigs_hashrate_hs"],
+        serde_json::Value::Null
+    );
+}
+
 /// What the mine owes stays what holders can still claim through a
 /// redemption: no more while it runs (its inputs are owed once, as the
 /// open redemption), and only the change once it has settled.
