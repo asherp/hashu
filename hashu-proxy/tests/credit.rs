@@ -190,6 +190,11 @@ async fn accepted_shares_fill_bound_redemption() {
         Some(500_000 * HASHES_PER_DIFF_ONE)
     );
     assert!(page.info[1].credited_ms.is_some());
+    // Each share knows when it went to the pool: never after its credit.
+    for info in &page.info {
+        let (sent, credited) = (info.sent_ms.unwrap(), info.credited_ms.unwrap());
+        assert!(sent > 0 && sent <= credited);
+    }
     let root = head.root.unwrap();
     for i in 0..2 {
         let p = audit.proof(&rid, i).unwrap();

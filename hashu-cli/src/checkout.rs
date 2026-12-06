@@ -1818,6 +1818,7 @@ pub(crate) fn share_json(
         "header": hex::encode(&l.preimage),
         "target_bits": l.target_bits,
         "ntime": l.ntime,
+        "sent_ms": i.sent_ms,
         "credited_ms": i.credited_ms,
         "filled_tih": i.filled_hashes.map(|h| h as f64 / HASHES_PER_TIH as f64),
     })
@@ -2850,6 +2851,8 @@ mod tests {
             let (_, v) = get_shares(&s, &id, SharesQuery { from: 0, limit: 0 }).await;
             assert_eq!(v["shares"][0]["filled_tih"], 3.0);
             assert!(v["shares"][0]["credited_ms"].as_u64().unwrap() > 0);
+            // Journaled without a sent time: sent as null.
+            assert!(v["shares"][0]["sent_ms"].is_null());
             assert!(v["shares"][1]["filled_tih"].is_null());
         }
 

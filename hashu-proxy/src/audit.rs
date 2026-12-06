@@ -56,6 +56,9 @@ pub struct LeafInfo {
     pub credited_ms: Option<u64>,
     /// The redemption's delivered hashes right after it, when known.
     pub filled_hashes: Option<u128>,
+    /// When it was sent on to the pool, ms since the Unix epoch (`None`
+    /// when not recorded). Always at or before `credited_ms`.
+    pub sent_ms: Option<u64>,
 }
 
 /// A share the pool refused for a redemption.
@@ -150,6 +153,9 @@ struct LeafRecord {
     /// every reader takes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filled: Option<String>,
+    /// When it was sent on to the pool, ms since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_ms: Option<u64>,
     /// Present on a rejected share: the pool's reason ("" when none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rejected: Option<String>,
@@ -180,6 +186,7 @@ impl LeafRecord {
                     LeafInfo {
                         credited_ms: self.at_ms,
                         filled_hashes: self.filled.as_deref().and_then(|f| f.parse().ok()),
+                        sent_ms: self.sent_ms,
                     },
                 );
             }
@@ -324,9 +331,25 @@ impl ShareAudit {
         ntime: u32,
         accumulated_hashes: Option<u128>,
     ) -> u64 {
+        self.append_credited_sent(id, preimage, target_bits, ntime, accumulated_hashes, None)
+    }
+
+    /// Like [`Self::append_credited`], also recording when the share was
+    /// sent on to the pool (kept no later than its credit time).
+    pub fn append_credited_sent(
+        &self,
+        id: RedemptionId,
+        preimage: Vec<u8>,
+        target_bits: u32,
+        ntime: u32,
+        accumulated_hashes: Option<u128>,
+        sent_ms: Option<u64>,
+    ) -> u64 {
+        let credited_ms = now_ms();
         let info = LeafInfo {
-            credited_ms: Some(now_ms()),
+            credited_ms: Some(credited_ms),
             filled_hashes: accumulated_hashes,
+            sent_ms: sent_ms.map(|s| s.min(credited_ms)),
         };
         let mut trees = self.lock();
         self.write(LeafRecord {
@@ -336,6 +359,7 @@ impl ShareAudit {
             ntime,
             at_ms: info.credited_ms,
             filled: accumulated_hashes.map(|h| h.to_string()),
+            sent_ms: info.sent_ms,
             rejected: None,
         });
         let event = (self.events.receiver_count() > 0).then(|| ShareLeaf {
@@ -384,6 +408,7 @@ impl ShareAudit {
             ntime,
             at_ms: Some(at_ms),
             filled: None,
+            sent_ms: None,
             rejected: Some(reason.clone().unwrap_or_default()),
         });
         let share = RejectedShare {
@@ -773,6 +798,28 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn records_when_a_share_was_sent_and_keeps_it_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-audit.jsonl");
+        let a = ShareAudit::persistent(&path).unwrap();
+        a.append_credited_sent(id(1), vec![1; 80], 0x1d00_ffff, 1, Some(7), Some(1_000));
+        // A sent time from the future (clock skew) is held to the credit time.
+        a.append_credited_sent(id(1), vec![2; 80], 0x1d00_ffff, 2, Some(8), Some(u64::MAX));
+        a.append(id(1), vec![3; 80], 0x1d00_ffff, 3);
+        let check = |a: &ShareAudit| {
+            let page = a.page(&id(1), 0, 10);
+            assert_eq!(page.info[0].sent_ms, Some(1_000));
+            assert_eq!(page.info[1].sent_ms, page.info[1].credited_ms);
+            assert_eq!(page.info[2].sent_ms, None);
+        };
+        check(&a);
+        a.evict(&id(1));
+        check(&a);
+        drop(a);
+        check(&ShareAudit::persistent(&path).unwrap());
     }
 
     #[test]

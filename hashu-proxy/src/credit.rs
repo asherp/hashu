@@ -119,6 +119,8 @@ pub struct ShareEvidence {
     pub preimage: Vec<u8>,
     pub target_bits: u32,
     pub ntime: u32,
+    /// When the share was sent on to the pool, ms since the Unix epoch.
+    pub sent_ms: Option<u64>,
 }
 
 impl ShareCrediter {
@@ -190,12 +192,13 @@ impl ShareCrediter {
                     .unwrap_or_default();
                 r.record(&mint, now, difficulty, &evidence.preimage);
             }
-            self.audit.append_credited(
+            self.audit.append_credited_sent(
                 *id,
                 evidence.preimage,
                 evidence.target_bits,
                 evidence.ntime,
                 Some(outcome.accumulated_hashes),
+                evidence.sent_ms,
             );
             if outcome.newly_completed {
                 // No more leaves will come: free its tree (it stays in the
@@ -326,6 +329,7 @@ mod tests {
             preimage: vec![0xab; 80],
             target_bits: 0x1d00_ffff,
             ntime: 0,
+            sent_ms: Some(1),
         }
     }
 

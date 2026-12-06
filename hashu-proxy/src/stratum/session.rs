@@ -66,6 +66,9 @@ pub struct PendingSubmit {
     /// is unknown or came before any `mining.set_difficulty`). Differs from
     /// `difficulty_at_submit` when the pool moved difficulty in between.
     pub job_difficulty: Option<f64>,
+    /// When the rig's submit reached the proxy on its way to the pool, ms
+    /// since the Unix epoch (`None` for tests that build one by hand).
+    pub submitted_ms: Option<u64>,
 }
 
 impl PendingSubmit {
@@ -363,7 +366,15 @@ fn parse_submit_params(params: &[Value], current_difficulty: Option<f64>) -> Opt
         version_mask,
         difficulty_at_submit: current_difficulty,
         job_difficulty: None,
+        submitted_ms: Some(now_ms()),
     })
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 fn parse_notify_params(params: &[Value]) -> Option<JobTemplate> {
@@ -661,6 +672,7 @@ mod tests {
             version_mask: None,
             difficulty_at_submit: at_submit,
             job_difficulty: at_job,
+            submitted_ms: None,
         };
         let (low, high) = (exact / 4.0, exact * 4.0);
         // Raised after the job: the job's (lower) difficulty is the proof.
