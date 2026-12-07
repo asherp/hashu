@@ -1,21 +1,27 @@
 # Deploys to your server over SSH as soon as the `images` workflow has
-# published new images, using deploy/deploy.sh (waits for open
-# redemptions, backs up the mint data, restarts only what changed).
+# published new images (every push to main, and the wallet_only runs a
+# hashu.me merge starts), using deploy/deploy.sh: it restarts only what
+# changed (caddy alone for a wallet release), waits for open redemptions
+# before touching the mint, and backs up the mint data first.
 #
-# Optional: the systemd timer from `deploy/install.sh --auto-update` does
-# the same every 15 minutes with nothing to set up here. Use this workflow
-# for deploys right after a merge, with the log in GitHub; keep the timer
-# too, so a deploy put off by open redemptions (exit 75, shown here as a
-# warning) still happens.
+# Keep the systemd timer from `deploy/install.sh --auto-update` as well:
+# a deploy put off by open redemptions (exit 75, shown here as a warning)
+# then still lands within 15 minutes of them finishing.
 #
-# Does nothing until these repository secrets are set (Settings >
-# Secrets and variables > Actions), so forks are unaffected:
-#   DEPLOY_HOST         server address (e.g. the reserved IP)
-#   DEPLOY_USER         SSH user (default root)
-#   DEPLOY_SSH_KEY      private key of a deploy key whose public half is
-#                       in that user's ~/.ssh/authorized_keys
-#   DEPLOY_KNOWN_HOSTS  the server's host key line: ssh-keyscan <host>
-#   DEPLOY_DIR          the checkout on the server (default /opt/hashu)
+# Does nothing until DEPLOY_HOST is set, so forks are unaffected.
+# Setup (deploy/README.md, "Deploy from GitHub"):
+#   1. On the server, make a key for GitHub and allow it to run only
+#      deploy/ssh-deploy.sh (a forced command that accepts deploy.sh's
+#      options and nothing else):
+#        ssh-keygen -t ed25519 -N '' -C github-deploy -f /root/github-deploy
+#        echo "restrict,command=\"$DIR/deploy/ssh-deploy.sh\" $(cat /root/github-deploy.pub)" >> /root/.ssh/authorized_keys
+#   2. Repository secrets (Settings > Secrets and variables > Actions):
+#        DEPLOY_HOST         server address (e.g. the reserved IP)
+#        DEPLOY_SSH_KEY      contents of /root/github-deploy (then delete that file)
+#        DEPLOY_KNOWN_HOSTS  output of: ssh-keyscan -t ed25519 <host>
+#        DEPLOY_USER         SSH user, if not root
+#        DEPLOY_DIR          the checkout on the server, if not /opt/hashu
+#   3. Actions > deploy > Run workflow once to check it.
 
 name: deploy
 

@@ -90,11 +90,36 @@ database, keeping the newest 10. Miners stay connected on the relay.
 
 `install.sh --auto-update` runs it every 15 minutes from a systemd timer
 (`systemctl list-timers hashu-deploy.timer`, logs in
-`journalctl -u hashu-deploy`), never during a redemption. To deploy from
-GitHub right after your own images build instead, set the secrets listed
-in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) in
-your fork; keep the timer too, so a deploy put off by a redemption still
-happens.
+`journalctl -u hashu-deploy`), never during a redemption. Running
+`install.sh` on a server that already has a `.env` updates the running
+mine through `deploy.sh` too, so it never restarts the mint mid-redemption
+or without a backup.
+
+#### Deploy from GitHub
+
+To have each release land as soon as its images are published (every
+push to main, and the `wallet_only` runs a wallet merge starts), let
+[`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) run
+`deploy.sh` over SSH. Keep the timer too, so a deploy put off by a
+redemption still lands once it finishes.
+
+1. On the server, make a key for GitHub that may only run
+   [`ssh-deploy.sh`](ssh-deploy.sh), a forced command that accepts
+   `deploy.sh`'s options and nothing else (use your checkout's path):
+
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C github-deploy -f /root/github-deploy
+   echo "restrict,command=\"/opt/hashu/deploy/ssh-deploy.sh\" $(cat /root/github-deploy.pub)" >> /root/.ssh/authorized_keys
+   cat /root/github-deploy            # -> DEPLOY_SSH_KEY, then: shred -u /root/github-deploy
+   ssh-keyscan -t ed25519 localhost | sed "s/^localhost/<your server address>/"   # -> DEPLOY_KNOWN_HOSTS
+   ```
+
+2. In your repository, Settings > Secrets and variables > Actions, add
+   `DEPLOY_HOST` (the server's address), `DEPLOY_SSH_KEY`,
+   `DEPLOY_KNOWN_HOSTS`, and `DEPLOY_DIR` if the checkout isn't
+   `/opt/hashu` (`DEPLOY_USER` if not root).
+3. Actions > deploy > Run workflow. The log shows what changed, or
+   "already up to date".
 
 To pin a build, set `HASHU_IMAGE_TAG=sha-<commit>` in `.env`. To restore a
 backup: `docker compose stop hashu`, then
