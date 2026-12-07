@@ -7,7 +7,9 @@
 # What it does:
 #   1. Installs git, curl, openssl and Docker Engine + Compose if missing.
 #   2. Clones the code to $HASHU_DIR (default /opt/hashu), or updates it.
-#   3. Writes deploy/.env (mode 600) unless it already exists: asks for the
+#   3. Writes deploy/.env (mode 600) unless it already exists (then the
+#      running mine is updated with deploy/deploy.sh instead: it waits for
+#      open redemptions and backs up the mint data first): asks for the
 #      mine's domain and idle pool, generates the phoenixd and database
 #      passwords and an operator password (or hashes the one you give).
 #      Nothing defaults to another operator's domain, pool or account.
@@ -133,7 +135,7 @@ write_env() {
 # retrying its certificate, and Let's Encrypt rate-limits repeated misses.
 check_dns() {
   local domain=$1 resolved here
-  resolved=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+  resolved=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)
   if [ -z "$resolved" ]; then
     warn "$domain does not resolve yet. Add an A record pointing at this machine; until then <ip-with-dashes>.sslip.io works as HASHU_DOMAIN."
     return
@@ -203,7 +205,7 @@ UNIT
 }
 
 main() {
-  local auto_update=false start=true swap=true generated="" env_file user
+  local auto_update=false start=true swap=true generated="" env_file user existing=false code
   while [ $# -gt 0 ]; do
     case "$1" in
       --auto-update) auto_update=true ;;
@@ -231,6 +233,7 @@ main() {
 
   if [ -f "$env_file" ]; then
     say "keeping the existing $env_file"
+    existing=true
     HASHU_DOMAIN=$(sed -n "s/^HASHU_DOMAIN=['\"]\{0,1\}\([^'\"]*\).*/\1/p" "$env_file" | tail -n1)
   else
     ask HASHU_DOMAIN "Public host name of this mine (an A record pointing at this machine)?" \
@@ -244,11 +247,24 @@ main() {
   docker compose config --quiet || die "fix $env_file (above), then run this again"
   [ -z "${HASHU_DOMAIN:-}" ] || check_dns "$HASHU_DOMAIN"
 
-  say "pulling images"
-  docker compose pull --quiet
-  if $start; then
-    say "starting (phoenixd may take a few minutes to reach its Lightning peer)"
-    docker compose up -d --no-build
+  if $existing && $start; then
+    # A running mine: update it the guarded way (waits for open
+    # redemptions, backs up the mint data before a new mint image).
+    say "updating the running mine with deploy.sh"
+    code=0
+    ./deploy.sh || code=$?
+    case $code in
+      0) ;;
+      75) warn "not updated yet: redemptions are open. $( $auto_update && echo 'The timer retries every 15 minutes' || echo 'Run deploy/deploy.sh later')." ;;
+      *) die "deploy.sh failed (exit $code)" ;;
+    esac
+  else
+    say "pulling images"
+    docker compose pull --quiet
+    if $start; then
+      say "starting (phoenixd may take a few minutes to reach its Lightning peer)"
+      docker compose up -d --no-build
+    fi
   fi
   $auto_update && install_timer
 

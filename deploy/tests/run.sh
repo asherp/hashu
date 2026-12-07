@@ -111,6 +111,51 @@ if command -v flock >/dev/null; then
   exec 8>&-
 fi
 
+# ------------------------------------------------------------ ssh-deploy.sh
+
+# A scratch dir with ssh-deploy.sh next to a deploy.sh that prints its args.
+S=$(mktemp -d)
+cp "$DEPLOY/ssh-deploy.sh" "$S/"
+printf '#!/bin/sh\necho "args:$*"\n' >"$S/deploy.sh"
+chmod +x "$S/deploy.sh"
+ssh_deploy() { OUT=$(SSH_ORIGINAL_COMMAND="$1" "$S/ssh-deploy.sh" 2>&1); CODE=$?; }
+
+ssh_deploy "/opt/hashu/deploy/deploy.sh --git --wait 1800"
+check "ssh-deploy: passes deploy.sh's options through" eval '[ $CODE -eq 0 ] && [ "$OUT" = "args:--git --wait 1800" ]'
+ssh_deploy "/somewhere/else/deploy.sh --git --wait 1800 --force"
+check "ssh-deploy: runs its own deploy.sh whatever path is named" eval '[ $CODE -eq 0 ] && [ "$OUT" = "args:--git --wait 1800 --force" ]'
+ssh_deploy ""
+check "ssh-deploy: no command runs a plain deploy" eval '[ $CODE -eq 0 ] && [ "$OUT" = "args:" ]'
+for bad in "bash" "deploy.sh --git; rm -rf /" "deploy.sh --wait now" "deploy.sh --wait" "cat /root/hashu/deploy/.env" "deploy.sh --no-backup"; do
+  ssh_deploy "$bad"
+  check "ssh-deploy: refuses '$bad'" eval '[ $CODE -eq 2 ] && [[ "$OUT" != *args:* ]]'
+done
+
+# --------------------------------------------- install.sh on an existing mine
+
+# main() against a checkout that already has a .env: stubs for id (root),
+# git, docker and deploy.sh; deploy.sh's exit code comes from DEPLOY_CODE.
+existing_install() {
+  I=$(mktemp -d)
+  mkdir -p "$I/repo/.git" "$I/repo/deploy" "$I/bin"
+  printf 'HASHU_DOMAIN=mint.example.invalid\nOPERATOR_USER=op\n' >"$I/repo/deploy/.env"
+  printf '#!/bin/sh\necho deploy.sh "$@" >>"$CALLS"\nexit "${DEPLOY_CODE:-0}"\n' >"$I/repo/deploy/deploy.sh"
+  printf '#!/bin/sh\necho 0\n' >"$I/bin/id"
+  printf '#!/bin/sh\necho git "$@" >>"$CALLS"\n' >"$I/bin/git"
+  printf '#!/bin/sh\necho docker "$@" >>"$CALLS"\n' >"$I/bin/docker"
+  chmod +x "$I/repo/deploy/deploy.sh" "$I/bin/"*
+  CALLS=$I/calls; : >"$CALLS"
+  OUT=$(PATH="$I/bin:$PATH" HASHU_DIR="$I/repo" CALLS="$CALLS" DEPLOY_CODE="$1" \
+    bash "$DEPLOY/install.sh" --no-swap 2>&1)
+  CODE=$?
+}
+existing_install 0
+check "install: existing mine is updated through deploy.sh, not a bare up" eval '[ $CODE -eq 0 ] && grep -qx "deploy.sh" "$CALLS" && ! grep -q "compose up" "$CALLS" && ! grep -q "compose pull" "$CALLS" && [[ "$OUT" == *"keeping the existing"* ]] && [[ "$OUT" == *"user: op"* ]]'
+existing_install 75
+check "install: open redemptions leave the update for later, not a failure" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"not updated yet"* ]]'
+existing_install 1
+check "install: a failed deploy fails the install" eval '[ $CODE -eq 1 ] && [[ "$OUT" == *"deploy.sh failed"* ]]'
+
 # --------------------------------------------------------------- install.sh
 
 # shellcheck source=/dev/null
