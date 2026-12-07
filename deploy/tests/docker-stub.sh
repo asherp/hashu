@@ -20,8 +20,11 @@ if [ "$1" = compose ]; then
     "pull --quiet") has "$FAIL" pull && exit 1; exit 0 ;;
     "ps -q") has "$STOPPED" "$3" || echo "cid-$3"; exit 0 ;;
     "exec -T")
-      [ -n "${ACTIVE:-}" ] || exit 1
-      printf '{"active_redemptions": %s, "redemptions": []}\n' "$ACTIVE"; exit 0 ;;
+      active=${ACTIVE:-}
+      # ACTIVE_AFTER: what the mint reports once `compose up` has run.
+      if [ -n "${ACTIVE_AFTER+x}" ] && grep -q '^compose up' "$CALLS"; then active=$ACTIVE_AFTER; fi
+      [ -n "$active" ] || exit 1
+      printf '{"active_redemptions": %s, "redemptions": []}\n' "$active"; exit 0 ;;
     "stop hashu"|"start hashu"|"up -d") exit 0 ;;
   esac
   echo "docker-stub: unexpected compose call: $*" >&2; exit 3

@@ -8,8 +8,8 @@
 #   1. Installs git, curl, openssl and Docker Engine + Compose if missing.
 #   2. Clones the code to $HASHU_DIR (default /opt/hashu), or updates it.
 #   3. Writes deploy/.env (mode 600) unless it already exists (then the
-#      running mine is updated with deploy/deploy.sh instead: it waits for
-#      open redemptions and backs up the mint data first): asks for the
+#      running mine is updated with deploy/deploy.sh --force instead: it
+#      backs up the mint data first; open redemptions resume): asks for the
 #      mine's domain and idle pool, generates the phoenixd and database
 #      passwords and an operator password (or hashes the one you give).
 #      Nothing defaults to another operator's domain, pool or account.
@@ -17,8 +17,9 @@
 #      warns if the domain doesn't resolve to this machine yet.
 #   5. Pulls the published images and starts the stack.
 #   6. With --auto-update, installs a systemd timer that runs
-#      deploy/deploy.sh every 15 minutes (waits for open redemptions to
-#      finish, backs up the mint data, restarts only what changed).
+#      deploy/deploy.sh --git --force every 15 minutes (backs up the mint
+#      data, restarts only what changed; open redemptions resume from the
+#      ledger after the restart, so it never waits for them).
 #
 # Answers can come from the environment instead of prompts, which is how
 # cloud-init runs it (deploy/cloud-init.yaml): HASHU_DOMAIN, HASHU_UPSTREAM,
@@ -174,20 +175,26 @@ add_swap() {
   grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
 }
 
-install_timer() {
-  say "installing the auto-update timer (hashu-deploy.timer)"
-  cat >/etc/systemd/system/hashu-deploy.service <<UNIT
+# The timer's service. --force: redemptions can last days, and each one
+# resumes from the ledger after a restart, so deploys don't wait for them.
+deploy_service_unit() {
+  cat <<UNIT
 [Unit]
-Description=Deploy new Hashu images (waits for open redemptions)
+Description=Deploy new Hashu images
 After=docker.service network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=$HASHU_DIR/deploy/deploy.sh --git --wait 0
-# 75: redemptions open or another deploy running; the next run retries.
+ExecStart=$HASHU_DIR/deploy/deploy.sh --git --force
+# 75: another deploy (e.g. from GitHub) holds the lock; the next run retries.
 SuccessExitStatus=75
 UNIT
+}
+
+install_timer() {
+  say "installing the auto-update timer (hashu-deploy.timer)"
+  deploy_service_unit >/etc/systemd/system/hashu-deploy.service
   cat >/etc/systemd/system/hashu-deploy.timer <<UNIT
 [Unit]
 Description=Check for new Hashu images every 15 minutes
@@ -248,14 +255,14 @@ main() {
   [ -z "${HASHU_DOMAIN:-}" ] || check_dns "$HASHU_DOMAIN"
 
   if $existing && $start; then
-    # A running mine: update it the guarded way (waits for open
-    # redemptions, backs up the mint data before a new mint image).
+    # A running mine: update it with deploy.sh (backs up the mint data
+    # before a new mint image; open redemptions resume after the restart).
     say "updating the running mine with deploy.sh"
     code=0
-    ./deploy.sh || code=$?
+    ./deploy.sh --force || code=$?
     case $code in
       0) ;;
-      75) warn "not updated yet: redemptions are open. $( $auto_update && echo 'The timer retries every 15 minutes' || echo 'Run deploy/deploy.sh later')." ;;
+      75) warn "not updated yet: another deploy is running. $( $auto_update && echo 'The timer retries every 15 minutes' || echo 'Run deploy/deploy.sh later')." ;;
       *) die "deploy.sh failed (exit $code)" ;;
     esac
   else

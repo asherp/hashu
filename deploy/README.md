@@ -80,28 +80,36 @@ edit, `docker compose up -d` applies it.
 ```
 
 It pulls the code and images and restarts only the services whose image or
-compose definition changed. When the change touches more than the wallet
-(caddy), it first waits for open redemptions to finish (`--wait`, default
-an hour; then it exits 75 and changes nothing, or `--force` deploys anyway:
-redemptions resume after a restart). When the mint image changed, it stops
-`hashu` and archives its data volume (mint seed, cdk database, redemption
-journal) to `deploy/backups/` before the new version can migrate the
-database, keeping the newest 10. Miners stay connected on the relay.
+compose definition changed. When the mint image changed, it stops `hashu`
+and archives its data volume (mint seed, cdk database, redemption journal)
+to `deploy/backups/` before the new version can migrate the database,
+keeping the newest 10.
 
-`install.sh --auto-update` runs it every 15 minutes from a systemd timer
-(`systemctl list-timers hashu-deploy.timer`, logs in
-`journalctl -u hashu-deploy`), never during a redemption. Running
-`install.sh` on a server that already has a `.env` updates the running
-mine through `deploy.sh` too, so it never restarts the mint mid-redemption
-or without a backup.
+Deploys restart the mint over open orders. Redemptions can last days, so
+the timer and the GitHub workflow run `deploy.sh --force`: each open
+redemption resumes from the ledger (`redemptions.jsonl`) while the relay
+holds its rigs and resumes them within 5 to 15 seconds, so an order loses
+only those seconds of delivery. `deploy.sh` logs how many it restarted
+over, and once the new mint answers it checks that the mint reports the
+same number open, failing loudly if not. Run by hand without `--force`, it
+waits for open redemptions to finish instead (`--wait`, default an hour,
+then exits 75 and changes nothing).
+
+`install.sh --auto-update` runs `deploy.sh --git --force` every 15 minutes
+from a systemd timer (`systemctl list-timers hashu-deploy.timer`, logs in
+`journalctl -u hashu-deploy`). Running `install.sh` on a server that
+already has a `.env` updates the running mine through `deploy.sh --force`
+too, so it never restarts the mint without a backup. The timer's command
+is written only by `install.sh`: after upgrading from a version whose
+timer waited for redemptions, run `install.sh --auto-update` once more.
 
 #### Deploy from GitHub
 
 To have each release land as soon as its images are published (every
 push to main, and the `wallet_only` runs a wallet merge starts), let
 [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) run
-`deploy.sh` over SSH. Keep the timer too, so a deploy put off by a
-redemption still lands once it finishes.
+`deploy.sh --git --force` over SSH. Keep the timer too, as a fallback for
+a missed run.
 
 1. On the server, make a key for GitHub that may only run
    [`ssh-deploy.sh`](ssh-deploy.sh), a forced command that accepts
@@ -628,8 +636,8 @@ docker compose logs -f relay            # miners' connections (resumes across de
 docker compose logs -f phoenixd
 docker compose restart hashu            # open redemptions resume after the restart
 # deploy a new version: CI-published images (after the `images` workflow is green),
-# waiting for open redemptions and backing up the mint first (see "Updates")
-./deploy.sh --git
+# backing up the mint first; open redemptions resume (see "Updates")
+./deploy.sh --git --force
 # or build from this checkout
 git pull && docker compose up -d --build
 ```

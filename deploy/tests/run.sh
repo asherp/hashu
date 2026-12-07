@@ -81,6 +81,15 @@ check "deploy: waits, then gives up" eval '[ $CODE -eq 75 ] && [ "$(grep -c "exe
 setup; NEW_IMAGES=hashu ACTIVE=2 run_deploy --force
 check "deploy: --force deploys with redemptions open" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps hashu"'
 
+setup; NEW_IMAGES=hashu ACTIVE=4 run_deploy --force
+check "deploy: --force logs the redemptions it restarts over and finds them again" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"restarting over 4 open redemption(s)"* ]] && [[ "$OUT" == *"answering with 4 open redemption(s), as before"* ]]'
+
+setup; NEW_IMAGES=hashu ACTIVE=4 ACTIVE_AFTER=1 run_deploy --force
+check "deploy: fewer redemptions after the restart fails loudly" eval '[ $CODE -eq 1 ] && [[ "$OUT" == *"REDEMPTIONS LOST?"*"4 open redemption(s) before the restart and 1 after"* ]]'
+
+setup; NEW_IMAGES=caddy ACTIVE=4 run_deploy --force
+check "deploy: wallet-only --force neither logs nor checks redemptions" eval '[ $CODE -eq 0 ] && [[ "$OUT" != *"restarting over"* ]] && ! called_like "exec -T"'
+
 setup; NEW_IMAGES=relay ACTIVE=1 run_deploy --wait 0
 check "deploy: a new relay also waits (miners reconnect)" eval '[ $CODE -eq 75 ]'
 
@@ -131,6 +140,12 @@ for bad in "bash" "deploy.sh --git; rm -rf /" "deploy.sh --wait now" "deploy.sh 
   check "ssh-deploy: refuses '$bad'" eval '[ $CODE -eq 2 ] && [[ "$OUT" != *args:* ]]'
 done
 
+# ------------------------------------------- unattended deploys use --force
+
+check "workflow: the automatic path deploys with --force" eval 'grep -q "deploy/deploy.sh --git --force\"" "$DEPLOY/../.github/workflows/deploy.yml" && ! grep -q -- "--wait" "$DEPLOY/../.github/workflows/deploy.yml"'
+unit=$(HASHU_INSTALL_LIB=1 HASHU_DIR=/srv/hashu bash -c 'source "$1"; deploy_service_unit' _ "$DEPLOY/install.sh")
+check "install: the timer runs deploy.sh --git --force" eval '[[ "$unit" == *"ExecStart=/srv/hashu/deploy/deploy.sh --git --force"* ]] && [[ "$unit" == *"SuccessExitStatus=75"* ]]'
+
 # --------------------------------------------- install.sh on an existing mine
 
 # main() against a checkout that already has a .env: stubs for id (root),
@@ -150,9 +165,9 @@ existing_install() {
   CODE=$?
 }
 existing_install 0
-check "install: existing mine is updated through deploy.sh, not a bare up" eval '[ $CODE -eq 0 ] && grep -qx "deploy.sh" "$CALLS" && ! grep -q "compose up" "$CALLS" && ! grep -q "compose pull" "$CALLS" && [[ "$OUT" == *"keeping the existing"* ]] && [[ "$OUT" == *"user: op"* ]]'
+check "install: existing mine is updated through deploy.sh, not a bare up" eval '[ $CODE -eq 0 ] && grep -qx "deploy.sh --force" "$CALLS" && ! grep -q "compose up" "$CALLS" && ! grep -q "compose pull" "$CALLS" && [[ "$OUT" == *"keeping the existing"* ]] && [[ "$OUT" == *"user: op"* ]]'
 existing_install 75
-check "install: open redemptions leave the update for later, not a failure" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"not updated yet"* ]]'
+check "install: a deploy already running leaves the update for later, not a failure" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"another deploy is running"* ]]'
 existing_install 1
 check "install: a failed deploy fails the install" eval '[ $CODE -eq 1 ] && [[ "$OUT" == *"deploy.sh failed"* ]]'
 
