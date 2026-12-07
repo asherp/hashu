@@ -1,12 +1,13 @@
 # Deploys to your server over SSH as soon as the `images` workflow has
 # published new images (every push to main, and the wallet_only runs a
-# hashu.me merge starts), using deploy/deploy.sh: it restarts only what
-# changed (caddy alone for a wallet release), waits for open redemptions
-# before touching the mint, and backs up the mint data first.
+# hashu.me merge starts), using deploy/deploy.sh --force: it restarts only
+# what changed (caddy alone for a wallet release) and backs up the mint
+# data before a new mint image. It does not wait for open redemptions:
+# they can last days, and each one resumes from the ledger after the
+# restart while the relay holds its rigs (a few seconds of lost delivery).
 #
-# Keep the systemd timer from `deploy/install.sh --auto-update` as well:
-# a deploy put off by open redemptions (exit 75, shown here as a warning)
-# then still lands within 15 minutes of them finishing.
+# The systemd timer from `deploy/install.sh --auto-update` does the same
+# every 15 minutes; keep it as a fallback for a missed run.
 #
 # Does nothing until DEPLOY_HOST is set, so forks are unaffected.
 # Setup (deploy/README.md, "Deploy from GitHub"):
@@ -31,11 +32,6 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
-    inputs:
-      force:
-        description: Deploy even with redemptions open (they resume after the restart)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -69,7 +65,6 @@ jobs:
           KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DIR: ${{ secrets.DEPLOY_DIR }}
-          FORCE: ${{ inputs.force && '--force' || '' }}
         run: |
           set -uo pipefail
           install -m 700 -d ~/.ssh
@@ -77,10 +72,10 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes \
             "${USER_:-root}@$HOST" \
-            "${DIR:-/opt/hashu}/deploy/deploy.sh --git --wait 1800 $FORCE"
+            "${DIR:-/opt/hashu}/deploy/deploy.sh --git --force"
           code=$?
           if [ "$code" -eq 75 ]; then
-            echo "::warning::Not deployed yet: redemptions still open (or another deploy running). The server's timer, or a rerun, deploys later."
+            echo "::warning::Not deployed: another deploy was running on the server (its timer, or a manual run). It picks up these images too; rerun this to be sure."
             exit 0
           fi
           exit "$code"

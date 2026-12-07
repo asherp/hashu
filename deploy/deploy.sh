@@ -7,20 +7,23 @@
 # 2. With --git, fast-forwards this checkout first (compose file changes).
 # 3. Pulls the images and works out which running services changed (a new
 #    image, or a changed compose definition). Nothing changed: exit 0.
-# 4. If anything besides caddy (the wallet) or the MDK demo changed, waits
-#    until the mine has no open redemption (`active_redemptions` = 0 on the
-#    control API), up to --wait seconds (default 3600). Still busy then:
-#    exit 75 and change nothing, so a later run (or CI retry) deploys.
-#    --force skips the wait: open redemptions resume after the restart.
+# 4. If anything besides caddy (the wallet) or the MDK demo changed and
+#    redemptions are open: with --force (what the timer and the GitHub
+#    workflow use), restarts over them and logs how many. Each resumes from
+#    the ledger (redemptions.jsonl) and the relay holds its rigs, so it
+#    loses a few seconds of delivery. Without --force, waits until none is
+#    open, up to --wait seconds (default 3600), then exits 75 unchanged.
 # 5. If `hashu` changed, stops it and archives its data volume (mint seed,
 #    cdk database, redemption journal) to deploy/backups/ before the new
 #    image can migrate the database. Keeps the newest $HASHU_BACKUP_KEEP (10).
 # 6. Recreates only the changed services (`up -d --no-build --no-deps`),
 #    so a wallet-only release restarts caddy alone and miners stay on the
-#    relay, then waits for the mint to answer again.
+#    relay, then waits for the mint to answer again and checks that it
+#    reports as many open redemptions as before the restart (exit 1 if not).
 #
 # Exit codes: 0 deployed or already up to date, 1 failed, 2 bad usage,
-# 75 not deployed yet (open redemptions, or another deploy is running).
+# 75 not deployed yet (open redemptions without --force, or another
+# deploy is running).
 #
 # Environment: HASHU_BACKUP_DIR (default deploy/backups), HASHU_BACKUP_KEEP
 # (10), HASHU_BACKUP_IMAGE (alpine:3), HASHU_DEPLOY_POLL (30 s between
@@ -116,7 +119,9 @@ for svc in "${changed[@]}"; do
 done
 
 if $dry_run; then
-  $needs_wait && log "would wait for open redemptions to finish"
+  if $needs_wait; then
+    if $force; then log "would restart over any open redemptions"; else log "would wait for open redemptions to finish"; fi
+  fi
   $hashu_changed && $backup && log "would back up the hashu data volume"
   log "would run: docker compose up -d --no-build --no-deps ${changed[*]}"
   exit 0
@@ -147,6 +152,19 @@ if $needs_wait && ! $force; then
     sleep "$POLL"
     waited=$((waited + POLL))
   done
+fi
+
+# Open redemptions just before the restart: logged, and compared with what
+# the new mint reports once it answers (each must come back from the ledger).
+before=""
+if $hashu_changed; then
+  before=$(active_redemptions || true)
+fi
+if $needs_wait; then
+  open_now=${before:-$(active_redemptions || true)}
+  if [ -n "$open_now" ] && [ "$open_now" -gt 0 ]; then
+    log "restarting over $open_now open redemption(s); they resume from the ledger"
+  fi
 fi
 
 if $hashu_changed && $backup; then
@@ -188,7 +206,11 @@ if $hashu_changed; then
     sleep 5
     waited=$((waited + 5))
   done
-  log "hashu is answering"
+  after=$(active_redemptions || true)
+  if [ -n "$before" ] && [ "$after" != "$before" ]; then
+    die "REDEMPTIONS LOST? the mint reported $before open redemption(s) before the restart and ${after:-none} after. Check 'docker compose logs hashu' (ledger replay) and redemptions.jsonl; the data from before is in $BACKUP_DIR"
+  fi
+  log "hashu is answering${before:+ with $after open redemption(s), as before}"
 fi
 
 # Old image layers add up on a small disk; tagged images (and so
