@@ -27,10 +27,14 @@
 //!   ([`Ramp`]). Before any rate is proven there is no cap: the first five
 //!   minutes earn nothing anyway, and running them at full rate proves the
 //!   full rate.
+//! - **One at a time.** Pots take turns ([`Pots::take_turn`]): only one
+//!   epoch is mined at once, oldest first, and the next starts once it has
+//!   settled. Late change on an epoch already settled waits its turn.
 //! - **Collected.** Every pass mints the key's share quotes at the pool's
-//!   mint and files the ehash under the oldest epoch still being mined.
-//!   The pot is settled [`SETTLE_AFTER`] after its last redemption
-//!   finished, so late quotes land in it first.
+//!   mint and files the ehash under the epoch being mined, so each pot
+//!   holds exactly what its own work earned. The pot is settled
+//!   [`SETTLE_AFTER`] after its last redemption finished, so late quotes
+//!   land in it first.
 //!
 //! Only the operator's mine does this; supplier mines keep 1:1 conversion.
 
@@ -307,10 +311,14 @@ impl ExpiredPool {
             }
         }
 
-        // Open redemptions for what is owed and not yet being mined.
+        // Pots take turns: only the active one mines, so what the pool pays
+        // meanwhile is that epoch's alone. Late change on an older epoch
+        // waits until the one mining now has settled.
         let mut running = Vec::new();
         let mut delivered: u128 = 0;
-        for (id, pot) in sorted(self.pots.all()) {
+        let active = self.pots.take_turn();
+        if let Some(id) = &active {
+            let pot = self.pots.get(id).expect("the active pot exists");
             let to_open = pot.owed_tih.saturating_sub(pot.opened_tih);
             if to_open > 0 {
                 let rid = hashu_mint::melt::redemption_id_for(&format!(
@@ -328,11 +336,11 @@ impl ExpiredPool {
                     Err(e) => bail!("open expired-epoch redemption: {e}"),
                 }
                 self.pots
-                    .add_tranche(&id, &rid.to_string(), to_open)
+                    .add_tranche(id, &rid.to_string(), to_open)
                     .map_err(anyhow::Error::msg)?;
                 tracing::info!(epoch = pot.epoch, redemption = %rid, tih = to_open, user = %self.user, "mining expired TiH into the designated pool");
             }
-            let pot = self.pots.get(&id).expect("listed above");
+            let pot = self.pots.get(id).expect("the active pot exists");
             let mut all_done = true;
             for t in &pot.tranches {
                 let Ok(rid) = t.parse() else { continue };
@@ -352,9 +360,7 @@ impl ExpiredPool {
                 (true, None) => Some(now),
                 (false, _) => None,
             };
-            self.pots
-                .set_mined(&id, mined)
-                .map_err(anyhow::Error::msg)?;
+            self.pots.set_mined(id, mined).map_err(anyhow::Error::msg)?;
         }
 
         // Hold the pool's proven rate: cap at a multiple of what held.
@@ -369,44 +375,36 @@ impl ExpiredPool {
         }
 
         // Collect, then settle what is mined and collected.
-        let collected = self.collect().await;
+        let Some(id) = active else {
+            return Ok(());
+        };
+        let collected = self.collect(&id).await;
         if let Err(e) = &collected {
             tracing::warn!(error = %e, mint = %self.config.mint_url, "designated pool: collecting ehash failed");
         }
-        if collected.is_ok() {
-            for (id, pot) in self.pots.all() {
-                let due = pot
-                    .mined_ms
-                    .is_some_and(|t| now.saturating_sub(t) >= self.settle_after.as_millis() as u64);
-                if !pot.settled && due && pot.opened_tih >= pot.owed_tih {
-                    self.pots.settle(&id).map_err(anyhow::Error::msg)?;
-                    tracing::info!(epoch = pot.epoch, held = ?self.pots.get(&id).map(|p| p.held()), "expired epoch mined and collected: claims open");
-                }
-            }
+        let pot = self.pots.get(&id).expect("the active pot exists");
+        let due = pot
+            .mined_ms
+            .is_some_and(|t| now.saturating_sub(t) >= self.settle_after.as_millis() as u64);
+        if collected.is_ok() && due && pot.opened_tih >= pot.owed_tih {
+            self.pots.settle(&id).map_err(anyhow::Error::msg)?;
+            tracing::info!(epoch = pot.epoch, held = ?self.pots.get(&id).map(|p| p.held()), "expired epoch mined and collected: claims open");
         }
         Ok(())
     }
 
     /// Mint every share quote the key has at the pool and file it under
-    /// the oldest epoch still being mined (else the latest one). Ehash
-    /// earned with nothing sealed yet waits at the pool.
-    async fn collect(&self) -> Result<u64, String> {
-        let pots = sorted(self.pots.all());
-        let target = pots
-            .iter()
-            .find(|(_, p)| !p.settled)
-            .or(pots.last())
-            .map(|(id, _)| id.clone());
-        let Some(target) = target else {
-            return Ok(0);
-        };
+    /// `target`, the pot being mined: one key, but each epoch's ehash moves
+    /// into its own pot as it is collected. Ehash earned while no pot is
+    /// mining waits at the pool.
+    async fn collect(&self, target: &str) -> Result<u64, String> {
         let mint_pubkey = self.mint_pubkey().await?;
         let quotes = self.client.mintable_quotes(&self.key, &mint_pubkey).await?;
         let mut got = 0;
         for q in quotes {
             let proofs = self.client.mint(&q, q.mintable(), &self.key).await?;
             got += hashpool::total(&proofs);
-            self.pots.deposit(&target, &q.unit, proofs)?;
+            self.pots.deposit(target, &q.unit, proofs)?;
         }
         if got > 0 {
             tracing::info!(ehash = got, keyset = %target, "collected ehash for an expired epoch");
@@ -465,13 +463,6 @@ impl ExpiredPool {
         let token = hashpool::token(&self.config.mint_url, unit, mine)?;
         self.pots.finish_unit(keyset, id, unit, token, rest)
     }
-}
-
-/// Pots oldest epoch first.
-fn sorted(pots: std::collections::BTreeMap<String, Pot>) -> Vec<(String, Pot)> {
-    let mut v: Vec<_> = pots.into_iter().collect();
-    v.sort_by_key(|(_, p)| p.epoch);
-    v
 }
 
 fn pot_json(p: &Pot) -> Value {

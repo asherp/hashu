@@ -172,6 +172,10 @@ struct Persisted {
     /// span on its key: what the pool counts as the key's proven rate.
     #[serde(default)]
     proven_hps: f64,
+    /// The one pot being mined (keyset id). Pots take turns so every
+    /// ehash the pool pays while one mines is that epoch's alone.
+    #[serde(default)]
+    active: Option<String>,
 }
 
 /// Every expired epoch's pot, kept in `expired-ehash.json`.
@@ -405,8 +409,39 @@ impl Pots {
         let mut g = self.inner.lock().unwrap();
         let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
         pot.settled = true;
+        if g.active.as_deref() == Some(keyset_id) {
+            g.active = None;
+        }
         self.save(&g);
         Ok(())
+    }
+
+    /// The pot being mined, if one is.
+    pub fn active(&self) -> Option<String> {
+        self.inner.lock().unwrap().active.clone()
+    }
+
+    /// The pot whose turn it is: the one being mined until it settles,
+    /// then the oldest epoch not settled (a new one, or an old one with
+    /// late change to mine). None when every pot is settled.
+    pub fn take_turn(&self) -> Option<String> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(id) = &g.active {
+            if g.pots.get(id).is_some_and(|p| !p.settled) {
+                return Some(id.clone());
+            }
+        }
+        let next = g
+            .pots
+            .iter()
+            .filter(|(_, p)| !p.settled)
+            .min_by_key(|(_, p)| p.epoch)
+            .map(|(id, _)| id.clone());
+        if g.active != next {
+            g.active = next.clone();
+            self.save(&g);
+        }
+        next
     }
 }
 
@@ -668,6 +703,26 @@ mod tests {
         assert!(pots.deposit("nope", "u", vec![]).is_ok());
         assert!(pots.settle("nope").is_err());
         assert_eq!(pots.all().len(), 1);
+    }
+
+    #[test]
+    fn pots_take_turns_oldest_first() {
+        let pots = Pots::open(None).unwrap();
+        assert_eq!(pots.take_turn(), None);
+        pots.open_epoch("b", 471, 10);
+        assert_eq!(pots.take_turn().as_deref(), Some("b"));
+        // An older epoch reopened by late change waits its turn.
+        pots.open_epoch("a", 470, 10);
+        assert_eq!(pots.take_turn().as_deref(), Some("b"));
+        assert_eq!(pots.active().as_deref(), Some("b"));
+        pots.settle("b").unwrap();
+        assert_eq!(pots.active(), None);
+        assert_eq!(pots.take_turn().as_deref(), Some("a"));
+        pots.settle("a").unwrap();
+        assert_eq!(pots.take_turn(), None);
+        // Late change on b reopens it: its turn again.
+        pots.set_owed("b", 20).unwrap();
+        assert_eq!(pots.take_turn().as_deref(), Some("b"));
     }
 
     #[test]
