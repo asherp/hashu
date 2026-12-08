@@ -215,16 +215,23 @@ impl Harness {
             .melt_quote(PaymentMethod::Custom(EPOCH.into()), request, None, None)
             .await
             .unwrap();
-        let prepared = wallet
-            .prepare_melt(&quote.id, HashMap::new())
-            .await
-            .unwrap();
-        // The mint settles it at once, but cdk 0.16's wallet can miss the
-        // socket notice of that; stop waiting and ask instead.
-        let _ = tokio::time::timeout(Duration::from_secs(2), prepared.confirm()).await;
+        // The mint settles it at once, but the wallet can miss the socket
+        // notice of that; stop waiting and ask instead. The melt runs in its
+        // own task so giving up on the notice never drops the request
+        // itself (a dropped request cancels the mint's handler, and on a
+        // loaded CI runner that can happen before the mint has melted).
+        let melting = {
+            let wallet = wallet.clone();
+            let id = quote.id.clone();
+            tokio::spawn(async move {
+                let prepared = wallet.prepare_melt(&id, HashMap::new()).await.unwrap();
+                let _ = prepared.confirm().await;
+            })
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), melting).await;
         let mut state = MeltQuoteState::Unknown;
-        // Up to 10 s: the coverage build runs this suite several times slower.
-        for _ in 0..500 {
+        // Up to a minute: CI runners can be many times slower than a laptop.
+        for _ in 0..3000 {
             state = wallet
                 .check_melt_quote_status(&quote.id)
                 .await
