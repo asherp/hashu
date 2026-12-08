@@ -9,6 +9,8 @@ pub mod cbf;
 pub mod detail;
 pub mod discovery;
 pub mod epoch;
+pub mod expired_pot;
+pub mod hashpool;
 pub mod heat;
 pub mod inbox;
 pub mod lightning;

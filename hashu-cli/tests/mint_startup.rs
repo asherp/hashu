@@ -308,6 +308,23 @@ fn refuses_plus(extra: &[&str], needle: &str) {
 }
 
 #[test]
+fn a_half_set_designated_pool_is_refused() {
+    refuses_plus(
+        &["--epochs", "--expired-pool-mint", "https://mint.example"],
+        "without HASHU_EXPIRED_POOL_STRATUM",
+    );
+    refuses_plus(
+        &[
+            "--expired-pool-mint",
+            "https://mint.example",
+            "--expired-pool-stratum",
+            "stratum+tcp://pool.example:3333",
+        ],
+        "needs epochs on",
+    );
+}
+
+#[test]
 fn bad_rail_settings_are_refused() {
     // A stablecoin rail with nothing to price it in dollars.
     refuses_plus(
@@ -770,6 +787,11 @@ fn epochs_follow_the_chain_into_the_dashboard() {
         &listen,
         "--control-bind",
         &control,
+        // A designated pool for expired epochs (#228), unreachable here.
+        "--expired-pool-mint",
+        "http://127.0.0.1:9",
+        "--expired-pool-stratum",
+        "stratum+tcp://pool.example:3333",
     ]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut child = mint_run(dir.path(), &args).spawn().unwrap();
@@ -798,6 +820,8 @@ fn epochs_follow_the_chain_into_the_dashboard() {
     );
     let epochs = get(&format!("http://{listen}/v1/hashu/epochs")).expect("epochs");
     assert!(epochs.contains("446"), "{epochs}");
+    assert!(epochs.contains("\"expired_pool\""), "{epochs}");
+    assert!(epochs.contains("pool.example:3333"), "{epochs}");
     let plan = get(&format!("http://{listen}/v1/hashu/plan")).expect("plan");
     assert!(plan.contains("upcoming"), "{plan}");
     let plan = get(&format!("http://{control}/api/plan")).expect("operator plan");

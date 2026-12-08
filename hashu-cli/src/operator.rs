@@ -1245,9 +1245,17 @@ pub async fn obligations_for(
     // With epochs on (#126), conversions are signed outside cdk: cdk sees
     // their vouchers spent but never signed, so add them back.
     let outside = epochs.map(crate::epochs::outside_cdk).unwrap_or(0);
+    // Sealed epochs' unspent TiH are owed as the designated pool's work
+    // (#228, operator's mine only), not as vouchers.
+    let sealed = if supplier.is_none() {
+        crate::expired::sealed_unclaimed_tih()
+    } else {
+        0
+    };
     let in_circulation = (signed + outside)
         .saturating_sub(spent)
-        .saturating_sub(melting);
+        .saturating_sub(melting)
+        .saturating_sub(sealed);
 
     // TiH sold over each rail, from the mint quotes.
     let mut sold: BTreeMap<String, u64> = BTreeMap::new();

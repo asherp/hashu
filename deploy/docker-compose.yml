@@ -158,6 +158,10 @@ services:
       # Epoch-dated vouchers (#126); off unless set to true.
       HASHU_EPOCHS: ${HASHU_EPOCHS:-false}
       HASHU_EPOCH_ESPLORA: ${HASHU_EPOCH_ESPLORA:-https://blockstream.info/api}
+      # Designated pool for expired epochs (#228); unset: 1:1 conversion.
+      HASHU_EXPIRED_POOL_MINT: ${HASHU_EXPIRED_POOL_MINT:-}
+      HASHU_EXPIRED_POOL_STRATUM: ${HASHU_EXPIRED_POOL_STRATUM:-}
+      HASHU_EXPIRED_POOL_WORKER: ${HASHU_EXPIRED_POOL_WORKER:-hashu}
       # Operator login for /operator/ (the mint checks it, rate limited).
       HASHU_OPERATOR_USER: ${OPERATOR_USER:-operator}
       HASHU_OPERATOR_PASSWORD_HASH: ${OPERATOR_PASSWORD_HASH:?set OPERATOR_PASSWORD_HASH in .env (caddy hash-password)}

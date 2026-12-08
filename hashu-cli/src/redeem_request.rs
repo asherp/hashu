@@ -415,6 +415,17 @@ async fn pay(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>, body: 
                 .into_response();
         }
     }
+    // A sealed epoch's vouchers no longer redeem as hashrate (#228).
+    {
+        let ids: Vec<String> = p.proofs.iter().map(|x| x.keyset_id.to_string()).collect();
+        if let Some((_, msg)) = crate::expired::sealed_refusal(ids.iter().map(String::as_str)) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": msg, "detail": msg, "code": crate::expired::EXPIRED_EPOCH_CODE })),
+            )
+                .into_response();
+        }
+    }
     let pending = match s.redeem_requests.begin_paying(&id) {
         Ok(p) => p,
         Err(r) => return r,

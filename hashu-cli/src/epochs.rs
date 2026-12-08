@@ -24,6 +24,10 @@
 //!   - `POST /v1/hashu/epochs/mint/{quote}` `{"outputs": [...]}`: issue a
 //!     paid future-epoch quote with that epoch's keyset. The standard
 //!     `POST /v1/mint/{method}` refuses such a quote.
+//!   - `GET /v1/hashu/epochs/claim/{quote}`: with a designated pool
+//!     (#228, [`crate::expired`]), what an `expired` melt's claim is owed;
+//!     `POST` hands it over as Cashu tokens of the pool's mint, one per
+//!     unit (safe to repeat).
 //!
 //! Converting: melt the vouchers with method `epoch` and request
 //! `{"epoch": "auto" | <n>, "amount_tih": <x>}` (`POST /v1/melt/quote/epoch`
@@ -214,6 +218,10 @@ pub fn router(epochs: Arc<Epochs>, mint: Arc<Mint>) -> axum::Router {
             "/v1/hashu/epochs/mint/{quote}",
             axum::routing::post(future_mint),
         )
+        .route(
+            "/v1/hashu/epochs/claim/{quote}",
+            get(claim_status).post(claim_pay),
+        )
         .layer(axum::middleware::from_fn(cors))
         .with_state(Ctx { epochs, mint })
 }
@@ -305,6 +313,7 @@ async fn index(State(c): State<Ctx>) -> Response {
         "horizon_hours": c.epochs.horizon_hours(),
         "epochs": epochs,
         "keysets": keysets,
+        "expired_pool": crate::expired::operator().map(|p| p.summary()),
         "convert": {
             "method": METHOD,
             "request": { "epoch": "auto | <epoch>", "amount_tih": "<TiH>" },
@@ -366,6 +375,75 @@ async fn conversion(State(c): State<Ctx>, Path(quote): Path<String>) -> Response
         }))
         .into_response(),
         Err(r) => r,
+    }
+}
+
+/// The claim an `expired` melt quote made (#228): its id and the pool.
+async fn claim_lookup(
+    c: &Ctx,
+    quote: &str,
+) -> Result<(String, Arc<crate::expired::ExpiredPool>), Response> {
+    let pool = crate::expired::operator()
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "this mine has no designated pool"))?;
+    let quotes = c
+        .mint
+        .melt_quotes()
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let q = quotes
+        .into_iter()
+        .find(|q| q.id.to_string() == quote)
+        .filter(|q| {
+            q.payment_method == PaymentMethod::Custom(hashu_mint::expired_pot::METHOD.into())
+        })
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no claim with that quote"))?;
+    if q.state != MeltQuoteState::Paid {
+        return Err(error(
+            StatusCode::CONFLICT,
+            format!("melt the quote first (state {})", q.state),
+        ));
+    }
+    Ok((conversion_id(&q.request.to_string()), pool))
+}
+
+fn claim_json(
+    quote: &str,
+    pool: &crate::expired::ExpiredPool,
+    c: &hashu_mint::expired_pot::Claim,
+) -> Value {
+    json!({
+        "quote": quote,
+        "mint": pool.config.mint_url,
+        "amount_tih": c.amount_tih,
+        "share": c.share,
+        "tokens": c.tokens,
+        "done": c.done(),
+    })
+}
+
+/// `GET /v1/hashu/epochs/claim/{quote}`: what a claim is owed and the
+/// tokens handed over so far.
+async fn claim_status(State(c): State<Ctx>, Path(quote): Path<String>) -> Response {
+    let (id, pool) = match claim_lookup(&c, &quote).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match pool.pots.find_claim(&id) {
+        Some((_, pot)) => Json(claim_json(&quote, &pool, &pot.claims[&id])).into_response(),
+        None => error(StatusCode::NOT_FOUND, "claim not recorded"),
+    }
+}
+
+/// `POST /v1/hashu/epochs/claim/{quote}`: hand the claim its ehash, as one
+/// Cashu token per pool unit. Safe to repeat.
+async fn claim_pay(State(c): State<Ctx>, Path(quote): Path<String>) -> Response {
+    let (id, pool) = match claim_lookup(&c, &quote).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match pool.pay_claim(&id).await {
+        Ok(claim) => Json(claim_json(&quote, &pool, &claim)).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -555,6 +633,51 @@ pub(crate) async fn issue_purchase(
 /// message instead of the mint's. With this code the mint's words reach the
 /// user ("Error receiving tokens: These hashes are dated to epoch …").
 pub const FUTURE_EPOCH_CODE: u32 = 11099;
+
+/// Whether `/v1/melt/expired` body `v` spends only vouchers of the sealed
+/// epoch its quote names, exactly the quote's amount, with no change.
+async fn claim_inputs_ok(mint: &Mint, v: &Value) -> Result<(), String> {
+    let pool = crate::expired::operator().ok_or("this mine has no designated pool")?;
+    let quote = v["quote"].as_str().ok_or("no quote")?;
+    let q = mint
+        .melt_quotes()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|q| q.id.to_string() == quote)
+        .ok_or("unknown quote")?;
+    let req = hashu_mint::expired_pot::ClaimRequest::parse(&q.request.to_string())
+        .map_err(|e| e.to_string())?;
+    let keyset = pool
+        .pots
+        .keyset_of(req.epoch)
+        .ok_or_else(|| format!("epoch {} has not been mined into the pool", req.epoch))?;
+    let inputs = v["inputs"].as_array().ok_or("no inputs")?;
+    if inputs
+        .iter()
+        .any(|p| p["id"].as_str() != Some(keyset.as_str()))
+    {
+        return Err(format!(
+            "a claim on epoch {} spends only that epoch's vouchers (keyset {keyset})",
+            req.epoch
+        ));
+    }
+    let total: u64 = inputs.iter().filter_map(|p| p["amount"].as_u64()).sum();
+    if total != req.amount_tih {
+        return Err(format!(
+            "the inputs add up to {total} TiH; the claim is for {} TiH (no change is given)",
+            req.amount_tih
+        ));
+    }
+    if v["outputs"].as_array().is_some_and(|o| !o.is_empty()) {
+        return Err("a claim gives no change: send no outputs".into());
+    }
+    Ok(())
+}
+
+/// Melt path that claims a sealed epoch's share of the designated pool's
+/// pay (#228): the one way to spend a sealed epoch's vouchers.
+pub const CLAIM_PATH: &str = "/v1/melt/expired";
 
 /// Why inputs from keysets `ids` can't be spent yet, if any of them is
 /// dated to an epoch that hasn't started: the earliest such epoch and the
@@ -789,6 +912,30 @@ pub async fn guard(
             if parts.uri.path() == "/v1/swap" {
                 if let Some(res) = future_swap(&g, &v).await {
                     return with_cors(res);
+                }
+            }
+            // A sealed epoch's vouchers are the designated pool's work now
+            // (#228): only a claim spends them, all of one epoch, no change.
+            if parts.uri.path() == CLAIM_PATH {
+                if let Err(detail) = claim_inputs_ok(&g.mint, &v).await {
+                    return with_cors(
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "detail": detail, "code": crate::expired::EXPIRED_EPOCH_CODE })),
+                        )
+                            .into_response(),
+                    );
+                }
+            } else {
+                if let Some((epoch, detail)) = crate::expired::sealed_refusal(ids.iter().copied()) {
+                    tracing::debug!(epoch, path = %parts.uri.path(), "refused sealed-epoch inputs");
+                    return with_cors(
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "detail": detail, "code": crate::expired::EXPIRED_EPOCH_CODE })),
+                        )
+                            .into_response(),
+                    );
                 }
             }
             if let Some((epoch, detail)) = future_inputs_refusal(epochs, ids) {
