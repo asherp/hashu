@@ -223,7 +223,8 @@ impl Harness {
         // socket notice of that; stop waiting and ask instead.
         let _ = tokio::time::timeout(Duration::from_secs(2), prepared.confirm()).await;
         let mut state = MeltQuoteState::Unknown;
-        for _ in 0..100 {
+        // Up to 10 s: the coverage build runs this suite several times slower.
+        for _ in 0..500 {
             state = wallet
                 .check_melt_quote_status(&quote.id)
                 .await
