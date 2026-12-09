@@ -215,15 +215,17 @@ impl Harness {
             .melt_quote(PaymentMethod::Custom(EPOCH.into()), request, None, None)
             .await
             .unwrap();
-        let prepared = wallet
-            .prepare_melt(&quote.id, HashMap::new())
-            .await
-            .unwrap();
-        // The mint settles it at once, but cdk 0.16's wallet can miss the
-        // socket notice of that; stop waiting and ask instead.
-        let _ = tokio::time::timeout(Duration::from_secs(2), prepared.confirm()).await;
+        // The mint settles it at once, but the wallet can miss the socket
+        // notice of that; ask instead of waiting on it. The confirm runs on
+        // its own task: dropping it on a timeout closed the request, which
+        // cancelled the melt mid-way on a loaded runner (quote left UNPAID).
+        let (w, id) = (wallet.clone(), quote.id.clone());
+        let confirm = tokio::spawn(async move {
+            let prepared = w.prepare_melt(&id, HashMap::new()).await?;
+            prepared.confirm().await
+        });
         let mut state = MeltQuoteState::Unknown;
-        for _ in 0..100 {
+        for _ in 0..1000 {
             state = wallet
                 .check_melt_quote_status(&quote.id)
                 .await
@@ -234,6 +236,7 @@ impl Harness {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        confirm.abort();
         if state != MeltQuoteState::Paid {
             let q: Vec<_> = self
                 .mint

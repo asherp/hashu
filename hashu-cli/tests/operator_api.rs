@@ -212,7 +212,12 @@ async fn start_full(
             meter.clone(),
             Arc::new(OrderBook::new()),
         )
-        .with_epochs(epochs.clone()),
+        .with_epochs(epochs.clone())
+        .with_sat_inbox(Arc::new(
+            hashu_cli::sat_mints::SatInbox::in_memory(&[1u8; 64])
+                .await
+                .unwrap(),
+        )),
     );
     let auth = if login {
         let hash = bcrypt::hash(PASSWORD, 4).unwrap();
@@ -935,4 +940,111 @@ async fn send_hashes_to_an_epoch_needs_epochs_on() {
         )
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
+}
+
+/// A plain Cashu mint in `sat` (fake Lightning) on a loopback port.
+async fn sat_mint() -> String {
+    cashu_mint(CurrencyUnit::Sat).await
+}
+
+/// A plain Cashu mint in `unit` (fake Lightning) on a loopback port.
+async fn cashu_mint(unit: CurrencyUnit) -> String {
+    let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
+    b.configure_unit(
+        unit.clone(),
+        UnitConfig {
+            amounts: denoms(),
+            input_fee_ppk: 0,
+        },
+    )
+    .unwrap();
+    let node = Arc::new(FakeWallet::new(
+        cdk::types::FeeReserve {
+            min_fee_reserve: 1.into(),
+            percent_fee_reserve: 0.0,
+        },
+        HashMap::new(),
+        HashSet::new(),
+        0,
+        unit.clone(),
+    ));
+    b.add_payment_processor(
+        unit.clone(),
+        PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+        MintMeltLimits::new(1, 1_000_000),
+        node,
+    )
+    .await
+    .unwrap();
+    let keys = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let mint = Arc::new(b.build_with_seed(keys, &[3u8; 32]).await.unwrap());
+    mint.start().await.unwrap();
+    let app = cdk_axum::create_mint_router(mint, vec!["bolt11".to_string()])
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+/// The operator picks the sat mints whose ecash the mine takes: each is
+/// checked before it's added (it must answer and pay invoices in sats),
+/// listed with what the mine holds there, removable, and saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_sat_mints_are_checked_listed_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+    let (code, v) = api.get("/api/sat-mints").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+
+    let sat = sat_mint().await;
+    let (code, v) = api
+        .post("/api/sat-mints", json!({ "add": format!("{sat}/") }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["mints"], json!([{ "url": sat, "balance_sats": 0 }]));
+    assert_eq!(api.controls.trusted_sat_mints(), vec![sat.clone()]);
+    // Adding it again changes nothing.
+    let (_, v) = api.post("/api/sat-mints", json!({ "add": sat })).await;
+    assert_eq!(v["mints"].as_array().unwrap().len(), 1);
+    // In the controls too, for the operator app.
+    let (_, v) = api.get("/api/operator").await;
+    assert_eq!(v["mint"]["controls"]["trusted_sat_mints"], json!([sat]));
+
+    // Refused: not a URL, nothing answering, the mine itself, a mint that
+    // melts only another unit, and no add or remove at all.
+    let usd_only = cashu_mint(CurrencyUnit::Usd).await;
+    for (body, needle) in [
+        (json!({ "add": "mint.example" }), "https://"),
+        (json!({ "add": "http://127.0.0.1:9" }), "didn't answer"),
+        (json!({ "add": api.mint_url }), "this mine"),
+        (
+            json!({ "add": usd_only }),
+            "doesn't pay Lightning invoices with sats",
+        ),
+        (json!({}), "add"),
+    ] {
+        let (code, v) = api.post("/api/sat-mints", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{needle}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains(needle),
+            "{needle}: {v}"
+        );
+    }
+
+    // Saved, and a restart reads it back.
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["trusted_sat_mints"], json!([sat]));
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert!(restarted.trusts_sat_mint(&format!("{sat}/")));
+
+    let (code, v) = api.post("/api/sat-mints", json!({ "remove": sat })).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["trusted_sat_mints"], json!([]));
 }
