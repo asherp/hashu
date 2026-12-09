@@ -214,7 +214,7 @@ async fn quote_paid(s: &CheckoutState, quote_id: &str) -> anyhow::Result<bool> {
 /// posts the `(method, request)` tuple as a JSON array, which the mint
 /// rejects. For those, ask the mint in-process and record the quote in the
 /// wallet's store so `wallet.mint` can redeem it as usual.
-async fn new_quote(
+pub(crate) async fn new_quote(
     s: &CheckoutState,
     wallet: &Wallet,
     method: &str,
@@ -335,6 +335,9 @@ pub struct CheckoutState {
     pub audit: Option<Arc<ShareAudit>>,
     /// Open share streams (see [`crate::share_stream`]), capped.
     pub(crate) share_streams: Arc<tokio::sync::Semaphore>,
+    /// The mine's wallets at the sat mints the operator trusts (see
+    /// [`crate::sat_mints`]). Unset: payment requests are TiH only.
+    pub sat_inbox: Option<Arc<crate::sat_mints::SatInbox>>,
     checkouts: Mutex<HashMap<String, Arc<Mutex<Checkout>>>>,
 }
 
@@ -380,8 +383,15 @@ impl CheckoutState {
             share_streams: Arc::new(tokio::sync::Semaphore::new(
                 crate::share_stream::MAX_SHARE_STREAMS,
             )),
+            sat_inbox: None,
             checkouts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Take sats from the mints the operator trusts, through `inbox`.
+    pub fn with_sat_inbox(mut self, inbox: Arc<crate::sat_mints::SatInbox>) -> Self {
+        self.sat_inbox = Some(inbox);
+        self
     }
 
     pub fn with_app_url(mut self, app_url: Option<String>) -> Self {
@@ -672,7 +682,7 @@ pub(crate) fn qr_svg(data: &str) -> Option<String> {
 /// One proof per set bit of the amount. The cdk wallet's default split
 /// keeps several proofs of each size for making change, which only makes
 /// a token we hand over longer (and its QR code harder to scan).
-fn fewest_proofs(amount_tih: u64) -> SplitTarget {
+pub(crate) fn fewest_proofs(amount_tih: u64) -> SplitTarget {
     SplitTarget::Values(
         (0..64)
             .filter(|b| amount_tih >> b & 1 == 1)
@@ -736,6 +746,13 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         "sats_per_th_day": s.sats.as_deref().and_then(crate::operator::msat_per_pih).map(|m| hashu_core::denom::sats_per_th_day(m as f64)),
         "tih_per_pih": hashu_core::denom::TIH_PER_PIH,
         "tih_per_thh": hashu_core::denom::TIH_PER_THH,
+        // Sat mints whose ecash pays a redemption request (operator's
+        // choice); empty: TiH only.
+        "sat_mints": if s.sat_inbox.is_some() && s.methods.iter().any(|m| m == "bolt11") {
+            s.controls.trusted_sat_mints()
+        } else {
+            Vec::new()
+        },
         "min_redeem_tih": s.min_redeem_tih,
         // Backup pools a redemption may list after its own (melt request
         // field `fallback_pools`).

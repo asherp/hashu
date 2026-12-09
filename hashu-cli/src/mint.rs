@@ -1419,7 +1419,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .with_rigs(rigs.clone())
         .with_onchain(onchain_rail.clone())
         .with_epochs(epochs.clone())
-        .with_audit(audit.clone()),
+        .with_audit(audit.clone())
+        .with_sat_inbox(Arc::new(
+            crate::sat_mints::SatInbox::open(&args.data_dir, &seed)
+                .await
+                .context("open the sat inbox")?,
+        )),
     );
 
     let waitlist = if args.waitlist {
