@@ -14,6 +14,8 @@
 //!
 //! - `GET  /checkout/`: the page.
 //! - `GET  /checkout/api/info`: price, rails, limits, whether issuance is on.
+//! - `GET  /v1/hashu/hashprice`: what the mine sells hashes for, per epoch
+//!   it sells (the current one and each future one its horizon reaches).
 //! - `POST /checkout/api/buy` `{ amount_tih, method }`: a quote to pay.
 //! - `GET  /checkout/api/buy/{id}`: quote state; once paid, the token.
 //! - `POST /checkout/api/redeem` `{ token, pool_url, worker_name, outputs?,
@@ -473,6 +475,10 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
             "/checkout/api/info",
             get(info).layer(from_fn(allow_any_origin)),
         )
+        .route(
+            "/v1/hashu/hashprice",
+            get(hashprice).layer(from_fn(allow_any_origin)),
+        )
         .route("/checkout/api/buy", post(buy))
         .route("/checkout/api/buy/{id}", get(buy_status))
         .route("/checkout/api/token", post(check_token))
@@ -711,6 +717,57 @@ fn method_of(name: &str) -> PaymentMethod {
         "bolt11" => PaymentMethod::Known(KnownMethod::Bolt11),
         other => PaymentMethod::Custom(other.to_string()),
     }
+}
+
+/// `GET /v1/hashu/hashprice`: the rate the mine sells hashes at, per epoch
+/// it sells. Each row is what a purchase of that epoch's hashes is billed
+/// now: future-epoch quotes go through the same pricer as current ones,
+/// only checked against that epoch's capacity instead of the live stock,
+/// so every epoch shows the same rate today. Without epochs there is one
+/// row, `epoch: null`, for the mine's undated vouchers. Prices are per PiH
+/// (2^50 hashes = 1,024 TiH); null where that rail is off.
+async fn hashprice(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
+    let msat = s.sats.as_deref().and_then(crate::operator::msat_per_pih);
+    let usdt = s.usdt.as_deref().and_then(crate::operator::usdt_per_pih);
+    let row = |epoch: Option<u64>, current: bool| {
+        json!({
+            "epoch": epoch,
+            "current": current,
+            "msat_per_pih": msat,
+            "usdt_per_pih": usdt,
+            "sats_per_th_day": msat.map(|m| hashu_core::denom::sats_per_th_day(m as f64)),
+        })
+    };
+    let now_s = now_ms() / 1000;
+    let clocked = s.epochs.as_deref().and_then(|e| Some((e, e.clock()?)));
+    let rates: Vec<Value> = match (&s.epochs, clocked) {
+        (None, _) => vec![row(None, true)],
+        // Epochs on, chain not read yet: no epoch to price.
+        (Some(_), None) => Vec::new(),
+        (Some(_), Some((e, clock))) => {
+            let current = clock.current();
+            let plan = e.plan().unwrap_or_default();
+            (current..=e.last_epoch().unwrap_or(current))
+                .map(|n| {
+                    let mut r = row(Some(n), n == current);
+                    let at = |epoch| now_s + (clock.hours_until(epoch) * 3600.0) as u64;
+                    r["starts_at"] = json!(at(n));
+                    r["ends_at"] = json!(at(n + 1));
+                    r["free_tih"] = json!(plan
+                        .iter()
+                        .find(|p| p.epoch == n)
+                        .map(|p| p.free_tih.floor() as u64));
+                    r
+                })
+                .collect()
+        }
+    };
+    Json(json!({
+        "unit": "tih",
+        "tih_per_pih": hashu_core::denom::TIH_PER_PIH,
+        "issuance_paused": s.controls.issuance_paused(),
+        "rates": rates,
+    }))
 }
 
 async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
@@ -3125,6 +3182,67 @@ mod tests {
             assert_eq!(v["code"], "wrong_mint");
             assert_eq!(unspent(&s, &t).await, 2);
             assert!(s.ledger.all().is_empty());
+        }
+
+        /// The hash price endpoint lists the rate the mine bills, per epoch
+        /// it sells, and that rate is what a future-epoch quote is billed.
+        #[tokio::test]
+        async fn hashprice_lists_the_billed_rate_per_epoch() {
+            // Without epochs: one undated row at 10 sats/TiH = 10,240,000 msat/PiH.
+            let s = start().await;
+            let Json(v) = hashprice(State(s.clone())).await;
+            assert_eq!(v["unit"], "tih");
+            assert_eq!(v["tih_per_pih"], 1024);
+            assert_eq!(v["issuance_paused"], false);
+            let rates = v["rates"].as_array().unwrap();
+            assert_eq!(rates.len(), 1);
+            assert_eq!(rates[0]["epoch"], Value::Null);
+            assert_eq!(rates[0]["current"], true);
+            assert_eq!(rates[0]["msat_per_pih"], 10_240_000);
+            assert_eq!(rates[0]["usdt_per_pih"], Value::Null);
+            assert!(rates[0]["sats_per_th_day"].as_f64().unwrap() > 0.0);
+
+            // A future-epoch quote bills the same rate: 1 PiH = 10,240 sats.
+            let pricer = s.sats.clone().unwrap();
+            let billed = crate::epochs::FUTURE_EPOCH_QUOTE
+                .scope((), async { pricer.price(1024) })
+                .await
+                .unwrap();
+            assert_eq!(billed * 1000, 10_240_000);
+
+            // Epochs on, chain not read yet: nothing to price.
+            let epochs =
+                Arc::new(hashu_mint::epoch::Epochs::open(&[7u8; 32], vec![1, 2, 4], None).unwrap());
+            let s = Arc::new(
+                Arc::try_unwrap(start().await)
+                    .ok()
+                    .unwrap()
+                    .with_epochs(Some(epochs.clone())),
+            );
+            let Json(v) = hashprice(State(s.clone())).await;
+            assert_eq!(v["rates"], json!([]));
+
+            // Clock read: the current epoch, then each future one in the
+            // horizon (336 h default reaches two more), each with its dates.
+            epochs.set_clock(hashu_core::epoch::EpochClock::new(10 * 2016 + 1000));
+            let Json(v) = hashprice(State(s.clone())).await;
+            let rates = v["rates"].as_array().unwrap();
+            let listed: Vec<u64> = rates.iter().map(|r| r["epoch"].as_u64().unwrap()).collect();
+            assert_eq!(listed[0], 10);
+            assert!(listed.len() >= 2, "{v}");
+            assert_eq!(listed, (10..10 + listed.len() as u64).collect::<Vec<_>>());
+            assert_eq!(rates[0]["current"], true);
+            assert_eq!(rates[1]["current"], false);
+            for (r, next) in rates.iter().zip(rates.iter().skip(1)) {
+                assert_eq!(r["msat_per_pih"], 10_240_000);
+                assert_eq!(r["ends_at"], next["starts_at"]);
+                assert!(r["starts_at"].as_u64() < r["ends_at"].as_u64());
+            }
+
+            // Paused: the rates stay, flagged.
+            s.controls.set_issuance_paused(true);
+            let Json(v) = hashprice(State(s)).await;
+            assert_eq!(v["issuance_paused"], true);
         }
     }
 }
