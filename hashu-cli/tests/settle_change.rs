@@ -287,15 +287,16 @@ async fn completed_redemption_returns_no_change() {
 }
 
 /// A wallet that lost track of its redemption never checks the quote
-/// again. The mint finalizes it itself once the redemption ends, so the
-/// inputs are spent (not stuck pending) and the change is signed.
+/// again. The melter reports payment success the moment the redemption
+/// ends, so cdk finalizes the melt with nobody checking: inputs spent (not
+/// stuck pending) and change signed.
 #[tokio::test(flavor = "multi_thread")]
-async fn mint_finalizes_an_ended_melt_nobody_checks() {
-    use hashu_mint::melt::{finalize_finished_melts, finished_pending_quotes_in};
+async fn an_ended_redemption_finalizes_its_melt_unchecked() {
     let h = harness(10).await;
     let (quote_id, rid) = redeem_all(&h, 10).await;
-    let stored = |id: String| {
+    let stored = || {
         let mint = h.mint.clone();
+        let id = quote_id.clone();
         async move {
             mint.melt_quotes()
                 .await
@@ -306,26 +307,43 @@ async fn mint_finalizes_an_ended_melt_nobody_checks() {
                 .state
         }
     };
-
-    // Still running: nothing to finalize.
-    let quotes = h.mint.melt_quotes().await.unwrap();
-    assert!(finished_pending_quotes_in(None, &h.ledger, &quotes).is_empty());
-    assert_eq!(finalize_finished_melts(&h.mint, None, &h.ledger).await, 0);
+    // Still running: stays pending.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(stored().await, MeltQuoteState::Pending);
 
     h.ledger.settle(&rid).unwrap();
-    assert_eq!(stored(quote_id.clone()).await, MeltQuoteState::Pending);
-
-    // Another supplier's mint doesn't claim the operator's redemptions.
-    let quotes = h.mint.melt_quotes().await.unwrap();
-    assert!(finished_pending_quotes_in(Some("alice"), &h.ledger, &quotes).is_empty());
-
-    assert_eq!(finalize_finished_melts(&h.mint, None, &h.ledger).await, 1);
-    assert_eq!(stored(quote_id.clone()).await, MeltQuoteState::Paid);
-    assert_eq!(finalize_finished_melts(&h.mint, None, &h.ledger).await, 0);
+    // Wait for the payment event to land: no quote check involved.
+    let mut state = stored().await;
+    for _ in 0..200 {
+        if state == MeltQuoteState::Paid {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        state = stored().await;
+    }
+    assert_eq!(state, MeltQuoteState::Paid);
 
     // The wallet comes back later: its change is there.
     assert_eq!(paid_state(&h, &quote_id).await, MeltQuoteState::Paid);
     assert_eq!(u64::from(h.wallet.total_balance().await.unwrap()), 9);
+}
+
+/// Same for a redemption that completes by shares rather than a settle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_redemption_finalizes_its_melt_unchecked() {
+    let h = harness(5).await;
+    let (quote_id, rid) = redeem_all(&h, 5).await;
+    h.ledger.credit_share(&rid, 1e7).unwrap();
+    for _ in 0..200 {
+        let q = h.mint.melt_quotes().await.unwrap();
+        if q.iter()
+            .any(|q| q.id.to_string() == quote_id && q.state == MeltQuoteState::Paid)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("melt quote never finalized");
 }
 
 /// Serve the buyer checkout against the harness mint, with `orders`.
@@ -1115,8 +1133,7 @@ async fn stock_wallet_redeems_by_paying_a_payment_request() {
     let status_url = format!("{api}/{id}");
     assert_eq!(get_json(&status_url).await["state"], "unpaid");
 
-    // A stock wallet at the mine's public URL pays it: cdk 0.18 wallets
-    // refuse a request that names another mint.
+    // A stock wallet at the mine's public URL pays it.
     let stock = funded_wallet(&mine, 10).await;
     stock
         .prepare_pay_request(req.clone(), None)
@@ -1265,4 +1282,62 @@ async fn owed_counts_a_running_redemption_once() {
     assert_eq!((o.signed, o.spent, o.melting), (16, 10, 0), "{o:?}");
     assert_eq!(o.total_owed(), 6.0);
     assert_eq!(u64::from(h.wallet.total_balance().await.unwrap()), 6);
+}
+
+/// Payment requests name only this mine (no `mp`), and TiH from another
+/// mine is refused with that mine named and nothing spent at either.
+#[tokio::test(flavor = "multi_thread")]
+async fn payment_requests_take_only_this_mines_tih() {
+    use cdk::nuts::nut18::PaymentRequest;
+    let h = harness(10).await;
+    let (mine, _) = serve_mine(&h).await;
+    let api = format!("{mine}/checkout/api/redeem-request");
+    let ask = |amount: u64| {
+        let api = api.clone();
+        async move {
+            let v = post_json(
+                &api,
+                serde_json::json!({
+                    "pool_url": "stratum+tcp://pool.example:3333",
+                    "worker_name": "bob.rig1",
+                    "amount_tih": amount,
+                }),
+            )
+            .await;
+            let req = PaymentRequest::from_str(v["request"].as_str().unwrap()).unwrap();
+            (v["id"].as_str().unwrap().to_string(), req)
+        }
+    };
+
+    // TiH from another mine: refused before anything is spent there.
+    let other = harness(4).await;
+    let foreign = funded_wallet(&other.url, 4).await;
+    let proofs = foreign.get_unspent_proofs().await.unwrap();
+    let (id, req) = ask(4).await;
+    assert_eq!(req.mint_preferred, None);
+    let paid = async {
+        foreign
+            .prepare_pay_request(req, None)
+            .await?
+            .confirm()
+            .await
+    }
+    .await;
+    assert!(paid.is_err(), "another mine's TiH paid the request");
+    let (code, v) = post_raw(
+        &format!("{api}/{id}/pay"),
+        serde_json::json!({ "id": id, "mint": other.url, "unit": "tih", "proofs": proofs }),
+    )
+    .await;
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["code"], "wrong_mint");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("({})", other.url)),
+        "{v}"
+    );
+    assert!(all_unspent(&other, &proofs).await);
+    assert_eq!(get_json(&format!("{api}/{id}")).await["state"], "unpaid");
 }

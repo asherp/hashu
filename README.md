@@ -119,7 +119,10 @@ which starts at block X … Keep the token and receive it then."
    mine, which opens the redemption. cdk-cli 0.18.4 `pay-request` does the
    same, and so does blindsig 1.27.0 (tested 2026-12-04), which shows the
    request's description and "Delivery: HTTP POST" before paying. Wallets
-   that only pay requests over Nostr can't pay these yet.
+   that only pay requests over Nostr can't pay these yet. The request
+   names only the mine (no NUT-18 `mp`), and TiH from a different mine is
+   refused before anything is spent: only the mine that issued TiH can
+   redeem it.
 7. cdk-cli's default unit is `sat`, and a mine with no `sat` unit answers
    that with "Unknown Keyset", so every command needs `--unit tih`. An
    order under the minimum shows "Amount must be between `0` and `0` is

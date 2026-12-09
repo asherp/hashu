@@ -173,7 +173,7 @@ async fn mint_in_process(
 
 /// Every TiH keyset the mint has published, active or not, so a token from
 /// before a rotation still resolves.
-async fn all_keysets(wallet: &Wallet) -> Result<Vec<cdk::nuts::KeySetInfo>, cdk::Error> {
+pub(crate) async fn all_keysets(wallet: &Wallet) -> Result<Vec<cdk::nuts::KeySetInfo>, cdk::Error> {
     Ok(wallet
         .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
         .await?

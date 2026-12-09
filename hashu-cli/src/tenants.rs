@@ -309,14 +309,15 @@ impl Tenants {
                 .await
                 .with_context(|| format!("open {db_path:?}"))?,
         );
-        {
+        let melt_quotes = {
             use cdk::cdk_database::MintQuotesDatabase;
             let quotes = db
                 .get_melt_quotes()
                 .await
                 .map_err(|e| anyhow::anyhow!("read melt quotes: {e}"))?;
             reopen_pending_quotes_in(Some(name), &self.cfg.ledger, &quotes);
-        }
+            quotes
+        };
 
         let url = format!("https://{}", self.host_for(name));
         let mut builder = MintBuilder::new(db.clone())
@@ -372,10 +373,12 @@ impl Tenants {
                         .with_min_tih(self.cfg.min_redeem_tih)
                         .with_max_tih(self.cfg.max_tih)
                         .with_encrypted_pools_only(self.cfg.encrypted_pools_only);
-                    match &self.cfg.rigs {
+                    let m = match &self.cfg.rigs {
                         Some(r) => m.with_rigs(r.clone()),
                         None => m,
-                    }
+                    };
+                    m.track_pending_quotes(&melt_quotes);
+                    m
                 }),
             )
             .await
@@ -479,19 +482,13 @@ impl Tenants {
         );
         crate::mint::refresh_stored_mint_info(&mint, info).await?;
         mint.start().await.context("start mint")?;
-        let mut tasks = vec![tokio::spawn(hashu_mint::melt::run_melt_finalizer(
-            mint.clone(),
-            Some(name.to_string()),
-            self.cfg.ledger.clone(),
-            crate::mint::MELT_FINALIZE_EVERY,
-        ))];
-        tasks.push(tokio::spawn(refresh_owed(
+        let mut tasks = vec![tokio::spawn(refresh_owed(
             mint.clone(),
             self.cfg.ledger.clone(),
             name.to_string(),
             pricer.clone(),
             epochs.clone(),
-        )));
+        ))];
         let planner = match (&epochs, &self.cfg.epochs) {
             (Some(e), Some(clock)) => {
                 let (p, t) =
