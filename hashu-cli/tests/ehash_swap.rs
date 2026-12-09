@@ -69,20 +69,29 @@ struct Pool {
     refuse_swaps: Mutex<u32>,
     /// State checks: how many pass first, then how many fail.
     down_checks: Mutex<(u32, u32)>,
+    /// What `/v1/ehash/epochs` lists; a conversion moves its counters.
+    epochs: Mutex<Vec<Value>>,
+    /// Conversions refused because another holder converted 1 ehash first
+    /// (code 11020, always).
+    moved: Mutex<u32>,
 }
 
 impl Pool {
     fn new() -> Arc<Self> {
         let amounts: Vec<u64> = (0..16).map(|i| 1u64 << i).collect();
-        let keysets = [DAY7, DAY1, UNLISTED]
+        let keysets = [DAY7, DAY1, UNLISTED, "msat"]
             .iter()
             .enumerate()
             .map(|(i, u)| {
+                let unit = match *u {
+                    "msat" => CurrencyUnit::Msat,
+                    u => CurrencyUnit::Custom(u.into()),
+                };
                 MintKeySet::generate_from_seed(
                     &bitcoin::secp256k1::Secp256k1::new(),
                     &[9u8 + i as u8; 32],
                     &amounts,
-                    CurrencyUnit::Custom((*u).into()),
+                    unit,
                     DerivationPath::master(),
                     0,
                     None,
@@ -98,14 +107,81 @@ impl Pool {
             lose_restores: Mutex::new(0),
             refuse_swaps: Mutex::new(0),
             down_checks: Mutex::new((0, 0)),
+            epochs: Mutex::new(vec![
+                json!({"unit": DAY1, "number": 1, "share_scale": null}),
+                json!({"unit": DAY7, "number": 7, "share_scale": 13}),
+            ]),
+            moved: Mutex::new(0),
         })
     }
 
+    /// Day 7 closes and is paid out: `pot_sats` over `issued` ehash.
+    fn pay_out_day7(&self, pot_sats: u64, issued: u64) {
+        let mut epochs = self.epochs.lock().unwrap();
+        let day = epochs.iter_mut().find(|e| e["unit"] == DAY7).unwrap();
+        for (k, v) in [
+            ("settled_at", 1),
+            ("pot_sats", pot_sats),
+            ("issued_total", issued),
+            ("spent_total", 0),
+            ("paid_msat", 0),
+        ] {
+            day[k] = json!(v);
+        }
+    }
+
+    fn day7(&self, key: &str) -> u64 {
+        let epochs = self.epochs.lock().unwrap();
+        let day = epochs.iter().find(|e| e["unit"] == DAY7).unwrap();
+        day[key].as_u64().unwrap()
+    }
+
+    /// A conversion of `input` ehash for `out` msat, as Hashpool checks
+    /// it: the payout floor or code 11020 with the counters.
+    fn convert(&self, unit: &str, input: u64, out: u64) -> Result<(), ResponseTemplate> {
+        let mut epochs = self.epochs.lock().unwrap();
+        let Some(day) = epochs.iter_mut().find(|e| e["unit"] == unit) else {
+            return Err(ResponseTemplate::new(400).set_body_json(json!({"detail": "no epoch"})));
+        };
+        if day["paid_msat"].is_null() {
+            return Err(ResponseTemplate::new(400)
+                .set_body_json(json!({"code": 11021, "detail": "not available"})));
+        }
+        let (issued, pot) = (
+            day["issued_total"].as_u64().unwrap(),
+            day["pot_sats"].as_u64().unwrap(),
+        );
+        let mut spent = day["spent_total"].as_u64().unwrap();
+        let mut paid = day["paid_msat"].as_u64().unwrap();
+        let mut moved = self.moved.lock().unwrap();
+        let raced = *moved > 0;
+        if raced {
+            *moved -= 1;
+            spent += 1;
+            paid = spent * pot * 1000 / issued;
+        }
+        let due = (spent + input) * pot * 1000 / issued - paid;
+        day["spent_total"] = json!(spent);
+        day["paid_msat"] = json!(paid);
+        // A raced request is refused even when rounding would let it
+        // through, so a test can keep it refused.
+        if raced || out != due {
+            return Err(ResponseTemplate::new(400).set_body_json(json!({
+                "code": 11020,
+                "detail": format!("conversion amount moved: spent_total {spent}, paid_sats {paid}"),
+            })));
+        }
+        day["spent_total"] = json!(spent + input);
+        day["paid_msat"] = json!(paid + due);
+        Ok(())
+    }
+
     fn keyset(&self, unit: &str) -> &MintKeySet {
-        self.keysets
-            .iter()
-            .find(|k| k.unit == CurrencyUnit::Custom(unit.into()))
-            .unwrap()
+        self.keyset_of(&CurrencyUnit::Custom(unit.into()))
+    }
+
+    fn keyset_of(&self, unit: &CurrencyUnit) -> &MintKeySet {
+        self.keysets.iter().find(|k| &k.unit == unit).unwrap()
     }
 
     fn sign(&self, outputs: &[BlindedMessage]) -> Vec<BlindSignature> {
@@ -197,6 +273,22 @@ impl Respond for Swap {
                 return ResponseTemplate::new(400).set_body_json(json!({"detail": "spent"}));
             }
         }
+        let msat = self.0.keyset_of(&CurrencyUnit::Msat).id;
+        if r.outputs().iter().all(|o| o.keyset_id == msat) {
+            let unit = self
+                .0
+                .keysets
+                .iter()
+                .find(|k| k.id == r.inputs()[0].keyset_id)
+                .unwrap()
+                .unit
+                .to_string();
+            let input: u64 = r.inputs().iter().map(|p| u64::from(p.amount)).sum();
+            let out: u64 = r.outputs().iter().map(|o| u64::from(o.amount)).sum();
+            if let Err(refused) = self.0.convert(&unit, input, out) {
+                return refused;
+            }
+        }
         for p in r.inputs() {
             spent.insert(p.y().unwrap().to_hex());
         }
@@ -210,6 +302,15 @@ impl Respond for Swap {
             return ResponseTemplate::new(502);
         }
         ResponseTemplate::new(200).set_body_json(json!({ "signatures": sigs }))
+    }
+}
+
+struct Epochs(Arc<Pool>);
+impl Respond for Epochs {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        let epochs = self.0.epochs.lock().unwrap().clone();
+        ResponseTemplate::new(200)
+            .set_body_json(json!({ "next_share_scale": 13, "epochs": epochs }))
     }
 }
 
@@ -262,13 +363,7 @@ async fn pool_server(pool: Arc<Pool>) -> MockServer {
     }
     Mock::given(method("GET"))
         .and(path("/v1/ehash/epochs"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "next_share_scale": 13,
-            "epochs": [
-                {"unit": DAY1, "number": 1, "share_scale": null},
-                {"unit": DAY7, "number": 7, "share_scale": 13},
-            ]
-        })))
+        .respond_with(Epochs(pool.clone()))
         .mount(&s)
         .await;
     Mock::given(method("POST"))
@@ -615,4 +710,159 @@ async fn ehash_swaps_respect_the_stock_and_the_store() {
     .await;
     assert_eq!(code, 502, "{v}");
     assert!(error(&v).contains("keysets"), "{v}");
+}
+
+/// The operator's actions on held ehash: a paid day converts to msat at
+/// the pool's payout floor (sized again when another holder moved the
+/// counters; fetched again when the answer was lost), and any day can be
+/// withdrawn as a token.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_ehash_converts_to_msat_or_is_withdrawn() {
+    let pool = Pool::new();
+    let server = pool_server(pool.clone()).await;
+    let pool_url = server.uri();
+    let m = mine(true, uncapped()).await;
+    m.controls.add_trusted_ehash_mint(&pool_url).unwrap();
+    let wallets = hashu_cli::sat_mints::SatInbox::in_memory(&[2u8; 64])
+        .await
+        .unwrap();
+    let take = |amount: u64| {
+        let url = m.url.clone();
+        let body = json!({ "mint": pool_url, "proofs": pool.pay(DAY7, amount) });
+        async move {
+            let (code, v) = swap(&url, body).await;
+            assert_eq!(code, 200, "{v}");
+        }
+    };
+    let msat_held = || wallets.balance_in(&pool_url, CurrencyUnit::Msat);
+    take(64).await;
+
+    // Nothing held of that day; the day not paid out yet.
+    let e = m.inbox.withdraw(&pool_url, DAY1).await.unwrap_err();
+    assert!(e.contains("holds no"), "{e}");
+    let e = m
+        .inbox
+        .convert(&pool_url, DAY1, &wallets)
+        .await
+        .unwrap_err();
+    assert!(e.contains("holds no"), "{e}");
+    let e = m
+        .inbox
+        .convert(&pool_url, DAY7, &wallets)
+        .await
+        .unwrap_err();
+    assert!(e.contains("hasn't paid out"), "{e}");
+    assert_eq!(m.inbox.held(&pool_url).get(DAY7), Some(&64));
+
+    // Paid: 1 sat over 97 ehash. Another holder converts 1 ehash first, so
+    // the first proposal (64000/97 = 659) is refused and sized again:
+    // 65000/97 - 1000/97 = 670 - 10 = 660.
+    pool.pay_out_day7(1, 97);
+    *pool.moved.lock().unwrap() = 1;
+    let held = m.inbox.proofs(&pool_url, DAY7);
+    assert_eq!(
+        m.inbox.convert(&pool_url, DAY7, &wallets).await.unwrap(),
+        (64, 660)
+    );
+    assert!(pool.is_spent(&held));
+    assert_eq!(m.inbox.held(&pool_url).get(DAY7), None);
+    assert!(m.inbox.converting().is_empty());
+    assert_eq!(msat_held().await.unwrap(), 660);
+    let a = m.inbox.actions().pop().unwrap();
+    assert_eq!(
+        (a.kind.as_str(), a.ehash, a.msat),
+        ("convert", 64, Some(660))
+    );
+    assert_eq!(a.token, None);
+    assert_eq!(pool.day7("paid_msat"), 670);
+
+    // The pool's answer lost (and its restore too): the conversion stays
+    // saved and the ehash listed; converting again fetches it.
+    take(32).await;
+    *pool.lose_swaps.lock().unwrap() = 1;
+    *pool.lose_restores.lock().unwrap() = 1;
+    let e = m
+        .inbox
+        .convert(&pool_url, DAY7, &wallets)
+        .await
+        .unwrap_err();
+    assert!(e.contains("answer was lost"), "{e}");
+    assert_eq!(m.inbox.converting().len(), 1);
+    assert_eq!(m.inbox.held(&pool_url).get(DAY7), Some(&32));
+    // 97000/97 - 670 = 330.
+    assert_eq!(
+        m.inbox.convert(&pool_url, DAY7, &wallets).await.unwrap(),
+        (32, 330)
+    );
+    assert!(m.inbox.converting().is_empty());
+    assert_eq!(msat_held().await.unwrap(), 990);
+
+    // Refused outright: nothing saved, nothing taken.
+    take(32).await;
+    *pool.refuse_swaps.lock().unwrap() = 1;
+    let e = m
+        .inbox
+        .convert(&pool_url, DAY7, &wallets)
+        .await
+        .unwrap_err();
+    assert!(!e.contains("answer was lost"), "{e}");
+    assert!(m.inbox.converting().is_empty());
+    // Refused, and the pool can't say whether it took the ehash: saved.
+    // Next time the saved swap is refused again, the pool shows it never
+    // took the ehash, and a fresh conversion goes through.
+    *pool.refuse_swaps.lock().unwrap() = 1;
+    *pool.down_checks.lock().unwrap() = (0, 1);
+    let e = m
+        .inbox
+        .convert(&pool_url, DAY7, &wallets)
+        .await
+        .unwrap_err();
+    assert!(e.contains("answer was lost"), "{e}");
+    assert_eq!(m.inbox.converting().len(), 1);
+    *pool.refuse_swaps.lock().unwrap() = 1;
+    let (ehash, msat) = m.inbox.convert(&pool_url, DAY7, &wallets).await.unwrap();
+    assert_eq!(ehash, 32);
+    assert!(msat > 0);
+    assert!(m.inbox.converting().is_empty());
+
+    // Other holders keep moving the counters: it gives up, nothing taken.
+    take(32).await;
+    *pool.moved.lock().unwrap() = hashu_cli::ehash_swap::CONVERT_ATTEMPTS as u32;
+    let e = m
+        .inbox
+        .convert(&pool_url, DAY7, &wallets)
+        .await
+        .unwrap_err();
+    assert!(e.contains("spent_total"), "{e}");
+    assert!(m.inbox.converting().is_empty());
+    assert_eq!(m.inbox.held(&pool_url).get(DAY7), Some(&32));
+
+    // The pot is all paid: nothing is due.
+    {
+        let mut epochs = pool.epochs.lock().unwrap();
+        let day = epochs.iter_mut().find(|e| e["unit"] == DAY7).unwrap();
+        day["paid_msat"] = json!(1_000_000);
+    }
+    let e = m
+        .inbox
+        .convert(&pool_url, DAY7, &wallets)
+        .await
+        .unwrap_err();
+    assert!(e.contains("owes nothing more"), "{e}");
+
+    // Withdrawn: a token of that day's ehash, kept in the record too.
+    let held = m.inbox.proofs(&pool_url, DAY7);
+    let (token, ehash) = m.inbox.withdraw(&pool_url, DAY7).await.unwrap();
+    assert_eq!(ehash, 32);
+    let t: cdk::nuts::Token = token.parse().unwrap();
+    assert_eq!(t.unit(), Some(CurrencyUnit::Custom(DAY7.into())));
+    assert_eq!(u64::from(t.value().unwrap()), 32);
+    assert!(!pool.is_spent(&held));
+    assert_eq!(m.inbox.held(&pool_url).get(DAY7), None);
+    let a = m.inbox.actions().pop().unwrap();
+    assert_eq!((a.kind.as_str(), a.token), ("withdraw", Some(token)));
+
+    // Kept on disk.
+    let again = EhashInbox::in_data_dir(m._dir.path()).unwrap();
+    assert_eq!(again.actions().len(), 4);
 }

@@ -152,6 +152,56 @@ pub struct Epoch {
     pub issued_total: Option<u64>,
     #[serde(default)]
     pub pot_sats: Option<u64>,
+    #[serde(default)]
+    pub spent_total: Option<u64>,
+    #[serde(default)]
+    pub paid_msat: Option<u64>,
+    #[serde(default)]
+    pub settled_at: Option<u64>,
+}
+
+impl Epoch {
+    /// Where the day stands: `mining` (still open), `waiting` (closed, not
+    /// paid out yet) or `paid` (its pot is known: ehash swaps for msat).
+    pub fn stage(&self) -> &'static str {
+        if self.pot_sats.is_some() && self.paid_msat.is_some() {
+            "paid"
+        } else if self.settled_at.is_none() {
+            "mining"
+        } else {
+            "waiting"
+        }
+    }
+}
+
+/// msat a paid day pays for `amount` more of its ehash: its pot shared pro
+/// rata, minus what earlier swaps took (Hashpool's formula; the pool
+/// refuses any other output total). 0 when nothing is due.
+pub fn payout_msat(epoch: &Epoch, amount: u64) -> u64 {
+    let issued = u128::from(epoch.issued_total.unwrap_or(0));
+    if issued == 0 {
+        return 0;
+    }
+    let spent = u128::from(epoch.spent_total.unwrap_or(0));
+    let pot = u128::from(epoch.pot_sats.unwrap_or(0));
+    let paid = u128::from(epoch.paid_msat.unwrap_or(0));
+    let due = ((spent + u128::from(amount)) * pot * 1000 / issued).saturating_sub(paid);
+    u64::try_from(due).unwrap_or(u64::MAX)
+}
+
+/// The counters a swap that lost a race reports (code 11020): "...
+/// spent_total N, paid_sats M ..." in its detail.
+pub fn moved_counters(detail: &str) -> Option<(u64, u64)> {
+    let after = |key: &str| -> Option<u64> {
+        let i = detail.find(key)? + key.len();
+        let digits: String = detail[i..]
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    };
+    Some((after("spent_total")?, after("paid_sats")?))
 }
 
 /// A share quote the lookup lists.
@@ -523,16 +573,36 @@ pub struct SplitPlan {
     pub parts: Vec<Vec<SavedOutput>>,
 }
 
-/// A Cashu token of `proofs` at mint `mint_url`, in unit `unit`.
+/// A Cashu token of `proofs` at mint `mint_url`, in unit `unit` (`msat`
+/// and the other standard units as such, any other as custom).
 pub fn token(mint_url: &str, unit: &str, proofs: Proofs) -> Result<String, String> {
     let url: cdk::mint_url::MintUrl = mint_url.parse().map_err(|e| format!("mint URL: {e}"))?;
-    Ok(cdk::nuts::Token::new(
-        url,
-        proofs,
-        None,
-        cdk::nuts::CurrencyUnit::Custom(unit.into()),
-    )
-    .to_string())
+    let unit = match <cdk::nuts::CurrencyUnit as std::str::FromStr>::from_str(unit) {
+        Ok(cdk::nuts::CurrencyUnit::Custom(_)) | Err(_) => {
+            cdk::nuts::CurrencyUnit::Custom(unit.into())
+        }
+        Ok(standard) => standard,
+    };
+    Ok(cdk::nuts::Token::new(url, proofs, None, unit).to_string())
+}
+
+/// A swap of `inputs` for fresh outputs on `keyset` adding up to `amount`
+/// (one part), to save before it is sent (see [`Client::finish_split`]).
+pub fn plan_outputs(inputs: Proofs, keyset: &KeySet, amount: u64) -> Result<SplitPlan, String> {
+    let pre = outputs(keyset, &SplitTarget::None, amount)?;
+    Ok(SplitPlan {
+        inputs,
+        keyset: keyset.clone(),
+        parts: vec![pre
+            .secrets
+            .into_iter()
+            .map(|p| SavedOutput {
+                blinded: p.blinded_message,
+                secret: p.secret,
+                r: p.r,
+            })
+            .collect()],
+    })
 }
 
 /// Blank outputs adding up to `amount` on `keyset`.
@@ -629,6 +699,30 @@ mod tests {
         let pk = pubkey_hex(&key);
         assert_eq!(stratum_user(&key, "rig 1!"), format!("{pk}.rig1"));
         assert_eq!(stratum_user(&key, "!!"), format!("{pk}.{DEFAULT_WORKER}"));
+    }
+
+    #[test]
+    fn paid_days_pay_their_pot_pro_rata() {
+        let mut e: Epoch = serde_json::from_value(json!({"unit": "hash_x_1"})).unwrap();
+        assert_eq!(e.stage(), "mining");
+        assert_eq!(payout_msat(&e, 10), 0);
+        e.settled_at = Some(1);
+        assert_eq!(e.stage(), "waiting");
+        e.issued_total = Some(100);
+        e.spent_total = Some(10);
+        e.pot_sats = Some(1000);
+        e.paid_msat = Some(100_000);
+        assert_eq!(e.stage(), "paid");
+        // (10 + 10) * 1000 * 1000 / 100 - 100000
+        assert_eq!(payout_msat(&e, 10), 100_000);
+        e.paid_msat = Some(10_000_000);
+        assert_eq!(payout_msat(&e, 10), 0);
+        assert_eq!(
+            moved_counters("epoch moved: spent_total 12, paid_sats 3400 now"),
+            Some((12, 3400))
+        );
+        assert_eq!(moved_counters("spent_total x"), None);
+        assert_eq!(moved_counters("nothing"), None);
     }
 
     #[test]

@@ -94,6 +94,44 @@ struct File {
     /// Past swaps, oldest first.
     #[serde(default)]
     swaps: Vec<SwapRecord>,
+    /// What the operator did with held ehash, oldest first.
+    #[serde(default)]
+    actions: Vec<Action>,
+    /// Conversions sent to the pool whose answer hasn't come back, by
+    /// `"<mint> <unit>"`.
+    #[serde(default)]
+    converting: BTreeMap<String, Converting>,
+}
+
+/// A conversion of held ehash for msat, saved before it is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Converting {
+    pub ehash: u64,
+    pub msat: u64,
+    pub plan: SplitPlan,
+}
+
+/// Requests one conversion may send while the pool keeps answering that
+/// the day's counters moved (another holder converted first).
+pub const CONVERT_ATTEMPTS: usize = 4;
+
+/// One operator action on held ehash (see [`EhashInbox::convert`],
+/// [`EhashInbox::withdraw`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Action {
+    pub at_ms: u64,
+    pub mint: String,
+    pub unit: String,
+    /// `convert` (ehash swapped for msat at the pool) or `withdraw`
+    /// (handed to the operator as a token).
+    pub kind: String,
+    pub ehash: u64,
+    /// msat the pool paid, for a conversion.
+    #[serde(default)]
+    pub msat: Option<u64>,
+    /// The token handed out, for a withdrawal (so it is never lost).
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 /// The ehash the mine holds, and its swaps.
@@ -184,6 +222,211 @@ impl EhashInbox {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Hold `proofs`, already the mine's own (e.g. restored from a
+    /// backup), as `unit` ehash from `mint`.
+    pub fn hold(&self, mint: &str, unit: &str, proofs: Proofs) -> Result<(), String> {
+        self.change(|f| {
+            f.held
+                .entry(mint.to_string())
+                .or_default()
+                .entry(unit.to_string())
+                .or_default()
+                .extend(proofs)
+        })
+    }
+
+    /// Past operator actions, oldest first.
+    pub fn actions(&self) -> Vec<Action> {
+        self.file.lock().unwrap().actions.clone()
+    }
+
+    fn act(&self, a: Action, mint: &str, unit: &str) -> Result<(), String> {
+        self.change(|f| {
+            if let Some(units) = f.held.get_mut(mint) {
+                units.remove(unit);
+            }
+            f.actions.push(a);
+            if f.actions.len() > MAX_RECORDS {
+                let extra = f.actions.len() - MAX_RECORDS;
+                f.actions.drain(..extra);
+            }
+        })
+    }
+
+    /// Hand all of `unit`'s ehash at `mint` to the operator as a Cashu
+    /// token, and stop holding it. The token is also kept in the action
+    /// record.
+    pub async fn withdraw(&self, mint: &str, unit: &str) -> Result<(String, u64), String> {
+        let _turn = self.turn.lock().await;
+        let proofs = self.proofs(mint, unit);
+        if proofs.is_empty() {
+            return Err(format!("the mine holds no {unit} from {mint}"));
+        }
+        let ehash = hashpool::total(&proofs);
+        let token = hashpool::token(mint, unit, proofs)?;
+        self.act(
+            Action {
+                at_ms: now_ms(),
+                mint: mint.into(),
+                unit: unit.into(),
+                kind: "withdraw".into(),
+                ehash,
+                msat: None,
+                token: Some(token.clone()),
+            },
+            mint,
+            unit,
+        )?;
+        tracing::info!(mint, unit, ehash, "operator withdrew held ehash");
+        Ok((token, ehash))
+    }
+
+    /// Conversions whose pool answer was lost (see [`Self::convert`]).
+    pub fn converting(&self) -> BTreeMap<String, Converting> {
+        self.file.lock().unwrap().converting.clone()
+    }
+
+    /// Swap all of a paid day's ehash at `mint` for msat at the pool's
+    /// payout formula, kept in the mine's msat wallet there (`wallets`).
+    /// The swap is saved before it is sent: if the pool's answer is lost,
+    /// the ehash stays listed and the next call fetches it (NUT-09).
+    /// Returns the ehash and the msat.
+    pub async fn convert(
+        &self,
+        mint: &str,
+        unit: &str,
+        wallets: &crate::sat_mints::SatInbox,
+    ) -> Result<(u64, u64), String> {
+        let _turn = self.turn.lock().await;
+        let client = hashpool::Client::new(mint);
+        let key = format!("{mint} {unit}");
+        let lost = |e: &str| {
+            tracing::error!(mint, unit, error = %e, "ehash conversion sent; the pool's answer was lost");
+            format!(
+                "{mint} took the ehash but its answer was lost ({e}); convert again to fetch it"
+            )
+        };
+        let saved = self.file.lock().unwrap().converting.get(&key).cloned();
+        if let Some(c) = saved {
+            match client.finish_split(&c.plan).await {
+                Ok(mut parts) => {
+                    let msat = parts.pop().unwrap_or_default();
+                    return self.converted(mint, unit, c.ehash, msat, wallets).await;
+                }
+                Err(e) if client.all_unspent(&c.plan.inputs).await == Ok(true) => {
+                    tracing::warn!(mint, unit, error = %e, "the pool never took a saved conversion; starting over");
+                    self.change(|f| f.converting.remove(&key))?;
+                }
+                Err(e) => return Err(lost(&e)),
+            }
+        }
+        let proofs = self.proofs(mint, unit);
+        if proofs.is_empty() {
+            return Err(format!("the mine holds no {unit} from {mint}"));
+        }
+        let mut day = client
+            .epochs()
+            .await?
+            .into_iter()
+            .find(|e| e.unit == unit)
+            .ok_or_else(|| format!("{mint} doesn't list {unit} among its days"))?;
+        if day.stage() != "paid" {
+            return Err(format!("{mint} hasn't paid out {unit} yet"));
+        }
+        let keyset = client.keyset("msat").await?;
+        let ehash = hashpool::total(&proofs);
+        let mut last = String::new();
+        for _ in 0..CONVERT_ATTEMPTS {
+            let msat = hashpool::payout_msat(&day, ehash);
+            if msat == 0 {
+                return Err(format!("{mint} owes nothing more for {unit}"));
+            }
+            let plan = hashpool::plan_outputs(proofs.clone(), &keyset, msat)?;
+            let c = Converting {
+                ehash,
+                msat,
+                plan: plan.clone(),
+            };
+            self.change(|f| f.converting.insert(key.clone(), c))?;
+            match client.finish_split(&plan).await {
+                Ok(mut parts) => {
+                    let msat = parts.pop().unwrap_or_default();
+                    return self.converted(mint, unit, ehash, msat, wallets).await;
+                }
+                Err(e) => {
+                    if let Some((spent, paid)) = hashpool::moved_counters(&e) {
+                        // Refused, nothing taken: size it again.
+                        day.spent_total = Some(spent);
+                        day.paid_msat = Some(paid);
+                        last = e;
+                        continue;
+                    }
+                    if client.all_unspent(&proofs).await == Ok(true) {
+                        self.change(|f| f.converting.remove(&key))?;
+                        return Err(e);
+                    }
+                    return Err(lost(&e));
+                }
+            }
+        }
+        self.change(|f| f.converting.remove(&key))?;
+        Err(last)
+    }
+
+    /// The pool paid `msat` for `unit`'s ehash: keep it, stop holding the
+    /// ehash, record it.
+    async fn converted(
+        &self,
+        mint: &str,
+        unit: &str,
+        ehash: u64,
+        msat: Proofs,
+        wallets: &crate::sat_mints::SatInbox,
+    ) -> Result<(u64, u64), String> {
+        let total = hashpool::total(&msat);
+        // Never drop the msat: if the wallet won't keep them, the record
+        // holds them as a token.
+        let kept = wallets
+            .keep(mint, CurrencyUnit::Msat, msat.clone())
+            .await
+            .map_err(|e| e.to_string());
+        let token = match &kept {
+            Ok(()) => None,
+            Err(e) => {
+                tracing::error!(mint, error = %e, "converted ehash, but the msat wallet refused them");
+                hashpool::token(mint, "msat", msat).ok()
+            }
+        };
+        let key = format!("{mint} {unit}");
+        self.change(|f| f.converting.remove(&key))?;
+        self.act(
+            Action {
+                at_ms: now_ms(),
+                mint: mint.into(),
+                unit: unit.into(),
+                kind: "convert".into(),
+                ehash,
+                msat: Some(total),
+                token,
+            },
+            mint,
+            unit,
+        )?;
+        if let Err(e) = kept {
+            return Err(format!(
+                "converted to {total} msat, but the mine couldn't keep them ({e}); they are in the action record as a token"
+            ));
+        }
+        tracing::info!(
+            mint,
+            unit,
+            ehash,
+            msat = total,
+            "operator converted held ehash to msat"
+        );
+        Ok((ehash, total))
     }
 
     /// What the operator sees for `mint`: ehash held per unit, TiH issued

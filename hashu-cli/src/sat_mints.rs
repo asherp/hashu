@@ -70,19 +70,88 @@ impl SatInbox {
 
     /// The mine's `sat` wallet at `mint_url`.
     pub async fn wallet(&self, mint_url: &str) -> anyhow::Result<Wallet> {
+        self.wallet_in(mint_url, CurrencyUnit::Sat).await
+    }
+
+    /// The mine's wallet in `unit` at `mint_url` (`msat` at an ehash pool
+    /// holds what the mine's ehash converted to, see
+    /// [`crate::ehash_swap`]).
+    pub async fn wallet_in(&self, mint_url: &str, unit: CurrencyUnit) -> anyhow::Result<Wallet> {
+        let key = format!("{unit} {mint_url}");
         let mut map = self.wallets.lock().await;
-        if let Some(w) = map.get(mint_url) {
+        if let Some(w) = map.get(&key) {
             return Ok(w.clone());
         }
-        let w = Wallet::new(
-            mint_url,
-            CurrencyUnit::Sat,
-            self.db.clone(),
-            self.seed,
-            None,
-        )?;
-        map.insert(mint_url.to_string(), w.clone());
+        let w = Wallet::new(mint_url, unit, self.db.clone(), self.seed, None)?;
+        map.insert(key, w.clone());
         Ok(w)
+    }
+
+    /// Keep `proofs` (already the mine's, in `unit` at `mint_url`) in its
+    /// wallet there.
+    pub async fn keep(
+        &self,
+        mint_url: &str,
+        unit: CurrencyUnit,
+        proofs: cdk::nuts::Proofs,
+    ) -> anyhow::Result<()> {
+        let w = self.wallet_in(mint_url, unit.clone()).await?;
+        let url: cdk::mint_url::MintUrl = mint_url.parse()?;
+        let infos = proofs
+            .into_iter()
+            .map(|p| {
+                cdk::types::ProofInfo::new(p, url.clone(), cdk::nuts::State::Unspent, unit.clone())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        w.localstore.update_proofs(infos, vec![]).await?;
+        Ok(())
+    }
+
+    /// What the mine holds in `unit` at `mint_url`.
+    pub async fn balance_in(&self, mint_url: &str, unit: CurrencyUnit) -> anyhow::Result<u64> {
+        Ok(u64::from(
+            self.wallet_in(mint_url, unit)
+                .await?
+                .total_balance()
+                .await?,
+        ))
+    }
+
+    /// Pay `invoice` from what the mine holds in `unit` at `mint_url`.
+    /// Returns the amount and the fee paid, in `unit`.
+    pub async fn pay_from(
+        &self,
+        mint_url: &str,
+        unit: CurrencyUnit,
+        invoice: &str,
+    ) -> anyhow::Result<(u64, u64)> {
+        let w = self.wallet_in(mint_url, unit).await?;
+        let quote = w
+            .melt_quote(
+                PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+                invoice.to_string(),
+                None,
+                None,
+            )
+            .await?;
+        let have = u64::from(w.total_balance().await?);
+        let need = u64::from(quote.amount) + u64::from(quote.fee_reserve);
+        if have < need {
+            anyhow::bail!(
+                "this needs {need} ({} plus up to {} in fees); the mine holds {have} there",
+                quote.amount,
+                quote.fee_reserve
+            );
+        }
+        let done = w
+            .prepare_melt(&quote.id, HashMap::new())
+            .await?
+            .confirm()
+            .await?;
+        if done.state() != cdk::nuts::MeltQuoteState::Paid {
+            anyhow::bail!("the payment is {} at the pool", done.state());
+        }
+        Ok((u64::from(done.amount()), u64::from(done.fee_paid())))
     }
 
     /// Sats left at `mint_url`: unused fee reserves of past melts.

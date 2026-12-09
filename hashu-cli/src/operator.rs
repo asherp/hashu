@@ -992,21 +992,70 @@ async fn set_sat_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Resp
 }
 
 /// `GET /api/ehash-mints`: the ehash pools whose ehash the mine swaps for
-/// TiH, each with the ehash the mine holds there (per pool unit) and the
-/// TiH it has issued for it.
+/// TiH, each with the ehash the mine holds there (per day, with where the
+/// day stands at the pool), the msat it converted to, and the TiH issued.
 async fn ehash_mints(State(s): State<Arc<OperatorState>>) -> Response {
-    Json(ehash_mints_json(&s)).into_response()
+    Json(ehash_mints_json(&s).await).into_response()
 }
 
-fn ehash_mints_json(s: &OperatorState) -> Value {
+/// How long the pool gets to list its days for the operator's view.
+const EHASH_EPOCHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn ehash_mints_json(s: &OperatorState) -> Value {
     let inbox = s.checkout.ehash_inbox.as_deref();
-    let mints: Vec<Value> = s
-        .controls
-        .trusted_ehash_mints()
+    let mut mints = Vec::new();
+    for url in s.controls.trusted_ehash_mints() {
+        let held = inbox.map(|i| i.summary(&url));
+        let units = inbox.map(|i| i.held(&url)).unwrap_or_default();
+        let converting = inbox.map(|i| i.converting()).unwrap_or_default();
+        // Where each held day stands, if the pool answers in time.
+        let epochs = if units.is_empty() {
+            Vec::new()
+        } else {
+            tokio::time::timeout(
+                EHASH_EPOCHS_TIMEOUT,
+                hashu_mint::hashpool::Client::new(&url).epochs(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+        };
+        let days: Vec<Value> = units
+            .iter()
+            .map(|(unit, ehash)| {
+                let e = epochs.iter().find(|e| &e.unit == unit);
+                json!({
+                    "unit": unit,
+                    "ehash": ehash,
+                    "number": e.and_then(|e| e.number),
+                    "stage": e.map(|e| e.stage()),
+                    "share_scale": e.and_then(|e| e.share_scale),
+                    "msat_due": e
+                        .filter(|e| e.stage() == "paid")
+                        .map(|e| hashu_mint::hashpool::payout_msat(e, *ehash)),
+                    // A conversion whose answer was lost: Convert fetches it.
+                    "converting": converting.contains_key(&format!("{url} {unit}")),
+                })
+            })
+            .collect();
+        let msat = match &s.checkout.sat_inbox {
+            Some(w) => w.balance_in(&url, cdk::nuts::CurrencyUnit::Msat).await.ok(),
+            None => None,
+        };
+        mints.push(json!({ "url": url, "held": held, "days": days, "msat": msat }));
+    }
+    let actions: Vec<Value> = inbox
+        .map(|i| i.actions())
+        .unwrap_or_default()
         .into_iter()
-        .map(|url| {
-            let held = inbox.map(|i| i.summary(&url));
-            json!({ "url": url, "held": held })
+        .rev()
+        .take(20)
+        .map(|a| {
+            json!({
+                "at_ms": a.at_ms, "mint": a.mint, "unit": a.unit, "kind": a.kind,
+                "ehash": a.ehash, "msat": a.msat, "token": a.token,
+            })
         })
         .collect();
     json!({
@@ -1014,17 +1063,27 @@ fn ehash_mints_json(s: &OperatorState) -> Value {
         "max": MAX_TRUSTED_EHASH_MINTS,
         // False when the mine keeps no ehash store (no data dir).
         "enabled": inbox.is_some(),
+        "actions": actions,
     })
 }
 
-/// `POST /api/ehash-mints` `{ "add": url }` or `{ "remove": url }`: swap a
-/// pool's ehash for TiH, or stop. A pool is checked before it is added: it
-/// must publish its ehash epochs (`GET /v1/ehash/epochs`).
+/// `POST /api/ehash-mints`, one of:
+/// - `{ "add": url }` / `{ "remove": url }`: swap a pool's ehash for TiH,
+///   or stop. A pool is checked before it is added: it must publish its
+///   ehash epochs (`GET /v1/ehash/epochs`).
+/// - `{ "withdraw": { mint, unit } }`: hand that day's held ehash to the
+///   operator as a token (answer `token`).
+/// - `{ "convert": { mint, unit } }`: swap a paid day's held ehash for msat
+///   at the pool, kept in the mine's msat wallet there.
+/// - `{ "pay": { mint, invoice } }`: pay a Lightning invoice from that msat.
+///
+/// Answers the list as `GET` does, plus `done` for an action.
 async fn set_ehash_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     let v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad(format!("invalid JSON: {e}")),
     };
+    let mut done = Value::Null;
     if let Some(url) = v["remove"].as_str() {
         if s.controls.remove_trusted_ehash_mint(url) {
             tracing::info!(mint = url, "operator stopped taking ehash from a pool");
@@ -1048,10 +1107,64 @@ async fn set_ehash_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Re
             return bad(e);
         }
         tracing::info!(mint = %url, "operator takes ehash from a pool");
+    } else if let Some((kind, a)) = ["withdraw", "convert", "pay"]
+        .iter()
+        .find_map(|k| v[*k].as_object().map(|a| (*k, a)))
+    {
+        let Some(inbox) = s.checkout.ehash_inbox.as_deref() else {
+            return bad("this mine keeps no ehash".into());
+        };
+        // Held ehash may be from a pool the operator since removed.
+        let Ok(mint) =
+            normalize_mint_url(a.get("mint").and_then(Value::as_str).unwrap_or_default())
+        else {
+            return bad("mint must be the pool's URL".into());
+        };
+        let unit = a.get("unit").and_then(Value::as_str).unwrap_or_default();
+        let result = match kind {
+            "withdraw" => inbox
+                .withdraw(&mint, unit)
+                .await
+                .map(|(token, ehash)| json!({ "token": token, "ehash": ehash })),
+            "convert" => match &s.checkout.sat_inbox {
+                Some(w) => inbox
+                    .convert(&mint, unit, w)
+                    .await
+                    .map(|(ehash, msat)| json!({ "ehash": ehash, "msat": msat })),
+                None => Err("this mine keeps no msat wallet".into()),
+            },
+            _ => {
+                let invoice = a
+                    .get("invoice")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                match (&s.checkout.sat_inbox, invoice.is_empty()) {
+                    (_, true) => Err("invoice must be a Lightning invoice".into()),
+                    (None, _) => Err("this mine keeps no msat wallet".into()),
+                    (Some(w), false) => w
+                        .pay_from(&mint, cdk::nuts::CurrencyUnit::Msat, invoice)
+                        .await
+                        .map(|(msat, fee)| {
+                            tracing::info!(mint = %mint, msat, fee, "operator paid an invoice from converted ehash");
+                            json!({ "msat": msat, "fee_msat": fee })
+                        })
+                        .map_err(|e| e.to_string()),
+                }
+            }
+        };
+        match result {
+            Ok(d) => done = d,
+            Err(e) => return bad(e),
+        }
     } else {
-        return bad("send { \"add\": url } or { \"remove\": url }".into());
+        return bad(
+            "send { \"add\": url }, { \"remove\": url }, or { \"withdraw\" | \"convert\": { mint, unit } }, { \"pay\": { mint, invoice } }".into(),
+        );
     }
-    Json(ehash_mints_json(&s)).into_response()
+    let mut out = ehash_mints_json(&s).await;
+    out["done"] = done;
+    Json(out).into_response()
 }
 
 /// `POST /api/test-mint` `{ "amount_tih": n }`: mint TiH without payment
