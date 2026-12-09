@@ -32,6 +32,7 @@ pub mod proxy;
 pub mod redeem_request;
 pub mod refusals;
 pub mod reliability;
+pub mod sat_mints;
 pub mod share_stream;
 pub mod stratum_addr;
 pub mod supplier;

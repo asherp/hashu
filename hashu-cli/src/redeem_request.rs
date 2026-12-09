@@ -27,6 +27,23 @@
 //! Every refusal at step 3 leaves the proofs unspent, so the paying wallet
 //! can reclaim them. Requests live in memory: a restart forgets unpaid ones
 //! (the pay endpoint then answers 404 and spends nothing).
+//!
+//! Sats: with `"unit": "sat"` the request asks for sats instead, from any
+//! of the sat mints the operator trusts (listed strictly), and the
+//! redemption is bought with them first: the mine opens a Lightning
+//! invoice for the TiH on its own node, quotes each trusted mint's fee to
+//! pay it, and asks for the invoice plus the largest fee. On payment it
+//! melts the sats at their mint into that invoice (see
+//! [`crate::sat_mints`]), mints the TiH, and redeems them as above. Proofs
+//! the paying mint refuses, or too few sats, are refused before anything
+//! is spent.
+//!
+//! Other mints: a TiH request names only this mine, strictly (no `mp`).
+//! What decides is the proofs, not the URL in the payload: they must be
+//! signed by one of this mine's keysets. TiH from another mine is refused
+//! before anything is spent, with the mine it came from named. Each mine's
+//! TiH are its own rigs' hashes, so this mine can't deliver another's, and
+//! Hashu never takes in vouchers it can't redeem itself.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -47,8 +64,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::checkout::{
-    allow_any_origin, blank_outputs, err, fresh_wallet, inspect_token, now_ms, open_redemption,
-    preflight, qr_svg, stop_hash, CheckoutState, RedeemTarget,
+    all_keysets, allow_any_origin, blank_outputs, err, fewest_proofs, fresh_wallet, inspect_token,
+    new_quote, now_ms, open_redemption, preflight, qr_svg, stop_hash, CheckoutState, RedeemTarget,
 };
 
 /// How long an unpaid request stays payable.
@@ -79,7 +96,23 @@ struct Pending {
     fallbacks: Vec<hashu_core::redemption::PoolTarget>,
     blanks: Option<Vec<BlindedMessage>>,
     stop_hash: Option<String>,
+    /// Paid in sats from a trusted mint, not in TiH.
+    sat: Option<SatPay>,
     stage: Stage,
+}
+
+/// A request paid in sats: the purchase it makes first.
+#[derive(Debug, Clone)]
+struct SatPay {
+    /// The wallet holding the TiH mint quote, which mints the TiH.
+    wallet: cdk::wallet::Wallet,
+    /// This mine's mint quote for the TiH, and its Lightning invoice.
+    quote_id: String,
+    invoice: String,
+    /// Sats asked: the invoice plus the largest fee reserve.
+    amount_sats: u64,
+    /// The trusted mints that quoted, as listed in the request.
+    mints: Vec<String>,
 }
 
 impl Pending {
@@ -201,7 +234,8 @@ struct Nut18Request<'a> {
     t: Vec<Transport<'a>>,
 }
 
-/// `"creqA" + base64_urlsafe(CBOR(request))`.
+/// `"creqA" + base64_urlsafe(CBOR(request))`, for `amount_tih` TiH from
+/// this mine.
 pub fn encode_request(
     id: &str,
     amount_tih: u64,
@@ -210,12 +244,31 @@ pub fn encode_request(
     pay_url: &str,
 ) -> anyhow::Result<String> {
     let unit = CurrencyUnit::Custom("tih".into());
+    encode(
+        id,
+        amount_tih,
+        &unit,
+        std::slice::from_ref(mint),
+        description,
+        pay_url,
+    )
+}
+
+/// [`encode_request`] for `amount` of `unit` from any of `mints`.
+fn encode(
+    id: &str,
+    amount: u64,
+    unit: &CurrencyUnit,
+    mints: &[MintUrl],
+    description: &str,
+    pay_url: &str,
+) -> anyhow::Result<String> {
     let req = Nut18Request {
         i: id,
-        a: amount_tih,
-        u: &unit,
+        a: amount,
+        u: unit,
         s: true,
-        m: std::slice::from_ref(mint),
+        m: mints,
         d: description,
         t: vec![Transport {
             t: "post",
@@ -294,6 +347,16 @@ async fn create(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
         Ok(m) => m,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let in_sats = match v["unit"].as_str() {
+        None | Some("tih") => false,
+        Some("sat") => true,
+        Some(u) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!("unit must be \"tih\" or \"sat\", not {u}"),
+            )
+        }
+    };
     let id = new_request_id();
     let base = s.public_url.trim_end_matches('/');
     let pay_url = format!("{base}/checkout/api/redeem-request/{id}/pay");
@@ -301,10 +364,39 @@ async fn create(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
         "Redeem {amount_tih} TiH as hashrate to {} as {}",
         target.pool_url, target.worker
     );
-    let request = match encode_request(&id, amount_tih, &mint, &description, &pay_url) {
+    let sat = if in_sats {
+        match sat_purchase(&s, amount_tih).await {
+            Ok(p) => Some(p),
+            Err(r) => return r,
+        }
+    } else {
+        None
+    };
+    let encoded = match &sat {
+        Some(p) => {
+            let mints: Vec<MintUrl> = p
+                .mints
+                .iter()
+                .filter_map(|m| MintUrl::from_str(m).ok())
+                .collect();
+            let description = format!("{description}, bought with sats");
+            encode(
+                &id,
+                p.amount_sats,
+                &CurrencyUnit::Sat,
+                &mints,
+                &description,
+                &pay_url,
+            )
+        }
+        None => encode_request(&id, amount_tih, &mint, &description, &pay_url),
+    };
+    let request = match encoded {
         Ok(r) => r,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let amount_sats = sat.as_ref().map(|p| p.amount_sats);
+    let mints = sat.as_ref().map(|p| p.mints.clone());
     s.redeem_requests.insert(
         id.clone(),
         Pending {
@@ -316,15 +408,19 @@ async fn create(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
             fallbacks: target.fallbacks,
             blanks,
             stop_hash,
+            sat,
             stage: Stage::Unpaid,
         },
     );
-    tracing::info!(request = %id, amount_tih, "redemption payment request created");
+    tracing::info!(request = %id, amount_tih, ?amount_sats, "redemption payment request created");
     Json(json!({
         "id": id,
         "request": request,
         "qr": qr_svg(&request),
         "amount_tih": amount_tih,
+        "unit": if amount_sats.is_some() { "sat" } else { "tih" },
+        "amount_sats": amount_sats,
+        "mints": mints,
         "description": description,
         "pay_url": pay_url,
         "status_url": format!("/checkout/api/redeem-request/{id}"),
@@ -391,19 +487,29 @@ async fn pay(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>, body: 
             "the payload's id is for another payment request",
         );
     }
-    if let Some(u) = &p.unit {
-        if !matches!(u, CurrencyUnit::Custom(u) if u.eq_ignore_ascii_case("tih")) {
-            return err(
-                StatusCode::BAD_REQUEST,
-                format!("this request asks for TiH, not {u}"),
-            );
-        }
-    }
     if p.proofs.is_empty() {
         return err(StatusCode::BAD_REQUEST, "the payment holds no proofs");
     }
+    let in_sats = match s.redeem_requests.get(&id) {
+        Some(r) => r.sat.is_some(),
+        None => return not_found(),
+    };
+    if let Some(u) = &p.unit {
+        let fits = if in_sats {
+            *u == CurrencyUnit::Sat
+        } else {
+            matches!(u, CurrencyUnit::Custom(u) if u.eq_ignore_ascii_case("tih"))
+        };
+        if !fits {
+            let want = if in_sats { "sats" } else { "TiH" };
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!("this request asks for {want}, not {u}"),
+            );
+        }
+    }
     // Vouchers dated to an epoch that hasn't started: the plain refusal.
-    if let Some(e) = &s.epochs {
+    if let (Some(e), false) = (&s.epochs, in_sats) {
         let ids: Vec<String> = p.proofs.iter().map(|x| x.keyset_id.to_string()).collect();
         if let Some((_, msg)) =
             crate::epochs::future_inputs_refusal(e, ids.iter().map(String::as_str))
@@ -445,16 +551,26 @@ async fn pay(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>, body: 
 }
 
 async fn settle(s: &CheckoutState, pending: &Pending, p: Payload) -> Result<Value, Response> {
+    if let Some(sat) = &pending.sat {
+        return settle_sats(s, pending, sat, p).await;
+    }
     // The token the payload amounts to, named by our public URL whatever
     // URL the wallet knows us by: the keysets decide whether the proofs
     // are ours.
     let mint = MintUrl::from_str(&s.public_url)
         .or_else(|_| MintUrl::from_str(p.mint.as_deref().unwrap_or_default()))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let raw = Token::new(mint, p.proofs, p.memo, CurrencyUnit::Custom("tih".into())).to_string();
+    let token = Token::new(mint, p.proofs, p.memo, CurrencyUnit::Custom("tih".into()));
+    let raw = token.to_string();
     let wallet = fresh_wallet(&s.internal_url)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let keysets = all_keysets(&wallet)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    if token.proofs(&keysets).is_err() {
+        return Err(other_mint_refusal(p.mint.as_deref()));
+    }
     let checked = inspect_token(&wallet, &raw).await?;
     if checked.unspent_tih < pending.amount_tih {
         return Err(err(
@@ -476,6 +592,242 @@ async fn settle(s: &CheckoutState, pending: &Pending, p: Payload) -> Result<Valu
     .await
 }
 
+/// Start the purchase a sat request makes: a Lightning invoice for
+/// `amount_tih` from this mine, and the trusted mints' fees to pay it.
+async fn sat_purchase(s: &CheckoutState, amount_tih: u64) -> Result<SatPay, Response> {
+    let Some(inbox) = &s.sat_inbox else {
+        return Err(no_sats());
+    };
+    let trusted = s.controls.trusted_sat_mints();
+    if trusted.is_empty() || !s.methods.iter().any(|m| m == "bolt11") {
+        return Err(no_sats());
+    }
+    if s.controls.issuance_paused() {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the operator has paused sales; try again later",
+        ));
+    }
+    if let Err(e) = s
+        .controls
+        .capacity
+        .check(amount_tih, hashu_mint::capacity::now_ms())
+    {
+        return Err(err(StatusCode::CONFLICT, e));
+    }
+    let wallet = fresh_wallet(&s.internal_url)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let (quote_id, invoice) = new_quote(s, &wallet, "bolt11", amount_tih)
+        .await
+        .map_err(|e| {
+            err(
+                StatusCode::BAD_GATEWAY,
+                format!("mint refused the quote: {e}"),
+            )
+        })?;
+    let invoice_sats = cdk::lightning_invoice::Bolt11Invoice::from_str(&invoice)
+        .ok()
+        .and_then(|i| i.amount_milli_satoshis())
+        .map(|m| m.div_ceil(1000))
+        .ok_or_else(|| err(StatusCode::BAD_GATEWAY, "the mine's invoice has no amount"))?;
+    // Each trusted mint's fee to pay it; a mint that doesn't answer in
+    // time is left out of this request.
+    let inv = invoice.as_str();
+    let quotes = futures::future::join_all(trusted.iter().map(|m| async move {
+        let r = tokio::time::timeout(FEE_QUOTE_TIMEOUT, inbox.fee_reserve(m, inv)).await;
+        match r {
+            Ok(Ok(fee)) => Ok((m.clone(), fee)),
+            Ok(Err(e)) => {
+                tracing::warn!(mint = %m, error = %e, "trusted sat mint wouldn't quote");
+                Err(format!("{m}: {e}"))
+            }
+            Err(_) => {
+                tracing::warn!(mint = %m, "trusted sat mint didn't quote in time");
+                Err(format!("{m}: no answer in time"))
+            }
+        }
+    }))
+    .await;
+    let (quoted, failed): (Vec<_>, Vec<_>) = quotes.into_iter().partition(Result::is_ok);
+    let quoted: Vec<(String, u64)> = quoted.into_iter().flatten().collect();
+    if quoted.is_empty() {
+        let why: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "none of the sat mints this mine takes could quote paying for it ({}); try again later or pay in TiH",
+                why.join("; ")
+            ),
+        ));
+    }
+    let fees: Vec<u64> = quoted.iter().map(|(_, f)| *f).collect();
+    Ok(SatPay {
+        wallet,
+        quote_id,
+        invoice,
+        amount_sats: invoice_sats + crate::sat_mints::fee_allowance(&fees),
+        mints: quoted.into_iter().map(|(m, _)| m).collect(),
+    })
+}
+
+/// How long a trusted mint gets to quote its fee.
+const FEE_QUOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the mine waits for its own invoice to show paid.
+const INVOICE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn no_sats() -> Response {
+    err(
+        StatusCode::BAD_REQUEST,
+        "this mine takes no sats from other mints: pay in TiH",
+    )
+}
+
+/// Pay a sat request: melt the sats at their mint into the mine's
+/// invoice, mint the TiH, and redeem them.
+async fn settle_sats(
+    s: &CheckoutState,
+    pending: &Pending,
+    sat: &SatPay,
+    p: Payload,
+) -> Result<Value, Response> {
+    let named = p.mint.as_deref().unwrap_or_default();
+    let mint = sat
+        .mints
+        .iter()
+        .find(|m| crate::operator::normalize_mint_url(named).is_ok_and(|n| n == **m))
+        .cloned()
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "this request takes sats only from {}; nothing was spent",
+                    sat.mints.join(", ")
+                ),
+            )
+        })?;
+    // The operator may have stopped trusting it since the request.
+    if !s.controls.trusts_sat_mint(&mint) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("this mine no longer takes sats from {mint}; nothing was spent"),
+        ));
+    }
+    let inbox = s.sat_inbox.as_ref().ok_or_else(no_sats)?;
+    use crate::sat_mints::PayError;
+    match inbox.pay_invoice(&mint, &sat.invoice, p.proofs).await {
+        Ok(()) => {}
+        Err(PayError::Short { have, need }) => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{mint} needs {need} sats to pay for this (invoice and its fee); the payment holds {have}. Nothing was spent"
+                ),
+            ))
+        }
+        Err(PayError::Mint(e)) => {
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                format!("{mint} couldn't quote the payment: {e}. Nothing was spent"),
+            ))
+        }
+        Err(PayError::Refused(e)) => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("{mint} refused these sats: {e}. Nothing was spent"),
+            ))
+        }
+        Err(PayError::Failed(e)) => {
+            tracing::error!(mint = %mint, quote = %sat.quote_id, error = %e, "melting a sat payment failed after it was sent");
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                format!("{mint} took the sats but its Lightning payment failed: {e}. Ask the mine's operator, who can see it"),
+            ));
+        }
+    }
+    tracing::info!(mint = %mint, quote = %sat.quote_id, "sat payment melted into the mine's invoice");
+    // The invoice is paid: mint the TiH once the mine sees it.
+    let proofs = mint_paid_quote(sat).await?;
+    let token = Token::new(
+        MintUrl::from_str(&s.public_url).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?,
+        proofs,
+        None,
+        CurrencyUnit::Custom("tih".into()),
+    )
+    .to_string();
+    let checked = inspect_token(&sat.wallet, &token).await?;
+    open_redemption(
+        s,
+        &sat.wallet,
+        checked,
+        &pending.target(),
+        pending.blanks.clone(),
+        pending.stop_hash.clone(),
+    )
+    .await
+}
+
+/// Mint the TiH of `sat`'s quote once the mine sees its invoice paid.
+async fn mint_paid_quote(sat: &SatPay) -> Result<cdk::nuts::Proofs, Response> {
+    let deadline = tokio::time::Instant::now() + INVOICE_WAIT;
+    loop {
+        let paid = sat
+            .wallet
+            .check_mint_quote_status(&sat.quote_id)
+            .await
+            .is_ok_and(|q| {
+                matches!(
+                    q.state,
+                    cdk::nuts::MintQuoteState::Paid | cdk::nuts::MintQuoteState::Issued
+                )
+            });
+        if paid {
+            let amount = sat
+                .wallet
+                .localstore
+                .get_mint_quote(&sat.quote_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|q| q.amount)
+                .map_or(0, u64::from);
+            return sat
+                .wallet
+                .mint(&sat.quote_id, fewest_proofs(amount), None)
+                .await
+                .map_err(|e| {
+                    tracing::error!(quote = %sat.quote_id, error = %e, "paid in sats, but minting failed");
+                    err(StatusCode::BAD_GATEWAY, format!("paid, but minting failed: {e}"))
+                });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::error!(quote = %sat.quote_id, "sat payment melted but the invoice never showed paid");
+            return Err(err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "the sats were sent but the mine hasn't seen its invoice paid yet. Ask the mine's operator, who can see it",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// Why TiH from another mint can't pay a request here.
+fn other_mint_refusal(named: Option<&str>) -> Response {
+    let from = named.map(str::trim).filter(|m| !m.is_empty()).map_or_else(
+        || "another mine".to_string(),
+        |m| format!("another mine ({m})"),
+    );
+    let msg = format!(
+        "These TiH are from {from}, not this one. Each mine's TiH are its own rigs' hashes, so only the mine that issued them can redeem them: redeem them there. Nothing was spent."
+    );
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": msg, "code": "wrong_mint" })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,10 +847,36 @@ mod tests {
         assert_eq!(r.unit, Some(CurrencyUnit::Custom("tih".into())));
         assert_eq!(r.single_use, Some(true));
         assert_eq!(r.mints, vec![mint]);
+        // Strict: only this mine's TiH.
+        assert_eq!(r.mint_preferred, None);
         assert_eq!(r.description.as_deref(), Some("Redeem 2048 TiH"));
         assert_eq!(r.transports.len(), 1);
         assert_eq!(r.transports[0]._type, TransportType::HttpPost);
         assert_eq!(r.transports[0].target, pay);
+    }
+
+    #[tokio::test]
+    async fn other_mint_refusal_names_the_mint() {
+        async fn body(r: Response) -> Value {
+            let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            serde_json::from_slice(&b).unwrap()
+        }
+        let r = other_mint_refusal(Some("https://other.example"));
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v = body(r).await;
+        assert_eq!(v["code"], "wrong_mint");
+        let e = v["error"].as_str().unwrap();
+        assert!(
+            e.contains("(https://other.example)") && e.contains("Nothing was spent"),
+            "{e}"
+        );
+        for named in [None, Some(" ")] {
+            let v = body(other_mint_refusal(named)).await;
+            assert!(v["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("These TiH are from another mine, not"));
+        }
     }
 
     #[test]
@@ -518,6 +896,7 @@ mod tests {
             fallbacks: vec![],
             blanks: None,
             stop_hash: None,
+            sat: None,
             stage: Stage::Unpaid,
         }
     }

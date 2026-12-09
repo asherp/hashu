@@ -61,6 +61,12 @@
 //!   sales in between (#92); `null` turns it off. `"restock_live": true`
 //!   restocks now instead of waiting for the hour.
 //!
+//! - `GET /api/sat-mints`: the sat mints whose ecash the mine takes as
+//!   payment for redemption requests (see [`crate::sat_mints`]), each with
+//!   the sats the mine holds there. `POST /api/sat-mints` `{ "add": url }`
+//!   checks the mint (it must answer and melt sats over Lightning) and
+//!   trusts it; `{ "remove": url }` stops. Saved with the settings below.
+//!
 //! `POST /api/controls` settings are saved to `operator-settings.json` in the
 //! data dir and capacity to `capacity.json`, so both survive a restart; a
 //! saved value wins over its command-line flag.
@@ -167,10 +173,16 @@ pub struct MintControls {
     heat_j_per_th: AtomicU64,
     /// Rented hashrate and what is owed against it: caps issuance.
     pub capacity: Arc<CapacityBook>,
+    /// Sat mints whose ecash the mine takes as payment (see
+    /// [`crate::sat_mints`]), as normalized mint URLs. Empty: none.
+    trusted_sat_mints: Mutex<Vec<String>>,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
 }
+
+/// Most sat mints an operator can trust at once.
+pub const MAX_TRUSTED_SAT_MINTS: usize = 20;
 
 /// The operator settings saved to `operator-settings.json` in the data dir,
 /// so a restart keeps what the operator set in the GUI. Capacity (rentals,
@@ -188,6 +200,9 @@ struct SavedSettings {
     price_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixed_msat_per_pih: Option<f64>,
+    /// Sat mints whose ecash the mine takes as payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trusted_sat_mints: Option<Vec<String>>,
 }
 
 impl MintControls {
@@ -203,6 +218,7 @@ impl MintControls {
             market: std::sync::OnceLock::new(),
             heat_j_per_th: AtomicU64::new(heat::DEFAULT_J_PER_TH.to_bits()),
             capacity,
+            trusted_sat_mints: Mutex::new(Vec::new()),
             settings_path: Mutex::new(None),
         }
     }
@@ -235,6 +251,11 @@ impl MintControls {
                 tracing::warn!(path = %path.display(), "ignoring saved fixed price: {e}");
             }
         }
+        for url in saved.trusted_sat_mints.unwrap_or_default() {
+            if let Err(e) = self.store_trusted_sat_mint(&url) {
+                tracing::warn!(path = %path.display(), "ignoring saved trusted sat mint: {e}");
+            }
+        }
         match saved.price_source.as_deref().map(PriceMode::parse) {
             None => {}
             Some(Some(mode)) => {
@@ -253,6 +274,7 @@ impl MintControls {
             price_source = self.price_mode().as_str(),
             fixed_msat_per_pih = ?self.fixed_msat_per_pih(),
             heat_j_per_th = self.heat_j_per_th(),
+            trusted_sat_mints = ?self.trusted_sat_mints(),
             "operator settings"
         );
         *self.settings_path.lock().unwrap() = Some(path);
@@ -269,6 +291,7 @@ impl MintControls {
             heat_j_per_th: Some(self.heat_j_per_th()),
             price_source: Some(self.price_mode().as_str().into()),
             fixed_msat_per_pih: self.fixed_msat_per_pih(),
+            trusted_sat_mints: Some(self.trusted_sat_mints()),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -381,6 +404,51 @@ impl MintControls {
             .store(mode == PriceMode::Fixed, Ordering::Relaxed);
         Ok(())
     }
+    /// Sat mints whose ecash the mine takes as payment, in the order the
+    /// operator added them.
+    pub fn trusted_sat_mints(&self) -> Vec<String> {
+        self.trusted_sat_mints.lock().unwrap().clone()
+    }
+    /// Whether `url` (any spelling of it) is a trusted sat mint.
+    pub fn trusts_sat_mint(&self, url: &str) -> bool {
+        normalize_mint_url(url).is_ok_and(|u| self.trusted_sat_mints.lock().unwrap().contains(&u))
+    }
+    /// Trust `url`'s sat ecash as payment. Returns the URL as stored, or
+    /// why not. Checks the URL's shape only: the operator API checks the
+    /// mint itself first ([`crate::sat_mints::check_sat_mint`]).
+    pub fn add_trusted_sat_mint(&self, url: &str) -> Result<String, String> {
+        let u = self.store_trusted_sat_mint(url)?;
+        self.save();
+        Ok(u)
+    }
+    /// Stop trusting `url`. Returns whether it was trusted.
+    pub fn remove_trusted_sat_mint(&self, url: &str) -> bool {
+        let Ok(u) = normalize_mint_url(url) else {
+            return false;
+        };
+        let removed = {
+            let mut list = self.trusted_sat_mints.lock().unwrap();
+            let before = list.len();
+            list.retain(|x| *x != u);
+            list.len() != before
+        };
+        if removed {
+            self.save();
+        }
+        removed
+    }
+    fn store_trusted_sat_mint(&self, url: &str) -> Result<String, String> {
+        let u = normalize_mint_url(url)?;
+        let mut list = self.trusted_sat_mints.lock().unwrap();
+        if list.contains(&u) {
+            return Ok(u);
+        }
+        if list.len() >= MAX_TRUSTED_SAT_MINTS {
+            return Err(format!("at most {MAX_TRUSTED_SAT_MINTS} trusted sat mints"));
+        }
+        list.push(u.clone());
+        Ok(u)
+    }
     /// J/TH assumed for rigs whose name does not name a known model.
     pub fn heat_j_per_th(&self) -> f64 {
         f64::from_bits(self.heat_j_per_th.load(Ordering::Relaxed))
@@ -401,6 +469,18 @@ impl MintControls {
         self.heat_j_per_th.store(j.to_bits(), Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// `url` as cdk spells a mint URL (no trailing slash, lowercase host), so
+/// one mint is one entry however the operator typed it. http(s) only.
+pub fn normalize_mint_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("a mint URL starts with https://".into());
+    }
+    cdk::mint_url::MintUrl::from_str(url)
+        .map(|u| u.to_string())
+        .map_err(|e| format!("not a mint URL: {e}"))
 }
 
 fn check_fixed_msat_per_pih(m: f64) -> Result<(), String> {
@@ -607,6 +687,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/api/mrr", get(mrr_status).post(set_mrr))
         .route("/api/plan", get(plan_status).post(set_plan))
         .route("/api/supply", get(supply_status))
+        .route("/api/sat-mints", get(sat_mints).post(set_sat_mints))
         .fallback(proxy_control)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
@@ -772,6 +853,61 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         );
     }
     Json(controls_json(&s)).into_response()
+}
+
+/// `GET /api/sat-mints`: the sat mints whose ecash the mine takes as
+/// payment, each with the sats the mine holds there (unused fee reserves).
+async fn sat_mints(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(sat_mints_json(&s).await).into_response()
+}
+
+async fn sat_mints_json(s: &OperatorState) -> Value {
+    let mut mints = Vec::new();
+    for url in s.controls.trusted_sat_mints() {
+        let balance = match &s.checkout.sat_inbox {
+            Some(inbox) => inbox.balance(&url).await.ok(),
+            None => None,
+        };
+        mints.push(json!({ "url": url, "balance_sats": balance }));
+    }
+    json!({ "mints": mints, "max": MAX_TRUSTED_SAT_MINTS })
+}
+
+/// `POST /api/sat-mints` `{ "add": url }` or `{ "remove": url }`: trust a
+/// sat mint's ecash as payment, or stop. A mint is checked before it is
+/// added: it must answer and pay Lightning invoices with sats.
+async fn set_sat_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    if let Some(url) = v["remove"].as_str() {
+        if s.controls.remove_trusted_sat_mint(url) {
+            tracing::info!(mint = url, "operator stopped trusting a sat mint");
+        }
+    } else if let Some(url) = v["add"].as_str() {
+        let url = match normalize_mint_url(url) {
+            Ok(u) => u,
+            Err(e) => return bad(e),
+        };
+        let own = [&s.checkout.public_url, &s.checkout.internal_url];
+        if own
+            .iter()
+            .any(|o| normalize_mint_url(o).is_ok_and(|o| o == url))
+        {
+            return bad("that is this mine: it takes its own TiH already".into());
+        }
+        if let Err(e) = crate::sat_mints::check_sat_mint(&url).await {
+            return bad(e);
+        }
+        if let Err(e) = s.controls.add_trusted_sat_mint(&url) {
+            return bad(e);
+        }
+        tracing::info!(mint = %url, "operator trusted a sat mint");
+    } else {
+        return bad("send { \"add\": url } or { \"remove\": url }".into());
+    }
+    Json(sat_mints_json(&s).await).into_response()
 }
 
 /// `POST /api/test-mint` `{ "amount_tih": n }`: mint TiH without payment
@@ -1143,6 +1279,7 @@ fn controls_json(s: &OperatorState) -> Value {
         "fixed_msat_per_pih": s.controls.fixed_msat_per_pih(),
         "market": s.controls.market_name(),
         "market_msat_per_pih": s.controls.market_msat_per_pih(),
+        "trusted_sat_mints": s.controls.trusted_sat_mints(),
     })
 }
 
@@ -1608,6 +1745,40 @@ fn heat_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_sat_mints_are_normalized_capped_and_saved() {
+        assert!(normalize_mint_url("mint.example").is_err());
+        assert!(normalize_mint_url("ftp://mint.example").is_err());
+        assert!(normalize_mint_url("https://").is_err());
+        assert_eq!(
+            normalize_mint_url(" https://Mint.Example/ ").unwrap(),
+            "https://mint.example"
+        );
+        let c = MintControls::new(0);
+        assert!(!c.remove_trusted_sat_mint("nonsense"));
+        for i in 0..MAX_TRUSTED_SAT_MINTS {
+            c.add_trusted_sat_mint(&format!("https://m{i}.example/"))
+                .unwrap();
+        }
+        assert!(c.trusts_sat_mint("https://m0.example"));
+        assert!(!c.trusts_sat_mint("not a url"));
+        // The same one again is fine; one more is not.
+        assert!(c.add_trusted_sat_mint("https://m0.example").is_ok());
+        assert!(c.add_trusted_sat_mint("https://more.example").is_err());
+
+        // A saved entry that isn't a mint URL is skipped, the rest kept.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operator-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"trusted_sat_mints": ["https://a.example", "nope"]}"#,
+        )
+        .unwrap();
+        let c = MintControls::new(0);
+        c.persist_to(path.clone()).unwrap();
+        assert_eq!(c.trusted_sat_mints(), vec!["https://a.example".to_string()]);
+    }
 
     #[derive(Debug)]
     struct Flat(u64);

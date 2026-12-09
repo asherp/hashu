@@ -216,22 +216,16 @@ impl Harness {
             .await
             .unwrap();
         // The mint settles it at once, but the wallet can miss the socket
-        // notice of that; stop waiting and ask instead. The melt runs in its
-        // own task so giving up on the notice never drops the request
-        // itself (a dropped request cancels the mint's handler, and on a
-        // loaded CI runner that can happen before the mint has melted).
-        let melting = {
-            let wallet = wallet.clone();
-            let id = quote.id.clone();
-            tokio::spawn(async move {
-                let prepared = wallet.prepare_melt(&id, HashMap::new()).await.unwrap();
-                let _ = prepared.confirm().await;
-            })
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(2), melting).await;
+        // notice of that; ask instead of waiting on it. The confirm runs on
+        // its own task: dropping it on a timeout closed the request, which
+        // cancelled the melt mid-way on a loaded runner (quote left UNPAID).
+        let (w, id) = (wallet.clone(), quote.id.clone());
+        let confirm = tokio::spawn(async move {
+            let prepared = w.prepare_melt(&id, HashMap::new()).await?;
+            prepared.confirm().await
+        });
         let mut state = MeltQuoteState::Unknown;
-        // Up to a minute: CI runners can be many times slower than a laptop.
-        for _ in 0..3000 {
+        for _ in 0..1000 {
             state = wallet
                 .check_melt_quote_status(&quote.id)
                 .await
@@ -242,6 +236,7 @@ impl Harness {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        confirm.abort();
         if state != MeltQuoteState::Paid {
             let q: Vec<_> = self
                 .mint

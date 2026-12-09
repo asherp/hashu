@@ -681,9 +681,9 @@ checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
 
 [[package]]
 name = "cashu"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e03b85409269df4c012146db261b3d03c0ef32e2ff9f1e74e89cd8c61dcd0688"
+checksum = "cef4f9a03bca5af75c93d9e7c2bcf466fc56e9684915bac07085f7497354ebcc"
 dependencies = [
  "bitcoin",
  "cbor-diag",
@@ -745,9 +745,9 @@ dependencies = [
 
 [[package]]
 name = "cdk"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e0dc7c3f2fdfd37c945c67e70f147d31ed42a8bcae7de1a1907d9c91e747477"
+checksum = "5c4606adbaf73a51d8d54d3111ed89af715b99d57148a56e1db2b0e61e0b177a"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -779,9 +779,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-axum"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "946f1d4fe865f5e965965e9b47b455679efeb96a4edb39384d556eaa939f52af"
+checksum = "e8a0502278b0ee82cf19910c0a5127ae18595bc0ebe68680a86c744692524a4a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -801,9 +801,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-common"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77000366ad33ba5c67b657dac58f8661174827c5bfe61a964046b3fccdcdeee5"
+checksum = "cf0ef6d667beaa281b889c06c14b9824b348dd0c924738f6e36b2306bf917294"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -833,9 +833,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-fake-wallet"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7281bd756ad4b0daf95003024d2ef79a01abd105288e4d3fcf471d2e84e69b1"
+checksum = "87cdb202e60d8c6770072280468ae0c72c642206cec3ff68a2f0d32bfa867687"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -857,9 +857,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-http-client"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d98a98590b044cf4c5747e9b81a39689d4ab2a2af657979d102ff0cee767cb8"
+checksum = "9f40e35b788b9d5c2144a799bbecc825e7cb7680ae3a5e3e446ce7e34737d1f1"
 dependencies = [
  "async-trait",
  "bitreq",
@@ -888,9 +888,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-signatory"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "094d24209174199735454b5fc92c8982241a1a9207cdb38385f131dd7adfeb12"
+checksum = "689d11fe464bf355fb13d787fe6deff3d8f269655b0df76aabd082f078abf993"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -915,9 +915,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-sql-common"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd86e71abf52f856466e1a015016c9a397463c63e56015654c612f2b0c35f221"
+checksum = "c49fc0619965bf1b1561bc1b3f0848b80c61a78f230421f68c0fa4f0ee8272ee"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -932,9 +932,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-sqlite"
-version = "0.18.4"
+version = "0.18.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49203c2428bb0cc150274b8b24631a3aa7cb5380cf851cbc59f3a2a1f11335a5"
+checksum = "19e8b89c7991703f114c38ace43bdc56bfba046304796fa373d4659e00e7a460"
 dependencies = [
  "async-trait",
  "cdk-common",
@@ -1609,9 +1609,9 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -4056,9 +4056,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -5093,9 +5093,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

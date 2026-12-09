@@ -38,17 +38,17 @@ serde_json = { workspace = true }
 bitcoin = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
-cdk = { version = "0.18.4", default-features = false, features = ["mint", "wallet"] }
-cdk-axum = "0.18.4"
-cdk-common = "0.18.4"
+cdk = { version = "0.18.7", default-features = false, features = ["mint", "wallet"] }
+cdk-axum = "0.18.7"
+cdk-common = "0.18.7"
 uuid = { version = "1", features = ["v4"] }
-cdk-sqlite = "0.18.4"
+cdk-sqlite = "0.18.7"
 # Operator dashboard telemetry in the ops database (src/telemetry.rs).
 tokio-postgres = "0.7"
 axum = { version = "0.8.9", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 futures = "0.3"
-cdk-fake-wallet = "0.18.4"
+cdk-fake-wallet = "0.18.7"
 rand = "0.8"
 # Operator login: verifies the bcrypt hash `caddy hash-password` makes.
 bcrypt = "0.17"

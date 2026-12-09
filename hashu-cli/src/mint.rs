@@ -41,10 +41,6 @@ use hashu_mint::epoch::{EpochConverter, Epochs, METHOD as EPOCH};
 use hashu_mint::lightning::add_lightning_issuance;
 use hashu_mint::melt::{reopen_pending_quotes, HashrateMelter, METHOD as HASHRATE};
 
-/// How often the mint finalizes melts whose redemption has ended, for
-/// wallets that stopped checking them (their inputs stay pending and the
-/// change unsigned until someone does).
-pub(crate) const MELT_FINALIZE_EVERY: Duration = Duration::from_secs(30);
 use hashu_mint::cbf::{parse_checkpoint, parse_peers, CbfConfig, CbfSource};
 use hashu_mint::onchain::{
     AddressKind, AddressSource, EsploraSource, OnchainConfig, OnchainPayments, XpubAccount,
@@ -1136,14 +1132,15 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // Keep the ledger consistent with cdk's melt quotes: any redemption the
     // mint still holds proofs pending for must exist before `mint.start()`
     // re-checks it.
-    {
+    let melt_quotes = {
         use cdk::cdk_database::MintQuotesDatabase;
         let quotes = db
             .get_melt_quotes()
             .await
             .map_err(|e| anyhow::anyhow!("read melt quotes: {e}"))?;
         reopen_pending_quotes(&ledger, &quotes);
-    }
+        quotes
+    };
 
     let mut builder = MintBuilder::new(db.clone())
         .with_name(args.name.clone())
@@ -1175,13 +1172,17 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             tih_unit(),
             PaymentMethod::Custom(HASHRATE.into()),
             MintMeltLimits::new(args.min_redeem_tih.max(1), args.max_tih),
-            hashu_mint::detail::public(
-                HashrateMelter::new(ledger.clone())
+            hashu_mint::detail::public({
+                let m = HashrateMelter::new(ledger.clone())
                     .with_min_tih(args.min_redeem_tih)
                     .with_max_tih(args.max_tih)
                     .with_encrypted_pools_only(args.encrypted_pools_only)
-                    .with_rigs(rigs.clone()),
-            ),
+                    .with_rigs(rigs.clone());
+                // Pending melts from before a restart finalize when their
+                // redemptions end, like new ones.
+                m.track_pending_quotes(&melt_quotes);
+                m
+            }),
         )
         .await
         .context("register hashrate melt")?;
@@ -1390,12 +1391,6 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let supply = Arc::new(crate::supply::SupplyHistory::load(
         args.data_dir.join("supply-history.jsonl"),
     ));
-    tokio::spawn(hashu_mint::melt::run_melt_finalizer(
-        mint.clone(),
-        None,
-        ledger.clone(),
-        MELT_FINALIZE_EVERY,
-    ));
     tokio::spawn(operator::run_owed_refresher(
         mint.clone(),
         ledger.clone(),
@@ -1470,7 +1465,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .with_rigs(rigs.clone())
         .with_onchain(onchain_rail.clone())
         .with_epochs(epochs.clone())
-        .with_audit(audit.clone()),
+        .with_audit(audit.clone())
+        .with_sat_inbox(Arc::new(
+            crate::sat_mints::SatInbox::open(&args.data_dir, &seed)
+                .await
+                .context("open the sat inbox")?,
+        )),
     );
 
     let waitlist = if args.waitlist {
