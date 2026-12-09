@@ -212,3 +212,45 @@ pub async fn check_sat_mint(mint_url: &str) -> Result<Option<String>, String> {
 pub fn fee_allowance(reserves: &[u64]) -> u64 {
     reserves.iter().copied().max().unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_inbox_lives_in_the_data_dir_under_its_own_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = SatInbox::open(dir.path(), &[1u8; 64]).await.unwrap();
+        assert!(dir.path().join("sat-inbox.sqlite").exists());
+        assert_ne!(inbox.seed, [1u8; 64]);
+        assert_eq!(
+            inbox.seed,
+            SatInbox::in_memory(&[1u8; 64]).await.unwrap().seed
+        );
+        assert!(format!("{inbox:?}").starts_with("SatInbox"));
+        // Nothing answers here: no balance, no fee quote.
+        let w1 = inbox.wallet("http://127.0.0.1:9").await.unwrap();
+        let w2 = inbox.wallet("http://127.0.0.1:9").await.unwrap();
+        assert_eq!(w1.mint_url, w2.mint_url);
+        assert_eq!(inbox.balance("http://127.0.0.1:9").await.unwrap(), 0);
+        assert!(inbox
+            .fee_reserve("http://127.0.0.1:9", "lnbc1")
+            .await
+            .is_err());
+        assert!(matches!(
+            inbox
+                .pay_invoice("http://127.0.0.1:9", "lnbc1", vec![])
+                .await,
+            Err(PayError::Mint(_))
+        ));
+        assert!(SatInbox::open(&dir.path().join("missing/dir"), &[1u8; 64])
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn the_fee_allowance_is_the_largest_reserve() {
+        assert_eq!(fee_allowance(&[]), 0);
+        assert_eq!(fee_allowance(&[2, 5, 1]), 5);
+    }
+}

@@ -1434,6 +1434,57 @@ async fn sat_wallet(url: &str, sats: u64) -> Wallet {
     panic!("sat mint never issued");
 }
 
+/// A sat request needs sales open, stock for the amount, and at least one
+/// trusted mint that quotes paying the mine's invoice; a trusted mint that
+/// doesn't answer is left out of the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn sat_requests_need_sales_open_stock_and_a_mint_that_quotes() {
+    use hashu_cli::sat_mints::SatInbox;
+    let h = harness(4).await;
+    let capacity = Arc::new(hashu_mint::capacity::CapacityBook::new());
+    capacity.set_limit(Some(false));
+    let controls = Arc::new(MintControls::with_capacity(0, capacity.clone()));
+    let inbox = Arc::new(SatInbox::in_memory(&[8u8; 64]).await.unwrap());
+    let (mine, _) = serve_mine_with(&h, controls.clone(), Some(inbox.clone())).await;
+    let api = format!("{mine}/checkout/api/redeem-request");
+    let body = serde_json::json!({
+        "pool_url": "stratum+tcp://pool.example:3333",
+        "worker_name": "bob.rig1",
+        "amount_tih": 8,
+        "unit": "sat",
+    });
+
+    // Only a trusted mint that doesn't answer: nothing can quote.
+    let dead = "http://127.0.0.1:9";
+    controls.add_trusted_sat_mint(dead).unwrap();
+    let (code, v) = post_raw(&api, body.clone()).await;
+    assert_eq!(code, 502, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(
+        e.contains("none of the sat mints") && e.contains(dead),
+        "{v}"
+    );
+
+    // With one that answers, the request names only that one.
+    let live = sat_mint().await;
+    controls.add_trusted_sat_mint(&live).unwrap();
+    let created = post_json(&api, body.clone()).await;
+    assert_eq!(created["mints"], serde_json::json!([live]));
+    assert_eq!(inbox.balance(&live).await.unwrap(), 0);
+
+    // Paused sales refuse it.
+    controls.set_issuance_paused(true);
+    let (code, v) = post_raw(&api, body.clone()).await;
+    assert_eq!(code, 503, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("paused"), "{v}");
+    controls.set_issuance_paused(false);
+
+    // So does an amount beyond the stock.
+    capacity.set_limit(Some(true));
+    let (code, v) = post_raw(&api, body.clone()).await;
+    assert_eq!(code, 409, "{v}");
+}
+
 /// A redemption bought with sats from a mint the operator trusts: a stock
 /// cdk wallet pays the sat request, the mine melts the sats into its own
 /// invoice, mints the TiH and opens the redemption. Sats from any other

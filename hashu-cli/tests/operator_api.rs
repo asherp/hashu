@@ -944,9 +944,14 @@ async fn send_hashes_to_an_epoch_needs_epochs_on() {
 
 /// A plain Cashu mint in `sat` (fake Lightning) on a loopback port.
 async fn sat_mint() -> String {
+    cashu_mint(CurrencyUnit::Sat).await
+}
+
+/// A plain Cashu mint in `unit` (fake Lightning) on a loopback port.
+async fn cashu_mint(unit: CurrencyUnit) -> String {
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
-        CurrencyUnit::Sat,
+        unit.clone(),
         UnitConfig {
             amounts: denoms(),
             input_fee_ppk: 0,
@@ -961,10 +966,10 @@ async fn sat_mint() -> String {
         HashMap::new(),
         HashSet::new(),
         0,
-        CurrencyUnit::Sat,
+        unit.clone(),
     ));
     b.add_payment_processor(
-        CurrencyUnit::Sat,
+        unit.clone(),
         PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
         MintMeltLimits::new(1, 1_000_000),
         node,
@@ -1009,12 +1014,17 @@ async fn trusted_sat_mints_are_checked_listed_and_saved() {
     let (_, v) = api.get("/api/operator").await;
     assert_eq!(v["mint"]["controls"]["trusted_sat_mints"], json!([sat]));
 
-    // Refused: not a URL, nothing answering, the mine itself (TiH only,
-    // so it doesn't melt sats either), and no add or remove at all.
+    // Refused: not a URL, nothing answering, the mine itself, a mint that
+    // melts only another unit, and no add or remove at all.
+    let usd_only = cashu_mint(CurrencyUnit::Usd).await;
     for (body, needle) in [
         (json!({ "add": "mint.example" }), "https://"),
         (json!({ "add": "http://127.0.0.1:9" }), "didn't answer"),
         (json!({ "add": api.mint_url }), "this mine"),
+        (
+            json!({ "add": usd_only }),
+            "doesn't pay Lightning invoices with sats",
+        ),
         (json!({}), "add"),
     ] {
         let (code, v) = api.post("/api/sat-mints", body).await;
