@@ -237,6 +237,21 @@ pub struct RunArgs {
     /// redemptions mine, by default).
     #[arg(long, env = "HASHU_EPOCH_ESPLORA", default_value = esplora::DEFAULT_BASE_URL)]
     pub epoch_esplora: String,
+    /// Designated pool for expired epochs (#228), with epochs on: the
+    /// pool's mint, where it pays for shares (a Hashpool mint, e.g.
+    /// `https://mint.hashpool.dev`). When an epoch ends, the vouchers left
+    /// unredeemed are mined into this pool and holders get a pro-rata share
+    /// of what it pays. Set with `--expired-pool-stratum`, or neither:
+    /// without a pool, expired vouchers convert 1:1 to the current epoch.
+    #[arg(long, env = "HASHU_EXPIRED_POOL_MINT")]
+    pub expired_pool_mint: Option<String>,
+    /// The designated pool's stratum endpoint (e.g.
+    /// `stratum+tcp://stratum.hashpool.dev:34256`).
+    #[arg(long, env = "HASHU_EXPIRED_POOL_STRATUM")]
+    pub expired_pool_stratum: Option<String>,
+    /// Worker after the mine's key in the designated pool's username.
+    #[arg(long, env = "HASHU_EXPIRED_POOL_WORKER", default_value = hashu_mint::hashpool::DEFAULT_WORKER)]
+    pub expired_pool_worker: String,
 
     // ---- pricing ----------------------------------------------------
     /// Where the price of hashes comes from.
@@ -1101,6 +1116,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
 
     // ---- mint ---------------------------------------------------------
     let seed = load_or_create_seed(&args.data_dir)?;
+    // Checked before anything starts: a half-set pool fails fast.
+    let expired_pool = crate::expired::config(
+        args.expired_pool_mint.as_deref(),
+        args.expired_pool_stratum.as_deref(),
+        &args.expired_pool_worker,
+        args.epochs,
+    )?;
     let db_path = args.data_dir.join("mint.sqlite");
     let db = Arc::new(
         cdk_sqlite::MintSqliteDatabase::new(db_path.to_string_lossy().as_ref())
@@ -1187,6 +1209,30 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         Some(e)
     } else {
         None
+    };
+    // Expired epochs mined into a designated pool (#228), and the
+    // `expired` melt that claims a share of what it pays.
+    let expired = match &expired_pool {
+        Some(cfg) => {
+            let p = Arc::new(crate::expired::ExpiredPool::open(
+                cfg.clone(),
+                &seed,
+                &args.data_dir,
+            )?);
+            builder
+                .add_payment_processor(
+                    tih_unit(),
+                    PaymentMethod::Custom(hashu_mint::expired_pot::METHOD.into()),
+                    MintMeltLimits::new(1, args.max_tih),
+                    hashu_mint::detail::public(hashu_mint::expired_pot::ExpiredClaimer::new(
+                        p.pots.clone(),
+                    )),
+                )
+                .await
+                .context("register expired-epoch claims")?;
+            Some(p)
+        }
+        None => None,
     };
 
     // Lightning: mint-only.
@@ -1611,6 +1657,20 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             on_rotate,
         ));
         tracing::info!(esplora = %args.epoch_esplora, "epochs on: vouchers dated to difficulty epochs");
+        if let Some(p) = &expired {
+            let p = p.clone();
+            let cfg = &p.config;
+            tracing::info!(mint = %cfg.mint_url, stratum = %cfg.stratum_url, user = %p.user, "expired epochs are mined into the designated pool");
+            router_methods.push(hashu_mint::expired_pot::METHOD.to_string());
+            crate::expired::set_operator(p.clone());
+            tokio::spawn(crate::expired::run(
+                p,
+                mint.clone(),
+                e.clone(),
+                ledger.clone(),
+                router.clone(),
+            ));
+        }
     }
     let mut app = cdk_axum::create_mint_router(mint.clone(), router_methods)
         .await

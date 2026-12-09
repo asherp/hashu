@@ -463,6 +463,10 @@ struct Inner {
     /// When a rig last stopped filling each mint's orders (Unix ms), by
     /// mint (`None` = the operator's), for [`Router::down_since`].
     served_until: HashMap<Option<String>, u64>,
+    /// Most hashrate (hashes/s) some redemptions may take, set by
+    /// [`Router::set_rate_cap`]: the mine's own redemptions of expired
+    /// epochs ramp up under one.
+    rate_caps: HashMap<RedemptionId, f64>,
 }
 
 /// Hosts of the mints whose orders this proxy fills, so a redeemer's pool
@@ -641,6 +645,33 @@ impl Router {
 
     pub fn switch_mode(&self) -> SwitchMode {
         self.mode
+    }
+
+    /// Cap redemption `id` at `hps` hashes per second (`None`: no cap).
+    /// Rigs stay where they are; a new rig joins a capped order only if it
+    /// fits under the cap, unless the order has no rig at all.
+    pub fn set_rate_cap(&self, id: RedemptionId, hps: Option<f64>) {
+        let mut inner = self.lock();
+        match hps {
+            Some(h) => inner.rate_caps.insert(id, h.max(0.0)),
+            None => inner.rate_caps.remove(&id),
+        };
+    }
+
+    /// The cap [`Self::set_rate_cap`] put on `id`.
+    pub fn rate_cap(&self, id: &RedemptionId) -> Option<f64> {
+        self.lock().rate_caps.get(id).copied()
+    }
+
+    /// Summed hashrate estimate of the rigs heading to redemption `id`.
+    pub fn hashrate_to(&self, id: &RedemptionId) -> f64 {
+        let now = Instant::now();
+        self.lock()
+            .conns
+            .values()
+            .filter(|b| b.effective().redemption_id() == Some(*id))
+            .filter_map(|b| b.rate.rate(now))
+            .sum()
     }
 
     pub fn ledger(&self) -> &Arc<RedemptionLedger> {
@@ -1824,6 +1855,17 @@ fn pick_route(
                 assigned += b.rate.rate(now).unwrap_or(0.0);
             }
             let remaining = r.target_hashes.saturating_sub(r.accumulated_hashes) as f64;
+            let cap = inner.rate_caps.get(&r.id).copied();
+            let mut room = remaining / target_run;
+            if let Some(c) = cap {
+                room = room.min(c);
+            }
+            let room = room - assigned;
+            // Under a cap a rig must fit, unless the order has none yet.
+            let room = match (cap, rig) {
+                (Some(_), Some(h)) if load > 0 && h > room => 0.0,
+                _ => room,
+            };
             let starving = load == 0
                 && inner
                     .unserved_since
@@ -1833,7 +1875,7 @@ fn pick_route(
                 route,
                 age,
                 load,
-                room: remaining / target_run - assigned,
+                room,
                 starving,
                 first_half: in_first_half(r),
             }
@@ -2568,6 +2610,49 @@ mod tests {
         assert_eq!(on_order, 2);
         // Not re-signalled on later ticks.
         assert_eq!(router.reconcile_at(now), 0);
+    }
+
+    #[test]
+    fn a_rate_cap_takes_the_first_rig_then_only_rigs_that_fit() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let now = Instant::now();
+        // A big order: room for every rig without a cap.
+        open_thh(&ledger, 1, 1_000);
+        router.set_rate_cap(rid(1), Some(70.0 * TH));
+        assert_eq!(router.rate_cap(&rid(1)), Some(70.0 * TH));
+        let rigs: Vec<_> = (0..3)
+            .map(|_| router.assign(ConnectionId::next()))
+            .collect();
+        // Rates 100, 60, 10 TH/s: placed biggest first.
+        for (a, th) in rigs.iter().zip([100.0, 60.0, 10.0]) {
+            warm(&router, a.conn, th, now);
+            router.switched(
+                a.conn,
+                Route::Default {
+                    upstream: "default:3333".into(),
+                },
+            );
+        }
+        router.reconcile_at(now);
+        let on = |i: usize| matches!(&*rigs[i].signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(1)));
+        // The 100 TH/s rig is over the cap but the order had none: it goes.
+        // Then nothing fits under 70 TH/s.
+        assert!(on(0));
+        assert!(!on(1));
+        assert!(!on(2));
+        // Raise the cap: the 60 fits under 170 − 100 = 70.
+        router.set_rate_cap(rid(1), Some(170.0 * TH));
+        let to = match &*rigs[0].signal.borrow() {
+            Signal::Switch(r) => r.clone(),
+            _ => unreachable!("switched above"),
+        };
+        router.switched(rigs[0].conn, to);
+        router.reconcile_at(now);
+        assert!(on(1));
+        assert!(router.hashrate_to(&rid(1)) >= 100.0 * TH * 0.9);
+        router.set_rate_cap(rid(1), None);
+        assert_eq!(router.rate_cap(&rid(1)), None);
     }
 
     #[test]

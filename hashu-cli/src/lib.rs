@@ -13,6 +13,7 @@
 pub mod checkout;
 pub mod config;
 pub mod epochs;
+pub mod expired;
 pub mod inbox;
 pub mod init;
 pub mod landing;

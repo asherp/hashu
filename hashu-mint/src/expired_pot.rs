@@ -1,0 +1,922 @@
+//! Ehash earned for expired epochs, earmarked per epoch keyset (#228).
+//!
+//! When an epoch ends and a designated pool is set, the mine mines the
+//! epoch's unspent TiH into that pool on the holders' behalf. What the
+//! pool pays for that work (Hashpool ehash) goes into the epoch's pot and
+//! stays there, unconverted, until holders of the epoch's expired vouchers
+//! claim it.
+//!
+//! - **Owed.** The epoch's unspent TiH when it ended, counted as the mine's
+//!   signatures minus spent proofs on its keyset, plus redemption change
+//!   that comes back on it later ([`Pots::add_owed`]).
+//! - **Pro rata.** A holder who spends `x` TiH of the epoch's vouchers gets
+//!   `x / (owed − claimed)` of what the pot holds then, per pool unit
+//!   ([`pro_rata`]), rounded down; whoever claims last takes the rest, so
+//!   rounding never strands ehash and never overpays.
+//! - **Settled.** Claims open once the epoch's work is fully mined and
+//!   collected.
+//!
+//! The file is the only record of the proofs: it is written whole to a
+//! temporary file and renamed into place on every change.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use cdk::nuts::Proofs;
+use serde::{Deserialize, Serialize};
+
+use crate::hashpool::{total, SplitPlan};
+
+/// One expired epoch's pot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pot {
+    pub epoch: u64,
+    /// TiH of the epoch's vouchers left unspent: what is mined into the pool.
+    pub owed_tih: u64,
+    /// TiH of the epoch's vouchers already claimed against the pot.
+    #[serde(default)]
+    pub claimed_tih: u64,
+    /// The work is mined and collected: claims are open.
+    #[serde(default)]
+    pub settled: bool,
+    /// Ehash held for the epoch, by pool unit.
+    #[serde(default)]
+    pub units: BTreeMap<String, Proofs>,
+    /// The mine's own redemptions mining the epoch's TiH into the pool
+    /// (ids, oldest first): one, plus one more each time change came back.
+    #[serde(default)]
+    pub tranches: Vec<String>,
+    /// TiH those redemptions were opened for.
+    #[serde(default)]
+    pub opened_tih: u64,
+    /// When the last of them finished (Unix ms); unset while one runs.
+    #[serde(default)]
+    pub mined_ms: Option<u64>,
+    /// Claims against the pot, by claim id.
+    #[serde(default)]
+    pub claims: BTreeMap<String, Claim>,
+}
+
+/// One holder's claim: `amount_tih` of the epoch's vouchers spent for
+/// `share` of the pot. The ehash is split off at the pool when the holder
+/// fetches it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub amount_tih: u64,
+    /// Ehash owed, by unit.
+    pub share: BTreeMap<String, u64>,
+    /// Tokens handed over, by unit.
+    #[serde(default)]
+    pub tokens: BTreeMap<String, String>,
+    /// A split under way at the pool: the unit and the plan. The plan's
+    /// inputs are out of the pot until it finishes.
+    #[serde(default)]
+    pub inflight: Option<(String, SplitPlan)>,
+}
+
+impl Claim {
+    /// Units still owed and not under way.
+    fn owed(&self) -> impl Iterator<Item = (&String, &u64)> {
+        self.share.iter().filter(move |(u, _)| {
+            !self.tokens.contains_key(*u) && self.inflight.as_ref().is_none_or(|(i, _)| i != *u)
+        })
+    }
+
+    /// Every unit handed over.
+    pub fn done(&self) -> bool {
+        self.share.keys().all(|u| self.tokens.contains_key(u))
+    }
+}
+
+impl Pot {
+    /// Ehash held, by unit.
+    pub fn held(&self) -> BTreeMap<String, u64> {
+        self.units
+            .iter()
+            .map(|(u, p)| (u.clone(), total(p)))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+
+    /// Ehash held and not owed to a claim yet, by unit.
+    pub fn available(&self) -> BTreeMap<String, u64> {
+        let mut m = self.held();
+        for c in self.claims.values() {
+            for (u, n) in c.owed() {
+                if let Some(h) = m.get_mut(u) {
+                    *h = h.saturating_sub(*n);
+                }
+            }
+        }
+        m.retain(|_, n| *n > 0);
+        m
+    }
+
+    /// TiH still to be claimed.
+    pub fn unclaimed_tih(&self) -> u64 {
+        self.owed_tih.saturating_sub(self.claimed_tih)
+    }
+
+    /// What a claim of `amount_tih` would get now, by unit.
+    pub fn share_of(&self, amount_tih: u64) -> BTreeMap<String, u64> {
+        let left = self.unclaimed_tih();
+        self.available()
+            .into_iter()
+            .map(|(u, held)| (u, pro_rata(held, amount_tih, left)))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+}
+
+/// Why a claim of `amount_tih` on `pot` is refused, if it is.
+pub fn check_claim(pot: &Pot, amount_tih: u64) -> Result<(), String> {
+    if !pot.settled {
+        return Err(format!(
+            "epoch {}'s hashes are still being mined into the pool; claim once that is done",
+            pot.epoch
+        ));
+    }
+    if amount_tih == 0 || amount_tih > pot.unclaimed_tih() {
+        return Err(format!(
+            "epoch {} has {} TiH left to claim",
+            pot.epoch,
+            pot.unclaimed_tih()
+        ));
+    }
+    if pot.share_of(amount_tih).is_empty() {
+        return Err("that share of the pool's pay rounds to nothing".into());
+    }
+    Ok(())
+}
+
+/// `held × x / left`, rounded down; all of `held` when `x` covers `left`.
+pub fn pro_rata(held: u64, x: u64, left: u64) -> u64 {
+    if left == 0 || x >= left {
+        return held;
+    }
+    ((held as u128 * x as u128) / left as u128) as u64
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Persisted {
+    /// Pots by the expired epoch's keyset id.
+    #[serde(default)]
+    pots: BTreeMap<String, Pot>,
+    /// First epoch whose expiry is mined into the pool: the current one when
+    /// the pool was first configured. Epochs that ended before keep the
+    /// 1:1 conversion they were sold with.
+    #[serde(default)]
+    since_epoch: Option<u64>,
+    /// Highest hashrate (hashes/s) the mine has kept up for the pool's gate
+    /// span on its key: what the pool counts as the key's proven rate.
+    #[serde(default)]
+    proven_hps: f64,
+    /// The one pot being mined (keyset id). Pots take turns so every
+    /// ehash the pool pays while one mines is that epoch's alone.
+    #[serde(default)]
+    active: Option<String>,
+}
+
+/// Every expired epoch's pot, kept in `expired-ehash.json`.
+#[derive(Debug)]
+pub struct Pots {
+    path: Option<PathBuf>,
+    inner: Mutex<Persisted>,
+}
+
+impl Pots {
+    /// Open the store at `path` (`None`: memory only, for tests).
+    pub fn open(path: Option<PathBuf>) -> anyhow::Result<Self> {
+        let inner = match &path {
+            Some(p) if p.exists() => serde_json::from_slice(&std::fs::read(p)?)?,
+            _ => Persisted::default(),
+        };
+        Ok(Self {
+            path,
+            inner: Mutex::new(inner),
+        })
+    }
+
+    fn save(&self, p: &Persisted) {
+        let Some(path) = &self.path else { return };
+        let tmp = path.with_extension("json.tmp");
+        let r = serde_json::to_vec_pretty(p)
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(&tmp, b))
+            .and_then(|_| std::fs::rename(&tmp, path));
+        if let Err(e) = r {
+            tracing::error!(path = %path.display(), error = %e, "could not save expired-epoch ehash");
+        }
+    }
+
+    pub fn get(&self, keyset_id: &str) -> Option<Pot> {
+        self.inner.lock().unwrap().pots.get(keyset_id).cloned()
+    }
+
+    pub fn all(&self) -> BTreeMap<String, Pot> {
+        self.inner.lock().unwrap().pots.clone()
+    }
+
+    /// Open epoch `epoch`'s pot for keyset `keyset_id` owing `owed_tih`.
+    /// Opening it again changes nothing: the first count stands.
+    pub fn open_epoch(&self, keyset_id: &str, epoch: u64, owed_tih: u64) -> Pot {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g
+            .pots
+            .entry(keyset_id.to_string())
+            .or_insert_with(|| Pot {
+                epoch,
+                owed_tih,
+                ..Default::default()
+            })
+            .clone();
+        self.save(&g);
+        pot
+    }
+
+    /// Set the TiH owed for `keyset_id` (it only grows: redemption change
+    /// that came back on the keyset after it expired). More to mine
+    /// reopens a settled pot.
+    pub fn set_owed(&self, keyset_id: &str, owed_tih: u64) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
+        if owed_tih > pot.owed_tih {
+            pot.owed_tih = owed_tih;
+            pot.settled = false;
+            self.save(&g);
+        }
+        Ok(())
+    }
+
+    /// Record redemption `id` mining `tih` more of `keyset_id`'s TiH.
+    pub fn add_tranche(&self, keyset_id: &str, id: &str, tih: u64) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
+        if !pot.tranches.iter().any(|t| t == id) {
+            pot.tranches.push(id.to_string());
+            pot.opened_tih += tih;
+            pot.mined_ms = None;
+            self.save(&g);
+        }
+        Ok(())
+    }
+
+    /// Record when `keyset_id`'s redemptions all finished (`None`: one runs).
+    pub fn set_mined(&self, keyset_id: &str, at_ms: Option<u64>) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
+        if pot.mined_ms != at_ms {
+            pot.mined_ms = at_ms;
+            self.save(&g);
+        }
+        Ok(())
+    }
+
+    /// The first epoch mined into the pool, set to `current` the first time.
+    pub fn since_epoch(&self, current: u64) -> u64 {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.since_epoch {
+            return e;
+        }
+        g.since_epoch = Some(current);
+        self.save(&g);
+        current
+    }
+
+    pub fn proven_hps(&self) -> f64 {
+        self.inner.lock().unwrap().proven_hps
+    }
+
+    /// Raise the proven rate to `hps` if higher.
+    pub fn raise_proven(&self, hps: f64) {
+        let mut g = self.inner.lock().unwrap();
+        if hps.is_finite() && hps > g.proven_hps {
+            g.proven_hps = hps;
+            self.save(&g);
+        }
+    }
+
+    /// TiH of sealed epochs still in holders' hands: owed as the pool
+    /// work, not as vouchers.
+    pub fn unclaimed_tih(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .pots
+            .values()
+            .map(Pot::unclaimed_tih)
+            .sum()
+    }
+
+    /// File ehash earned for `keyset_id`'s epoch.
+    pub fn deposit(&self, keyset_id: &str, unit: &str, proofs: Proofs) -> Result<(), String> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
+        pot.units
+            .entry(unit.to_string())
+            .or_default()
+            .extend(proofs);
+        self.save(&g);
+        Ok(())
+    }
+
+    /// Record claim `id`: `amount_tih` of `keyset_id`'s vouchers spent for
+    /// their share of the pot. The same id again answers the same claim.
+    /// Refused before the pot settles, past what is unclaimed, or when the
+    /// share would be nothing.
+    pub fn claim(&self, keyset_id: &str, id: &str, amount_tih: u64) -> Result<Claim, String> {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("that keyset has no pot")?;
+        if let Some(c) = pot.claims.get(id) {
+            return Ok(c.clone());
+        }
+        check_claim(pot, amount_tih)?;
+        let c = Claim {
+            amount_tih,
+            share: pot.share_of(amount_tih),
+            ..Default::default()
+        };
+        pot.claimed_tih += amount_tih;
+        pot.claims.insert(id.to_string(), c.clone());
+        self.save(&g);
+        Ok(c)
+    }
+
+    /// The pot of the claim `id`, and its keyset.
+    pub fn find_claim(&self, id: &str) -> Option<(String, Pot)> {
+        let g = self.inner.lock().unwrap();
+        g.pots
+            .iter()
+            .find(|(_, p)| p.claims.contains_key(id))
+            .map(|(k, p)| (k.clone(), p.clone()))
+    }
+
+    /// Start handing claim `id` its `unit`: when `inputs` (all of the
+    /// unit the pot holds, as read before planning) are still all of it,
+    /// take them out and keep `plan`. False when the pot changed.
+    pub fn begin_split(
+        &self,
+        keyset_id: &str,
+        id: &str,
+        unit: &str,
+        plan: SplitPlan,
+    ) -> Result<bool, String> {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("that keyset has no pot")?;
+        let c = pot.claims.get(id).ok_or("unknown claim")?;
+        if c.inflight.is_some() {
+            return Err("another split of this claim is under way".into());
+        }
+        if pot.units.get(unit) != Some(&plan.inputs) {
+            return Ok(false);
+        }
+        pot.units.remove(unit);
+        pot.claims.get_mut(id).expect("checked").inflight = Some((unit.to_string(), plan));
+        self.save(&g);
+        Ok(true)
+    }
+
+    /// Finish handing claim `id` its `unit`: record `token`, put `rest`
+    /// back in the pot, clear the split.
+    pub fn finish_unit(
+        &self,
+        keyset_id: &str,
+        id: &str,
+        unit: &str,
+        token: String,
+        rest: Proofs,
+    ) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("that keyset has no pot")?;
+        let c = pot.claims.get_mut(id).ok_or("unknown claim")?;
+        if c.inflight.as_ref().is_some_and(|(u, _)| u == unit) {
+            c.inflight = None;
+        }
+        c.tokens.insert(unit.to_string(), token);
+        if !rest.is_empty() {
+            pot.units.entry(unit.to_string()).or_default().extend(rest);
+        }
+        self.save(&g);
+        Ok(())
+    }
+
+    /// Mark the epoch's work mined and collected: claims open.
+    pub fn settle(&self, keyset_id: &str) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
+        pot.settled = true;
+        if g.active.as_deref() == Some(keyset_id) {
+            g.active = None;
+        }
+        self.save(&g);
+        Ok(())
+    }
+
+    /// The pot being mined, if one is.
+    pub fn active(&self) -> Option<String> {
+        self.inner.lock().unwrap().active.clone()
+    }
+
+    /// The pot whose turn it is: the one being mined until it settles,
+    /// then the oldest epoch not settled (a new one, or an old one with
+    /// late change to mine). None when every pot is settled.
+    pub fn take_turn(&self) -> Option<String> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(id) = &g.active {
+            if g.pots.get(id).is_some_and(|p| !p.settled) {
+                return Some(id.clone());
+            }
+        }
+        let next = g
+            .pots
+            .iter()
+            .filter(|(_, p)| !p.settled)
+            .min_by_key(|(_, p)| p.epoch)
+            .map(|(id, _)| id.clone());
+        if g.active != next {
+            g.active = next.clone();
+            self.save(&g);
+        }
+        next
+    }
+}
+
+/// Melt method that claims a sealed epoch's share of the pool's pay.
+pub const METHOD: &str = "expired";
+
+/// Request string of an `expired` melt (JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimRequest {
+    /// The ended epoch whose vouchers are spent.
+    pub epoch: u64,
+    /// TiH spent: every input, no change.
+    pub amount_tih: u64,
+    /// Makes two otherwise identical requests distinct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+}
+
+impl ClaimRequest {
+    pub fn parse(request: &str) -> Result<Self, cdk::cdk_payment::Error> {
+        let req: Self = serde_json::from_str(request)
+            .map_err(|e| cdk::cdk_payment::Error::Custom(format!("bad claim request: {e}")))?;
+        if req.amount_tih == 0 {
+            return Err(cdk::cdk_payment::Error::Custom(
+                "amount_tih must be positive".into(),
+            ));
+        }
+        Ok(req)
+    }
+}
+
+impl Pots {
+    /// The keyset of sealed epoch `epoch`.
+    pub fn keyset_of(&self, epoch: u64) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .pots
+            .iter()
+            .find(|(_, p)| p.epoch == epoch)
+            .map(|(k, _)| k.clone())
+    }
+}
+
+/// Melt backend for method [`METHOD`]: spends a sealed epoch's vouchers
+/// into a claim on its pot. The claim id is the request's hash
+/// ([`crate::epoch::conversion_id`]).
+#[derive(Debug, Clone)]
+pub struct ExpiredClaimer {
+    pots: std::sync::Arc<Pots>,
+}
+
+impl ExpiredClaimer {
+    pub fn new(pots: std::sync::Arc<Pots>) -> Self {
+        Self { pots }
+    }
+
+    fn request(
+        unit: &cdk::nuts::CurrencyUnit,
+        options: cdk::cdk_payment::OutgoingPaymentOptions,
+    ) -> Result<String, cdk::cdk_payment::Error> {
+        use cdk::cdk_payment::{Error, OutgoingPaymentOptions};
+        if *unit != crate::payment::tih_unit() {
+            return Err(Error::UnsupportedUnit);
+        }
+        let OutgoingPaymentOptions::Custom(custom) = options else {
+            return Err(Error::UnsupportedPaymentOption);
+        };
+        if custom.method != METHOD {
+            return Err(Error::UnsupportedPaymentOption);
+        }
+        Ok(custom.request)
+    }
+
+    fn pot_for(&self, epoch: u64) -> Result<(String, Pot), cdk::cdk_payment::Error> {
+        let k = self.pots.keyset_of(epoch).ok_or_else(|| {
+            cdk::cdk_payment::Error::Custom(format!(
+                "epoch {epoch} has not been mined into the pool"
+            ))
+        })?;
+        let pot = self.pots.get(&k).expect("listed");
+        Ok((k, pot))
+    }
+}
+
+#[async_trait::async_trait]
+impl cdk::cdk_payment::MintPayment for ExpiredClaimer {
+    type Err = cdk::cdk_payment::Error;
+
+    async fn get_settings(&self) -> Result<cdk::cdk_payment::SettingsResponse, Self::Err> {
+        let mut custom = std::collections::HashMap::new();
+        custom.insert(METHOD.to_string(), "{}".to_string());
+        Ok(cdk::cdk_payment::SettingsResponse {
+            unit: crate::payment::tih_unit().to_string(),
+            bolt11: None,
+            bolt12: None,
+            onchain: None,
+            custom,
+        })
+    }
+
+    async fn create_incoming_payment_request(
+        &self,
+        _options: cdk::cdk_payment::IncomingPaymentOptions,
+    ) -> Result<cdk::cdk_payment::CreateIncomingPaymentResponse, Self::Err> {
+        Err(cdk::cdk_payment::Error::UnsupportedPaymentOption)
+    }
+
+    async fn get_payment_quote(
+        &self,
+        unit: &cdk::nuts::CurrencyUnit,
+        options: cdk::cdk_payment::OutgoingPaymentOptions,
+    ) -> Result<cdk::cdk_payment::PaymentQuoteResponse, Self::Err> {
+        let request = Self::request(unit, options)?;
+        let req = ClaimRequest::parse(&request)?;
+        let (_, pot) = self.pot_for(req.epoch)?;
+        check_claim(&pot, req.amount_tih).map_err(cdk::cdk_payment::Error::Custom)?;
+        Ok(cdk::cdk_payment::PaymentQuoteResponse {
+            request_lookup_id: Some(lookup(&crate::epoch::conversion_id(&request))),
+            amount: cdk::Amount::new(req.amount_tih, unit.clone()),
+            fee: cdk::Amount::new(0, unit.clone()),
+            state: cdk::nuts::MeltQuoteState::Unpaid,
+            extra_json: Some(serde_json::json!({ "share": pot.share_of(req.amount_tih) })),
+            estimated_blocks: None,
+            fee_options: None,
+        })
+    }
+
+    async fn make_payment(
+        &self,
+        unit: &cdk::nuts::CurrencyUnit,
+        options: cdk::cdk_payment::OutgoingPaymentOptions,
+    ) -> Result<cdk::cdk_payment::MakePaymentResponse, Self::Err> {
+        let request = Self::request(unit, options)?;
+        let req = ClaimRequest::parse(&request)?;
+        let (keyset, _) = self.pot_for(req.epoch)?;
+        let id = crate::epoch::conversion_id(&request);
+        let c = self
+            .pots
+            .claim(&keyset, &id, req.amount_tih)
+            .map_err(cdk::cdk_payment::Error::Custom)?;
+        tracing::info!(claim = %id, epoch = req.epoch, amount_tih = c.amount_tih, share = ?c.share, "expired vouchers claimed");
+        Ok(cdk::cdk_payment::MakePaymentResponse {
+            payment_lookup_id: lookup(&id),
+            payment_proof: None,
+            status: cdk::nuts::MeltQuoteState::Paid,
+            total_spent: cdk::Amount::new(c.amount_tih, unit.clone()),
+        })
+    }
+
+    async fn wait_payment_event(
+        &self,
+    ) -> Result<futures::stream::BoxStream<'static, cdk::cdk_payment::Event>, Self::Err> {
+        // Must stay open: see `HashrateMelter::wait_payment_event`.
+        Ok(Box::pin(futures::stream::pending()))
+    }
+
+    fn is_payment_event_stream_active(&self) -> bool {
+        false
+    }
+
+    fn cancel_payment_event_stream(&self) {}
+
+    async fn check_incoming_payment_status(
+        &self,
+        _payment_identifier: &cdk::cdk_payment::PaymentIdentifier,
+    ) -> Result<Vec<cdk::cdk_payment::WaitPaymentResponse>, Self::Err> {
+        Ok(Vec::new())
+    }
+
+    async fn check_outgoing_payment(
+        &self,
+        payment_identifier: &cdk::cdk_payment::PaymentIdentifier,
+    ) -> Result<cdk::cdk_payment::MakePaymentResponse, Self::Err> {
+        let cdk::cdk_payment::PaymentIdentifier::CustomId(id) = payment_identifier else {
+            return Err(cdk::cdk_payment::Error::Custom(
+                "expired expects a custom lookup id".into(),
+            ));
+        };
+        let (status, amount) = match self.pots.find_claim(id) {
+            Some((_, p)) => (cdk::nuts::MeltQuoteState::Paid, p.claims[id].amount_tih),
+            None => (cdk::nuts::MeltQuoteState::Unpaid, 0),
+        };
+        Ok(cdk::cdk_payment::MakePaymentResponse {
+            payment_lookup_id: payment_identifier.clone(),
+            payment_proof: None,
+            status,
+            total_spent: cdk::Amount::new(amount, crate::payment::tih_unit()),
+        })
+    }
+}
+
+fn lookup(id: &str) -> cdk::cdk_payment::PaymentIdentifier {
+    cdk::cdk_payment::PaymentIdentifier::CustomId(id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cdk::nuts::{Id, Proof, PublicKey, SecretKey};
+    use cdk::secret::Secret;
+    use std::str::FromStr;
+
+    fn proof(amount: u64) -> Proof {
+        let c: PublicKey = SecretKey::generate().public_key();
+        Proof::new(
+            amount.into(),
+            Id::from_str("009a1f293253e41e").unwrap(),
+            Secret::generate(),
+            c,
+        )
+    }
+
+    #[test]
+    fn pro_rata_rounds_down_and_last_takes_all() {
+        assert_eq!(pro_rata(100, 1, 3), 33);
+        assert_eq!(pro_rata(100, 3, 3), 100);
+        assert_eq!(pro_rata(100, 5, 3), 100);
+        assert_eq!(pro_rata(100, 1, 0), 100);
+        assert_eq!(pro_rata(u64::MAX, u64::MAX - 1, u64::MAX), u64::MAX - 1);
+    }
+
+    #[test]
+    fn share_follows_what_is_left() {
+        let pots = Pots::open(None).unwrap();
+        pots.open_epoch("ks", 470, 3 * 1024);
+        pots.deposit("ks", "hash_a_1", vec![proof(64), proof(32)])
+            .unwrap();
+        pots.deposit("ks", "hash_a_2", vec![proof(1)]).unwrap();
+        let pot = pots.get("ks").unwrap();
+        assert_eq!(pot.held()["hash_a_1"], 96);
+        // A third of the owed TiH gets a third of each unit, rounded down
+        // (unit 2's single ehash rounds to nothing and is left out).
+        let s = pot.share_of(1024);
+        assert_eq!(s.get("hash_a_1"), Some(&32));
+        assert_eq!(s.get("hash_a_2"), None);
+        // Claiming the rest takes everything.
+        assert_eq!(pot.share_of(3 * 1024)["hash_a_2"], 1);
+    }
+
+    #[test]
+    fn open_is_idempotent_and_owed_grows_with_change() {
+        let pots = Pots::open(None).unwrap();
+        pots.open_epoch("ks", 470, 100);
+        pots.settle("ks").unwrap();
+        assert_eq!(pots.open_epoch("ks", 470, 5).owed_tih, 100);
+        pots.set_owed("ks", 90).unwrap();
+        assert!(pots.get("ks").unwrap().settled, "owed never shrinks");
+        pots.set_owed("ks", 120).unwrap();
+        let pot = pots.get("ks").unwrap();
+        assert_eq!(pot.owed_tih, 120);
+        assert!(!pot.settled, "more work to mine reopens the epoch");
+        assert_eq!(pots.unclaimed_tih(), 120);
+        assert!(pots.set_owed("nope", 1).is_err());
+        assert!(pots.add_tranche("nope", "r", 1).is_err());
+        assert!(pots.set_mined("nope", None).is_err());
+        assert!(pots.deposit("nope", "u", vec![proof(1)]).is_err());
+        assert!(pots.deposit("nope", "u", vec![]).is_ok());
+        assert!(pots.settle("nope").is_err());
+        assert_eq!(pots.all().len(), 1);
+    }
+
+    #[test]
+    fn pots_take_turns_oldest_first() {
+        let pots = Pots::open(None).unwrap();
+        assert_eq!(pots.take_turn(), None);
+        pots.open_epoch("b", 471, 10);
+        assert_eq!(pots.take_turn().as_deref(), Some("b"));
+        // An older epoch reopened by late change waits its turn.
+        pots.open_epoch("a", 470, 10);
+        assert_eq!(pots.take_turn().as_deref(), Some("b"));
+        assert_eq!(pots.active().as_deref(), Some("b"));
+        pots.settle("b").unwrap();
+        assert_eq!(pots.active(), None);
+        assert_eq!(pots.take_turn().as_deref(), Some("a"));
+        pots.settle("a").unwrap();
+        assert_eq!(pots.take_turn(), None);
+        // Late change on b reopens it: its turn again.
+        pots.set_owed("b", 20).unwrap();
+        assert_eq!(pots.take_turn().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn tranches_mined_since_and_proven() {
+        let pots = Pots::open(None).unwrap();
+        pots.open_epoch("ks", 470, 100);
+        pots.add_tranche("ks", "r1", 100).unwrap();
+        pots.add_tranche("ks", "r1", 100).unwrap();
+        pots.set_mined("ks", Some(5)).unwrap();
+        pots.add_tranche("ks", "r2", 20).unwrap();
+        let pot = pots.get("ks").unwrap();
+        assert_eq!(pot.tranches, ["r1", "r2"]);
+        assert_eq!(pot.opened_tih, 120);
+        assert_eq!(pot.mined_ms, None, "a new tranche is still to mine");
+        assert_eq!(pots.since_epoch(471), 471);
+        assert_eq!(pots.since_epoch(480), 471);
+        pots.raise_proven(5.0);
+        pots.raise_proven(3.0);
+        pots.raise_proven(f64::NAN);
+        assert_eq!(pots.proven_hps(), 5.0);
+    }
+
+    #[test]
+    fn claims_wait_for_the_pot_and_take_their_share() {
+        let pots = Pots::open(None).unwrap();
+        pots.open_epoch("ks", 470, 3 * 1024);
+        pots.deposit("ks", "u", vec![proof(64), proof(32)]).unwrap();
+        let e = pots.claim("ks", "c1", 1024).unwrap_err();
+        assert!(e.contains("still being mined"), "{e}");
+        pots.settle("ks").unwrap();
+        assert!(pots.claim("ks", "c1", 0).is_err());
+        assert!(pots.claim("ks", "c1", 4 * 1024).is_err());
+        assert!(pots.claim("nope", "c1", 1).is_err());
+        let c = pots.claim("ks", "c1", 1024).unwrap();
+        assert_eq!(c.share["u"], 32);
+        assert!(!c.done());
+        // The same id is the same claim; it isn't counted twice.
+        assert_eq!(pots.claim("ks", "c1", 1024).unwrap(), c);
+        let pot = pots.get("ks").unwrap();
+        assert_eq!(pot.claimed_tih, 1024);
+        // What c1 is owed is set aside: the next claim splits the rest.
+        assert_eq!(pot.available()["u"], 64);
+        assert_eq!(pot.share_of(1024)["u"], 32);
+        assert_eq!(pots.find_claim("c1").unwrap().0, "ks");
+        assert_eq!(pots.keyset_of(470).as_deref(), Some("ks"));
+        assert_eq!(pots.keyset_of(1), None);
+        // A tiny claim's share rounds to nothing.
+        pots.open_epoch("ks2", 471, 1 << 20);
+        pots.deposit("ks2", "u", vec![proof(1)]).unwrap();
+        pots.settle("ks2").unwrap();
+        let e = pots.claim("ks2", "c2", 1).unwrap_err();
+        assert!(e.contains("rounds to nothing"), "{e}");
+    }
+
+    #[test]
+    fn a_split_takes_the_unit_out_until_it_finishes() {
+        let pots = Pots::open(None).unwrap();
+        pots.open_epoch("ks", 470, 2);
+        let inputs = vec![proof(4)];
+        pots.deposit("ks", "u", inputs.clone()).unwrap();
+        pots.settle("ks").unwrap();
+        pots.claim("ks", "c", 1).unwrap();
+        let plan = |inputs: Proofs| SplitPlan {
+            inputs,
+            keyset: cdk::nuts::KeySet {
+                id: Id::from_str("009a1f293253e41e").unwrap(),
+                unit: cdk::nuts::CurrencyUnit::Custom("u".into()),
+                active: None,
+                keys: cdk::nuts::Keys::new(Default::default()),
+                input_fee_ppk: 0,
+                final_expiry: None,
+            },
+            parts: vec![],
+        };
+        // The pot changed since the plan was read: nothing taken.
+        assert!(!pots
+            .begin_split("ks", "c", "u", plan(vec![proof(4)]))
+            .unwrap());
+        assert!(pots
+            .begin_split("ks", "c", "u", plan(inputs.clone()))
+            .unwrap());
+        assert!(pots.get("ks").unwrap().units.is_empty());
+        assert!(pots.begin_split("ks", "nope", "u", plan(vec![])).is_err());
+        assert!(pots.begin_split("nope", "c", "u", plan(vec![])).is_err());
+        pots.finish_unit("ks", "c", "u", "cashuB...".into(), vec![proof(2)])
+            .unwrap();
+        let pot = pots.get("ks").unwrap();
+        assert!(pot.claims["c"].done());
+        assert_eq!(pot.claims["c"].inflight, None);
+        assert_eq!(pot.held()["u"], 2);
+        assert!(pots
+            .finish_unit("ks", "x", "u", String::new(), vec![])
+            .is_err());
+        assert!(pots
+            .finish_unit("x", "c", "u", String::new(), vec![])
+            .is_err());
+    }
+
+    #[test]
+    fn claim_requests_parse() {
+        let r = ClaimRequest::parse(r#"{"epoch":10,"amount_tih":5,"nonce":"n"}"#).unwrap();
+        assert_eq!((r.epoch, r.amount_tih), (10, 5));
+        assert!(ClaimRequest::parse(r#"{"epoch":10,"amount_tih":0}"#).is_err());
+        assert!(ClaimRequest::parse(r#"{"epoch":10,"amount_tih":1,"x":1}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_claimer_quotes_records_and_refuses() {
+        use cdk::cdk_payment::{
+            CustomOutgoingPaymentOptions, MintPayment, OutgoingPaymentOptions, PaymentIdentifier,
+        };
+        let pots = std::sync::Arc::new(Pots::open(None).unwrap());
+        let c = ExpiredClaimer::new(pots.clone());
+        let opts = |method: &str, request: &str| {
+            OutgoingPaymentOptions::Custom(Box::new(CustomOutgoingPaymentOptions {
+                method: method.into(),
+                request: request.into(),
+                max_fee_amount: None,
+                timeout_secs: None,
+                melt_options: None,
+                extra_json: None,
+                amount: None,
+                quote_id: cdk::mint::QuoteId::new(),
+            }))
+        };
+        let tih = crate::payment::tih_unit();
+        let req = r#"{"epoch":470,"amount_tih":1024}"#;
+        assert!(c.get_settings().await.unwrap().custom.contains_key(METHOD));
+        assert!(c
+            .get_payment_quote(&cdk::nuts::CurrencyUnit::Sat, opts(METHOD, req))
+            .await
+            .is_err());
+        assert!(c.get_payment_quote(&tih, opts("epoch", req)).await.is_err());
+        // No pot for the epoch.
+        assert!(c.get_payment_quote(&tih, opts(METHOD, req)).await.is_err());
+        pots.open_epoch("ks", 470, 2048);
+        pots.deposit("ks", "u", vec![proof(64)]).unwrap();
+        // Not settled.
+        assert!(c.get_payment_quote(&tih, opts(METHOD, req)).await.is_err());
+        pots.settle("ks").unwrap();
+        let q = c.get_payment_quote(&tih, opts(METHOD, req)).await.unwrap();
+        assert_eq!(q.amount.value(), 1024);
+        let paid = c.make_payment(&tih, opts(METHOD, req)).await.unwrap();
+        assert_eq!(paid.status, cdk::nuts::MeltQuoteState::Paid);
+        let st = c
+            .check_outgoing_payment(&paid.payment_lookup_id)
+            .await
+            .unwrap();
+        assert_eq!(st.total_spent.value(), 1024);
+        let none = c
+            .check_outgoing_payment(&PaymentIdentifier::CustomId("x".into()))
+            .await
+            .unwrap();
+        assert_eq!(none.status, cdk::nuts::MeltQuoteState::Unpaid);
+        assert!(c
+            .check_outgoing_payment(&PaymentIdentifier::Label("x".into()))
+            .await
+            .is_err());
+        assert!(c
+            .check_incoming_payment_status(&PaymentIdentifier::CustomId("x".into()))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!c.is_payment_event_stream_active());
+        c.cancel_payment_event_stream();
+        let _ = c.wait_payment_event().await.unwrap();
+    }
+
+    #[test]
+    fn survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("expired-ehash.json");
+        {
+            let pots = Pots::open(Some(path.clone())).unwrap();
+            pots.open_epoch("ks", 470, 64);
+            pots.deposit("ks", "hash_a_1", vec![proof(8)]).unwrap();
+        }
+        let pots = Pots::open(Some(path)).unwrap();
+        assert_eq!(pots.get("ks").unwrap().held()["hash_a_1"], 8);
+        assert_eq!(pots.get("ks").unwrap().unclaimed_tih(), 64);
+    }
+
+    #[test]
+    fn a_save_that_fails_is_logged_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file should be: the rename fails.
+        let path = dir.path().join("taken");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("x"), b"").unwrap();
+        let pots = Pots {
+            path: Some(path),
+            inner: Mutex::new(Persisted::default()),
+        };
+        pots.open_epoch("ks", 1, 1);
+        assert!(pots.get("ks").is_some());
+    }
+}
