@@ -27,6 +27,16 @@
 //! Every refusal at step 3 leaves the proofs unspent, so the paying wallet
 //! can reclaim them. Requests live in memory: a restart forgets unpaid ones
 //! (the pay endpoint then answers 404 and spends nothing).
+//!
+//! Other mints: the request lists this mine but marks the list as a
+//! preference (`mp: true`), not a rule. A wallet that knows the mine by
+//! another URL (an alias, a loopback or LAN address) can then pay; cdk
+//! 0.18 wallets refuse a strict list that doesn't name their URL. What
+//! decides is the proofs, not the URL: they must be signed by one of this
+//! mine's keysets. TiH from another mine is refused before anything is
+//! spent, with the mine it came from named. Each mine's TiH are its own
+//! rigs' hashes, so this mine can't deliver another's, and Hashu never
+//! takes in vouchers it can't redeem itself.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -47,8 +57,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::checkout::{
-    allow_any_origin, blank_outputs, err, fresh_wallet, inspect_token, now_ms, open_redemption,
-    preflight, qr_svg, stop_hash, CheckoutState, RedeemTarget,
+    all_keysets, allow_any_origin, blank_outputs, err, fresh_wallet, inspect_token, now_ms,
+    open_redemption, preflight, qr_svg, stop_hash, CheckoutState, RedeemTarget,
 };
 
 /// How long an unpaid request stays payable.
@@ -197,6 +207,8 @@ struct Nut18Request<'a> {
     u: &'a CurrencyUnit,
     s: bool,
     m: &'a [MintUrl],
+    /// `m` is a preference: wallets may pay from other mints.
+    mp: bool,
     d: &'a str,
     t: Vec<Transport<'a>>,
 }
@@ -216,6 +228,7 @@ pub fn encode_request(
         u: &unit,
         s: true,
         m: std::slice::from_ref(mint),
+        mp: true,
         d: description,
         t: vec![Transport {
             t: "post",
@@ -440,10 +453,17 @@ async fn settle(s: &CheckoutState, pending: &Pending, p: Payload) -> Result<Valu
     let mint = MintUrl::from_str(&s.public_url)
         .or_else(|_| MintUrl::from_str(p.mint.as_deref().unwrap_or_default()))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let raw = Token::new(mint, p.proofs, p.memo, CurrencyUnit::Custom("tih".into())).to_string();
+    let token = Token::new(mint, p.proofs, p.memo, CurrencyUnit::Custom("tih".into()));
+    let raw = token.to_string();
     let wallet = fresh_wallet(&s.internal_url)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let keysets = all_keysets(&wallet)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    if token.proofs(&keysets).is_err() {
+        return Err(other_mint_refusal(p.mint.as_deref()));
+    }
     let checked = inspect_token(&wallet, &raw).await?;
     if checked.unspent_tih < pending.amount_tih {
         return Err(err(
@@ -465,6 +485,22 @@ async fn settle(s: &CheckoutState, pending: &Pending, p: Payload) -> Result<Valu
     .await
 }
 
+/// Why TiH from another mint can't pay a request here.
+fn other_mint_refusal(named: Option<&str>) -> Response {
+    let from = named.map(str::trim).filter(|m| !m.is_empty()).map_or_else(
+        || "another mine".to_string(),
+        |m| format!("another mine ({m})"),
+    );
+    let msg = format!(
+        "These TiH are from {from}, not this one. Each mine's TiH are its own rigs' hashes, so only the mine that issued them can redeem them: redeem them there. Nothing was spent."
+    );
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": msg, "code": "wrong_mint" })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,10 +520,36 @@ mod tests {
         assert_eq!(r.unit, Some(CurrencyUnit::Custom("tih".into())));
         assert_eq!(r.single_use, Some(true));
         assert_eq!(r.mints, vec![mint]);
+        // A preference, so wallets that know the mine by another URL pay.
+        assert_eq!(r.mint_preferred, Some(true));
         assert_eq!(r.description.as_deref(), Some("Redeem 2048 TiH"));
         assert_eq!(r.transports.len(), 1);
         assert_eq!(r.transports[0]._type, TransportType::HttpPost);
         assert_eq!(r.transports[0].target, pay);
+    }
+
+    #[tokio::test]
+    async fn other_mint_refusal_names_the_mint() {
+        async fn body(r: Response) -> Value {
+            let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            serde_json::from_slice(&b).unwrap()
+        }
+        let r = other_mint_refusal(Some("https://other.example"));
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v = body(r).await;
+        assert_eq!(v["code"], "wrong_mint");
+        let e = v["error"].as_str().unwrap();
+        assert!(
+            e.contains("(https://other.example)") && e.contains("Nothing was spent"),
+            "{e}"
+        );
+        for named in [None, Some(" ")] {
+            let v = body(other_mint_refusal(named)).await;
+            assert!(v["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("These TiH are from another mine, not"));
+        }
     }
 
     #[test]

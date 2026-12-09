@@ -14,18 +14,20 @@
 //!   same way it does for a Lightning fee reserve.
 //! - **melt**: opens a redemption in the shared [`RedemptionLedger`] and
 //!   returns `Pending`. The proofs stay pending while shares accumulate.
-//! - **check**: cdk's pending-melt poller calls `check_outgoing_payment`.
-//!   It reports `Paid` once the redemption completes or is settled.
-//!   Completion is driven by the proxy crediting accepted shares to the
-//!   ledger. A settled redemption reports only its delivered `TiH` as
+//! - **finish**: when the redemption ends (the proxy credits its last
+//!   needed share, or someone settles it), the ledger tells the melter,
+//!   and its payment event stream reports `PaymentSuccessful` for the
+//!   melt's quote. cdk finalizes the melt right then: inputs spent, change
+//!   signed. A settled redemption reports only its delivered `TiH` as
 //!   `total_spent`, and cdk signs the blanks for the difference: the
 //!   redeemer gets the undelivered hashrate back as fresh `TiH`.
+//! - **check**: `check_outgoing_payment` answers the same state when a
+//!   wallet checks the quote, or when cdk rechecks pending melts at start.
 //!
-//! Incoming payments, invoices and wait-events do not apply to this
-//! method.
+//! Incoming payments and invoices do not apply to this method.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use cdk::cdk_payment::{
@@ -33,6 +35,7 @@ use cdk::cdk_payment::{
     MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
     WaitPaymentResponse,
 };
+use cdk::mint::QuoteId;
 use cdk::nuts::{CurrencyUnit, MeltQuoteState};
 use cdk::Amount;
 use futures::stream::{self, BoxStream};
@@ -41,6 +44,7 @@ use hashu_core::redemption::{
     PoolTarget, Redemption, RedemptionId, RedemptionLedger, RedemptionState, MAX_FALLBACK_POOLS,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 /// Method name as it appears in melt requests and NUT-05 settings.
 pub const METHOD: &str = "hashrate";
@@ -206,10 +210,24 @@ pub struct HashrateMelter {
     /// Refuse pools reached over plain `stratum+tcp://` (see
     /// [`is_encrypted_pool_url`]).
     encrypted_only: bool,
+    /// cdk's melt quote for each of this mint's open redemptions, until
+    /// the redemption ends and its payment event goes out.
+    quotes: Arc<Mutex<HashMap<RedemptionId, QuoteId>>>,
+    /// Woken by the ledger whenever any redemption ends.
+    finished: Arc<Notify>,
 }
 
 impl HashrateMelter {
     pub fn new(ledger: Arc<RedemptionLedger>) -> Self {
+        let finished = Arc::new(Notify::new());
+        let wake = Arc::downgrade(&finished);
+        ledger.on_finished(Box::new(move |_| {
+            if let Some(n) = wake.upgrade() {
+                // Stores a permit when no stream is waiting yet, so an end
+                // that lands between two scans is never missed.
+                n.notify_one();
+            }
+        }));
         Self {
             ledger,
             min_tih: DEFAULT_MIN_TIH,
@@ -217,7 +235,43 @@ impl HashrateMelter {
             supplier: None,
             rigs: None,
             encrypted_only: false,
+            quotes: Arc::default(),
+            finished,
         }
+    }
+
+    /// Learn the quote of every pending `hashrate` melt in `quotes` (this
+    /// mint's database at start), so their redemptions report payment
+    /// success when they end, like the ones melted since. Call before the
+    /// mint starts. Returns how many it tracks.
+    pub fn track_pending_quotes(&self, quotes: &[cdk::mint::MeltQuote]) -> usize {
+        let hashrate = cdk::nuts::PaymentMethod::Custom(METHOD.into());
+        let mut map = self.lock_quotes();
+        let mut n = 0;
+        for q in quotes
+            .iter()
+            .filter(|q| q.payment_method == hashrate && q.state == MeltQuoteState::Pending)
+        {
+            map.insert(self.id_for(&q.request.to_string()), q.id.clone());
+            n += 1;
+        }
+        drop(map);
+        // Any of them may have ended while the mint was down.
+        self.finished.notify_one();
+        n
+    }
+
+    /// Report `quote` paid once redemption `id` ends. The wake-up covers a
+    /// redemption that ended before it was tracked.
+    fn track(&self, id: RedemptionId, quote: QuoteId) {
+        self.lock_quotes().insert(id, quote);
+        self.finished.notify_one();
+    }
+
+    fn lock_quotes(&self) -> std::sync::MutexGuard<'_, HashMap<RedemptionId, QuoteId>> {
+        self.quotes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Refuse redemptions whose pool or backup pools are plain
@@ -425,71 +479,42 @@ pub fn reopen_pending_quotes_in(
     reopened
 }
 
-/// Pending hashrate melt quotes whose redemption has ended (completed or
-/// settled), for supplier `supplier`'s mint (`None`: the operator's).
-///
-/// cdk only finalizes a pending melt when someone checks its quote: until
-/// then its inputs stay PENDING and its change unsigned. A wallet that lost
-/// track of its redemption never checks, so the mint does it for them
-/// ([`finalize_finished_melts`]).
-pub fn finished_pending_quotes_in(
-    supplier: Option<&str>,
+/// The payment event for `id` if it has ended: what
+/// `check_outgoing_payment` would answer, as cdk's `PaymentSuccessful`.
+fn finished_event(
     ledger: &RedemptionLedger,
-    quotes: &[cdk::mint::MeltQuote],
-) -> Vec<cdk::mint::QuoteId> {
-    let hashrate = cdk::nuts::PaymentMethod::Custom(METHOD.into());
-    quotes
+    supplier: Option<&str>,
+    id: &RedemptionId,
+    quote_id: QuoteId,
+) -> Option<Event> {
+    let r = ledger
+        .get(id)
+        .filter(|r| r.is_finished() && r.supplier.as_deref() == supplier)?;
+    Some(Event::PaymentSuccessful {
+        quote_id,
+        details: MakePaymentResponse {
+            payment_lookup_id: lookup_id(id),
+            payment_proof: None,
+            status: MeltQuoteState::Paid,
+            total_spent: Amount::new(r.spent_tih(), HashrateMelter::unit()),
+        },
+    })
+}
+
+/// Take one ended redemption out of `quotes` and give its event.
+fn next_finished(
+    ledger: &RedemptionLedger,
+    supplier: Option<&str>,
+    quotes: &Mutex<HashMap<RedemptionId, QuoteId>>,
+) -> Option<Event> {
+    let mut map = quotes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (id, event) = map
         .iter()
-        .filter(|q| q.payment_method == hashrate && q.state == MeltQuoteState::Pending)
-        .filter(|q| {
-            let id = redemption_id_in(supplier, &q.request.to_string());
-            ledger.get(&id).is_some_and(|r| r.is_finished())
-        })
-        .map(|q| q.id.clone())
-        .collect()
-}
-
-/// Check every pending hashrate melt whose redemption has ended, so cdk
-/// finalizes it: inputs spent, change signed on the redeemer's blanks.
-/// cdk answers the first check with the state it read before finalizing,
-/// which is why a check is all this needs. Returns how many it checked.
-pub async fn finalize_finished_melts(
-    mint: &cdk::mint::Mint,
-    supplier: Option<&str>,
-    ledger: &RedemptionLedger,
-) -> usize {
-    let quotes = match mint.melt_quotes().await {
-        Ok(q) => q,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not list melt quotes to finalize");
-            return 0;
-        }
-    };
-    let ids = finished_pending_quotes_in(supplier, ledger, &quotes);
-    for id in &ids {
-        match mint.check_melt_quote(id).await {
-            Ok(_) => tracing::info!(quote = %id, "finalized an ended redemption's melt"),
-            Err(e) => {
-                tracing::warn!(quote = %id, error = %e, "finalizing an ended redemption's melt failed")
-            }
-        }
-    }
-    ids.len()
-}
-
-/// Run [`finalize_finished_melts`] every `every`, forever.
-pub async fn run_melt_finalizer(
-    mint: Arc<cdk::mint::Mint>,
-    supplier: Option<String>,
-    ledger: Arc<RedemptionLedger>,
-    every: std::time::Duration,
-) {
-    let mut tick = tokio::time::interval(every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tick.tick().await;
-        finalize_finished_melts(&mint, supplier.as_deref(), &ledger).await;
-    }
+        .find_map(|(id, q)| finished_event(ledger, supplier, id, q.clone()).map(|e| (*id, e)))?;
+    map.remove(&id);
+    Some(event)
 }
 
 #[async_trait]
@@ -572,12 +597,14 @@ impl MintPayment for HashrateMelter {
         let id = self.id_for(&custom.request);
         if self.ledger.get(&id).is_some() {
             // Already opened (cdk retrying): report where it stands.
+            self.track(id, custom.quote_id.clone());
             return self.check_outgoing_payment(&lookup_id(&id)).await;
         }
         let amount_tih = req.amount_tih;
         self.ledger
             .open(self.open_redemption(req.redemption(id).with_floor(floor)))
             .map_err(|e| Error::Custom(e.to_string()))?;
+        self.track(id, custom.quote_id.clone());
 
         Ok(MakePaymentResponse {
             payment_lookup_id: lookup_id(&id),
@@ -589,13 +616,31 @@ impl MintPayment for HashrateMelter {
     }
 
     async fn wait_payment_event(&self) -> Result<BoxStream<'static, Event>, Self::Err> {
-        // Nothing arrives unprompted. Melt completion is observed by
-        // polling `check_outgoing_payment`. The stream must stay open
-        // (`pending`, not `empty`): cdk calls `wait_payment_event` again as
-        // soon as a stream ends, so an empty stream spins that loop without
-        // ever yielding, pins a runtime worker at 100% CPU, and on a 1-vCPU
-        // host stalls the whole mint before it starts serving.
-        Ok(Box::pin(stream::pending()))
+        // One `PaymentSuccessful` per redemption as it ends, so cdk
+        // finalizes the melt without anyone checking the quote. The stream
+        // never ends (cdk calls `wait_payment_event` again as soon as a
+        // stream ends, so an ending stream spins that loop and pins a
+        // runtime worker at 100% CPU): between events it waits on the
+        // ledger's wake-up.
+        let state = (
+            self.ledger.clone(),
+            self.supplier.clone(),
+            self.quotes.clone(),
+            self.finished.clone(),
+        );
+        Ok(Box::pin(stream::unfold(
+            state,
+            |(ledger, supplier, quotes, finished)| async move {
+                loop {
+                    if let Some(event) = next_finished(&ledger, supplier.as_deref(), &quotes) {
+                        // More may have ended at once: look again first.
+                        finished.notify_one();
+                        return Some((event, (ledger, supplier, quotes, finished)));
+                    }
+                    finished.notified().await;
+                }
+            },
+        )))
     }
 
     fn is_payment_event_stream_active(&self) -> bool {
@@ -698,6 +743,112 @@ mod tests {
             "stream ended or yielded: {:?}",
             next.map(|e| e.is_some())
         );
+    }
+
+    async fn next_event(events: &mut BoxStream<'static, Event>) -> Option<Event> {
+        use futures::StreamExt;
+        tokio::time::timeout(std::time::Duration::from_millis(200), events.next())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn custom_with(request: String, quote_id: &QuoteId) -> OutgoingPaymentOptions {
+        let OutgoingPaymentOptions::Custom(mut c) = custom(request) else {
+            unreachable!()
+        };
+        c.quote_id = quote_id.clone();
+        OutgoingPaymentOptions::Custom(c)
+    }
+
+    /// A redemption that ends reports payment success for its melt quote,
+    /// once, with what it spent; cdk finalizes the melt from that.
+    #[tokio::test]
+    async fn an_ended_redemption_reports_payment_success() {
+        let (m, ledger) = melter();
+        let mut events = m.wait_payment_event().await.unwrap();
+        let (q1, q2) = (QuoteId::new(), QuoteId::new());
+        m.make_payment(&HashrateMelter::unit(), custom_with(request(5), &q1))
+            .await
+            .unwrap();
+        m.make_payment(&HashrateMelter::unit(), custom_with(request(7), &q2))
+            .await
+            .unwrap();
+        // Still running: nothing yet.
+        assert!(next_event(&mut events).await.is_none());
+
+        let id1 = redemption_id_for(&request(5));
+        ledger.credit_share(&id1, 1e9).unwrap();
+        let Some(Event::PaymentSuccessful { quote_id, details }) = next_event(&mut events).await
+        else {
+            panic!("no payment event");
+        };
+        assert_eq!(quote_id, q1);
+        assert_eq!(details.status, MeltQuoteState::Paid);
+        assert_eq!(details.payment_lookup_id, lookup_id(&id1));
+        assert_eq!(details.total_spent.value(), 5);
+
+        // Settled before any share: charged its floor, which without a fee
+        // reserve is the whole amount.
+        ledger.settle(&redemption_id_for(&request(7))).unwrap();
+        let Some(Event::PaymentSuccessful { quote_id, details }) = next_event(&mut events).await
+        else {
+            panic!("no payment event");
+        };
+        assert_eq!(quote_id, q2);
+        assert_eq!(details.total_spent.value(), 7);
+        // Each once.
+        assert!(next_event(&mut events).await.is_none());
+
+        // cdk retrying an ended melt gets the event again: cdk ignores it
+        // for a quote it already finalized.
+        m.make_payment(&HashrateMelter::unit(), custom_with(request(5), &q1))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_event(&mut events).await,
+            Some(Event::PaymentSuccessful { quote_id, .. }) if quote_id == q1
+        ));
+    }
+
+    /// Melts pending from before a restart report too, including any whose
+    /// redemption ended while the mint was down; another mint's don't.
+    #[tokio::test]
+    async fn pending_quotes_from_before_a_restart_report_when_they_end() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let req = format!(r#"{{"pool_url":"{POOL}","worker_name":"w","amount_tih":2048}}"#);
+        let other = req.replace("\"w\"", "\"v\"");
+        let quotes = vec![
+            melt_quote(METHOD, &req, MeltQuoteState::Pending),
+            melt_quote(METHOD, &other, MeltQuoteState::Pending),
+            melt_quote(METHOD, &req.replace("\"w\"", "\"x\""), MeltQuoteState::Paid),
+            melt_quote("bolt11", &req, MeltQuoteState::Pending),
+        ];
+        reopen_pending_quotes(&ledger, &quotes);
+        // Ended while down.
+        ledger.settle(&redemption_id_for(&req)).unwrap();
+
+        let m = HashrateMelter::new(ledger.clone()).with_min_tih(1);
+        assert_eq!(m.track_pending_quotes(&quotes), 2);
+        let mut events = m.wait_payment_event().await.unwrap();
+        assert!(matches!(
+            next_event(&mut events).await,
+            Some(Event::PaymentSuccessful { quote_id, .. }) if quote_id == quotes[0].id
+        ));
+        assert!(next_event(&mut events).await.is_none());
+
+        // A supplier's melter never reports the operator's redemptions.
+        let alice = HashrateMelter::new(ledger.clone())
+            .with_supplier("alice")
+            .with_min_tih(1);
+        alice.track_pending_quotes(&quotes);
+        let mut alice_events = alice.wait_payment_event().await.unwrap();
+        ledger.settle(&redemption_id_for(&other)).unwrap();
+        assert!(matches!(
+            next_event(&mut events).await,
+            Some(Event::PaymentSuccessful { quote_id, .. }) if quote_id == quotes[1].id
+        ));
+        assert!(next_event(&mut alice_events).await.is_none());
     }
 
     fn request(amount_tih: u64) -> String {
