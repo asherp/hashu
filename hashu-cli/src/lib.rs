@@ -12,6 +12,7 @@
 
 pub mod checkout;
 pub mod config;
+pub mod ehash_swap;
 pub mod epochs;
 pub mod expired;
 pub mod inbox;

@@ -217,6 +217,9 @@ async fn start_full(
             hashu_cli::sat_mints::SatInbox::in_memory(&[1u8; 64])
                 .await
                 .unwrap(),
+        ))
+        .with_ehash_inbox(Arc::new(
+            hashu_cli::ehash_swap::EhashInbox::open(None).unwrap(),
         )),
     );
     let auth = if login {
@@ -1047,4 +1050,79 @@ async fn trusted_sat_mints_are_checked_listed_and_saved() {
     assert_eq!(v["mints"], json!([]));
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["trusted_sat_mints"], json!([]));
+}
+
+/// An ehash pool stand-in: lists one flat day and one weighted day.
+async fn ehash_pool(weighted: bool) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    let s = wiremock::MockServer::start().await;
+    let mut epochs = vec![json!({"unit": "hash_02ab_1", "number": 1, "share_scale": null})];
+    if weighted {
+        epochs.push(json!({"unit": "hash_02ab_2", "number": 7, "share_scale": 13}));
+    }
+    wiremock::Mock::given(method("GET"))
+        .and(path("/v1/ehash/epochs"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({ "epochs": epochs })),
+        )
+        .mount(&s)
+        .await;
+    s
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ehash_pools_are_checked_listed_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+    let (code, v) = api.get("/api/ehash-mints").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+    assert_eq!(v["enabled"], true);
+
+    let pool = ehash_pool(true).await.uri();
+    let (code, v) = api
+        .post("/api/ehash-mints", json!({ "add": format!("{pool}/") }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["mints"][0]["url"], pool);
+    assert_eq!(v["mints"][0]["held"]["units"], json!({}));
+    assert_eq!(api.controls.trusted_ehash_mints(), vec![pool.clone()]);
+    let (_, v) = api.get("/api/operator").await;
+    assert_eq!(v["mint"]["controls"]["trusted_ehash_mints"], json!([pool]));
+
+    // Refused: not a URL, nothing answering, the mine itself, a pool with
+    // only flat days, and no add or remove at all.
+    let flat = ehash_pool(false).await.uri();
+    for (body, needle) in [
+        (json!({ "add": "mint.example" }), "https://"),
+        (json!({ "add": "http://127.0.0.1:9" }), "didn't answer"),
+        (json!({ "add": api.mint_url }), "this mine"),
+        (json!({ "add": flat }), "no epoch with a share scale"),
+        (json!({}), "add"),
+        (json!("x"), "add"),
+    ] {
+        let (code, v) = api.post("/api/ehash-mints", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{needle}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains(needle),
+            "{needle}: {v}"
+        );
+    }
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["trusted_ehash_mints"], json!([pool]));
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert_eq!(
+        restarted.trusted_ehash_mint(&format!("{pool}/")),
+        Some(pool.clone())
+    );
+
+    let (code, v) = api
+        .post("/api/ehash-mints", json!({ "remove": pool }))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+    assert!(!api.controls.remove_trusted_ehash_mint("nonsense"));
 }

@@ -338,6 +338,9 @@ pub struct CheckoutState {
     /// The mine's wallets at the sat mints the operator trusts (see
     /// [`crate::sat_mints`]). Unset: payment requests are TiH only.
     pub sat_inbox: Option<Arc<crate::sat_mints::SatInbox>>,
+    /// The ehash the mine took for TiH from the pools the operator trusts
+    /// (see [`crate::ehash_swap`]). Unset: no ehash swaps.
+    pub ehash_inbox: Option<Arc<crate::ehash_swap::EhashInbox>>,
     checkouts: Mutex<HashMap<String, Arc<Mutex<Checkout>>>>,
 }
 
@@ -384,11 +387,16 @@ impl CheckoutState {
                 crate::share_stream::MAX_SHARE_STREAMS,
             )),
             sat_inbox: None,
+            ehash_inbox: None,
             checkouts: Mutex::new(HashMap::new()),
         }
     }
 
     /// Take sats from the mints the operator trusts, through `inbox`.
+    pub fn with_ehash_inbox(mut self, inbox: Arc<crate::ehash_swap::EhashInbox>) -> Self {
+        self.ehash_inbox = Some(inbox);
+        self
+    }
     pub fn with_sat_inbox(mut self, inbox: Arc<crate::sat_mints::SatInbox>) -> Self {
         self.sat_inbox = Some(inbox);
         self
@@ -507,6 +515,7 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
         )
         .route("/api/redeem", post(paid_redeem))
         .merge(crate::redeem_request::routes())
+        .merge(crate::ehash_swap::routes())
         .route("/checkout/order/{id}", get(page))
         .route("/checkout/api/order/{id}", get(order))
         .route("/checkout/api/order/{id}/stop", post(stop_order))
@@ -750,6 +759,13 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         // choice); empty: TiH only.
         "sat_mints": if s.sat_inbox.is_some() && s.methods.iter().any(|m| m == "bolt11") {
             s.controls.trusted_sat_mints()
+        } else {
+            Vec::new()
+        },
+        // Ehash pools whose ehash this mine swaps for TiH at
+        // POST /checkout/api/ehash/swap (operator's choice); empty: none.
+        "ehash_mints": if s.ehash_inbox.is_some() {
+            s.controls.trusted_ehash_mints()
         } else {
             Vec::new()
         },
@@ -1603,16 +1619,46 @@ pub(crate) async fn operator_mint_proofs(
         s.controls.set_issuance_paused(true);
     }
     let (quote_id, _) = quote.map_err(|e| bad_gw(format!("mint refused the quote: {e}")))?;
+    let (proofs, payment_id) = mint_marked_paid(
+        s,
+        mint,
+        &wallet,
+        &method,
+        &quote_id,
+        amount_tih,
+        "operator-test-",
+    )
+    .await?;
+    tracing::warn!(
+        amount_tih,
+        quote = %quote_id,
+        %payment_id,
+        "operator minted test TiH without payment"
+    );
+    Ok((proofs, quote_id))
+}
 
-    let payment_id = mark_operator_paid(mint, &quote_id, amount_tih).await?;
-
+/// Mark `quote_id` (made by `wallet` over `method`) paid from inside the
+/// mint with a payment id starting `payment_prefix`, and mint its
+/// `amount_tih` TiH. The proofs and the payment id.
+pub(crate) async fn mint_marked_paid(
+    s: &CheckoutState,
+    mint: &cdk::mint::Mint,
+    wallet: &Wallet,
+    method: &str,
+    quote_id: &str,
+    amount_tih: u64,
+    payment_prefix: &str,
+) -> Result<(cdk::nuts::Proofs, String), (StatusCode, String)> {
+    let bad_gw = |e: String| (StatusCode::BAD_GATEWAY, e);
+    let payment_id = mark_paid(mint, quote_id, amount_tih, payment_prefix).await?;
     let proofs = if method == "bolt11" {
         wallet
-            .mint(&quote_id, fewest_proofs(amount_tih), None)
+            .mint(quote_id, fewest_proofs(amount_tih), None)
             .await
             .map_err(|e| e.to_string())
     } else {
-        mint_in_process(s, &quote_id, amount_tih)
+        mint_in_process(s, quote_id, amount_tih)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1623,21 +1669,17 @@ pub(crate) async fn operator_mint_proofs(
             "minted {minted} TiH, expected {amount_tih}"
         )));
     }
-    tracing::warn!(
-        amount_tih,
-        quote = %quote_id,
-        %payment_id,
-        "operator minted test TiH without payment"
-    );
-    Ok((proofs, quote_id))
+    Ok((proofs, payment_id))
 }
 
-/// Mark mint quote `quote_id` paid from inside the mint, as an operator
-/// test payment (an `operator-test-` payment id). The payment id.
-async fn mark_operator_paid(
+/// Mark mint quote `quote_id` paid from inside the mint, with a payment id
+/// of `prefix` and random hex (`operator-test-` for an operator test
+/// payment). The payment id.
+async fn mark_paid(
     mint: &cdk::mint::Mint,
     quote_id: &str,
     amount_tih: u64,
+    prefix: &str,
 ) -> Result<String, (StatusCode, String)> {
     let bad_gw = |e: String| (StatusCode::BAD_GATEWAY, e);
     let lookup = mint
@@ -1648,7 +1690,7 @@ async fn mark_operator_paid(
         .find(|q| q.id.to_string() == quote_id)
         .map(|q| q.request_lookup_id)
         .ok_or_else(|| bad_gw("quote not found in the mint".into()))?;
-    let payment_id = format!("operator-test-{}", hex::encode(rand::random::<[u8; 8]>()));
+    let payment_id = format!("{prefix}{}", hex::encode(rand::random::<[u8; 8]>()));
     mint.pay_mint_quote_for_request_id(cdk::cdk_payment::WaitPaymentResponse {
         payment_identifier: lookup,
         payment_amount: cdk::Amount::new(amount_tih, hashu_mint::payment::tih_unit()),
@@ -1707,7 +1749,7 @@ pub(crate) async fn operator_mint_future_proofs(
         .reserve_purchase(&quote_id, epoch, amount_tih, expiry)
         .map_err(|e| (StatusCode::CONFLICT, e))?;
     let issued = async {
-        let payment_id = mark_operator_paid(mint, &quote_id, amount_tih).await?;
+        let payment_id = mark_paid(mint, &quote_id, amount_tih, "operator-test-").await?;
         let amounts: Vec<u64> = keyset.keys.iter().map(|(a, _)| u64::from(*a)).collect();
         let premint = PreMintSecrets::random(
             keyset.id,

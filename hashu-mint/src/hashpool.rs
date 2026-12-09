@@ -312,6 +312,44 @@ impl Client {
         Ok(out)
     }
 
+    /// The unit of every keyset the mint lists, by keyset id.
+    pub async fn keyset_units(&self) -> Result<BTreeMap<String, String>, String> {
+        let v = self.get("/v1/keysets").await?;
+        Ok(v["keysets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| {
+                Some((
+                    k["id"].as_str()?.to_string(),
+                    k["unit"].as_str()?.to_string(),
+                ))
+            })
+            .collect())
+    }
+
+    /// Whether every one of `proofs` is unspent at the mint (NUT-07):
+    /// neither spent nor held by a pending operation.
+    pub async fn all_unspent(&self, proofs: &Proofs) -> Result<bool, String> {
+        let ys = proofs
+            .iter()
+            .map(|p| p.y().map(|y| y.to_hex()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let v = self.post("/v1/checkstate", &json!({ "Ys": ys })).await?;
+        let states = v["states"].as_array().cloned().unwrap_or_default();
+        if states.len() != ys.len() {
+            return Err(format!(
+                "checkstate: {} states for {} proofs",
+                states.len(),
+                ys.len()
+            ));
+        }
+        Ok(states
+            .iter()
+            .all(|s| s["state"].as_str() == Some("UNSPENT")))
+    }
+
     /// The active keyset of `unit`, with its keys.
     pub async fn keyset(&self, unit: &str) -> Result<KeySet, String> {
         let v = self.get("/v1/keysets").await?;
