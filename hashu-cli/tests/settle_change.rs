@@ -1284,11 +1284,10 @@ async fn owed_counts_a_running_redemption_once() {
     assert_eq!(u64::from(h.wallet.total_balance().await.unwrap()), 6);
 }
 
-/// Payment requests list the mine as a preference (`mp: true`): a stock
-/// wallet that knows the mine by another URL pays, and TiH from another
+/// Payment requests name only this mine (no `mp`), and TiH from another
 /// mine is refused with that mine named and nothing spent at either.
 #[tokio::test(flavor = "multi_thread")]
-async fn payment_requests_take_any_url_but_only_this_mines_tih() {
+async fn payment_requests_take_only_this_mines_tih() {
     use cdk::nuts::nut18::PaymentRequest;
     let h = harness(10).await;
     let (mine, _) = serve_mine(&h).await;
@@ -1310,27 +1309,12 @@ async fn payment_requests_take_any_url_but_only_this_mines_tih() {
         }
     };
 
-    // The wallet knows this mine by its loopback URL, not the public one
-    // the request names.
-    let (id, req) = ask(4).await;
-    assert_eq!(req.mint_preferred, Some(true));
-    assert_ne!(req.mints, vec![MintUrl::from_str(&h.url).unwrap()]);
-    let alias = funded_wallet(&h.url, 4).await;
-    alias
-        .prepare_pay_request(req, None)
-        .await
-        .unwrap()
-        .confirm()
-        .await
-        .unwrap();
-    assert_eq!(u64::from(alias.total_balance().await.unwrap()), 0);
-    assert_eq!(get_json(&format!("{api}/{id}")).await["state"], "paid");
-
     // TiH from another mine: refused before anything is spent there.
     let other = harness(4).await;
     let foreign = funded_wallet(&other.url, 4).await;
     let proofs = foreign.get_unspent_proofs().await.unwrap();
     let (id, req) = ask(4).await;
+    assert_eq!(req.mint_preferred, None);
     let paid = async {
         foreign
             .prepare_pay_request(req, None)

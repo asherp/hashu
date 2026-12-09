@@ -28,15 +28,12 @@
 //! can reclaim them. Requests live in memory: a restart forgets unpaid ones
 //! (the pay endpoint then answers 404 and spends nothing).
 //!
-//! Other mints: the request lists this mine but marks the list as a
-//! preference (`mp: true`), not a rule. A wallet that knows the mine by
-//! another URL (an alias, a loopback or LAN address) can then pay; cdk
-//! 0.18 wallets refuse a strict list that doesn't name their URL. What
-//! decides is the proofs, not the URL: they must be signed by one of this
-//! mine's keysets. TiH from another mine is refused before anything is
-//! spent, with the mine it came from named. Each mine's TiH are its own
-//! rigs' hashes, so this mine can't deliver another's, and Hashu never
-//! takes in vouchers it can't redeem itself.
+//! Other mints: the request names only this mine, strictly (no `mp`).
+//! What decides is the proofs, not the URL in the payload: they must be
+//! signed by one of this mine's keysets. TiH from another mine is refused
+//! before anything is spent, with the mine it came from named. Each mine's
+//! TiH are its own rigs' hashes, so this mine can't deliver another's, and
+//! Hashu never takes in vouchers it can't redeem itself.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -207,8 +204,6 @@ struct Nut18Request<'a> {
     u: &'a CurrencyUnit,
     s: bool,
     m: &'a [MintUrl],
-    /// `m` is a preference: wallets may pay from other mints.
-    mp: bool,
     d: &'a str,
     t: Vec<Transport<'a>>,
 }
@@ -228,7 +223,6 @@ pub fn encode_request(
         u: &unit,
         s: true,
         m: std::slice::from_ref(mint),
-        mp: true,
         d: description,
         t: vec![Transport {
             t: "post",
@@ -520,8 +514,8 @@ mod tests {
         assert_eq!(r.unit, Some(CurrencyUnit::Custom("tih".into())));
         assert_eq!(r.single_use, Some(true));
         assert_eq!(r.mints, vec![mint]);
-        // A preference, so wallets that know the mine by another URL pay.
-        assert_eq!(r.mint_preferred, Some(true));
+        // Strict: only this mine's TiH.
+        assert_eq!(r.mint_preferred, None);
         assert_eq!(r.description.as_deref(), Some("Redeem 2048 TiH"));
         assert_eq!(r.transports.len(), 1);
         assert_eq!(r.transports[0]._type, TransportType::HttpPost);
