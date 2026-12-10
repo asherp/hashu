@@ -1139,12 +1139,14 @@ async fn ehash_pools_are_checked_listed_and_saved() {
     assert_eq!(v["mints"], json!([]));
     assert_eq!(v["enabled"], true);
 
-    let pool = ehash_pool(true).await.uri();
+    let pool_server = ehash_pool(true).await;
+    let pool = pool_server.uri();
     let (code, v) = api
         .post("/api/ehash-mints", json!({ "add": format!("{pool}/") }))
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert_eq!(v["mints"][0]["url"], pool);
+    assert_eq!(v["mints"][0]["accepting"], true);
     assert_eq!(v["mints"][0]["held"]["units"], json!({}));
     assert_eq!(api.controls.trusted_ehash_mints(), vec![pool.clone()]);
     let (_, v) = api.get("/api/operator").await;
@@ -1152,7 +1154,8 @@ async fn ehash_pools_are_checked_listed_and_saved() {
 
     // Refused: not a URL, nothing answering, the mine itself, a pool with
     // only flat days, and no add or remove at all.
-    let flat = ehash_pool(false).await.uri();
+    let flat_server = ehash_pool(false).await;
+    let flat = flat_server.uri();
     for (body, needle) in [
         (json!({ "add": "mint.example" }), "https://"),
         (json!({ "add": "http://127.0.0.1:9" }), "didn't answer"),
@@ -1178,12 +1181,33 @@ async fn ehash_pools_are_checked_listed_and_saved() {
         Some(pool.clone())
     );
 
+    // Switched off: still listed, no longer swapped; saved that way.
     let (code, v) = api
         .post("/api/ehash-mints", json!({ "remove": pool }))
         .await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(v["mints"], json!([]));
+    assert_eq!(v["mints"][0]["url"], pool);
+    assert_eq!(v["mints"][0]["accepting"], false);
+    assert_eq!(api.controls.trusted_ehash_mint(&pool), None);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["ehash_mints_off"], json!([pool]));
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert_eq!(restarted.ehash_mints_off(), vec![pool.clone()]);
     assert!(!api.controls.remove_trusted_ehash_mint("nonsense"));
+    // Switched back on.
+    let (_, v) = api.post("/api/ehash-mints", json!({ "add": pool })).await;
+    assert_eq!(v["mints"][0]["accepting"], true);
+    assert!(api.controls.ehash_mints_off().is_empty());
+    // Dropped from the list.
+    api.post("/api/ehash-mints", json!({ "remove": pool }))
+        .await;
+    let (code, v) = api
+        .post("/api/ehash-mints", json!({ "forget": pool }))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+    assert!(!api.controls.forget_ehash_mint(&pool));
 }
 
 /// Proofs of `amount` that only look like ehash (the operator API only
@@ -1247,7 +1271,8 @@ async fn proofs_in(url: &str, unit: CurrencyUnit, amount: u64) -> cdk::nuts::Pro
 #[tokio::test(flavor = "multi_thread")]
 async fn operator_controls_held_ehash() {
     let api = start(false, None).await;
-    let pool = ehash_pool(true).await.uri();
+    let pool_server = ehash_pool(true).await;
+    let pool = pool_server.uri();
     api.controls.add_trusted_ehash_mint(&pool).unwrap();
     api.ehash
         .hold(&pool, "hash_02ab_2", fake_ehash(64))
@@ -1256,9 +1281,17 @@ async fn operator_controls_held_ehash() {
         .hold(&pool, "hash_02ab_3", fake_ehash(32))
         .unwrap();
 
+    // A pool the mine holds ehash from but no longer takes: listed, off.
+    api.ehash
+        .hold("https://gone.pool", "hash_x_1", fake_ehash(4))
+        .unwrap();
     let (code, v) = api.get("/api/ehash-mints").await;
     assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["mints"][1]["url"], "https://gone.pool");
+    assert_eq!(v["mints"][1]["accepting"], false);
+    assert_eq!(v["mints"][1]["days"][0]["ehash"], 4);
     let m = &v["mints"][0];
+    assert_eq!(m["accepting"], true);
     assert_eq!(m["msat"], 0);
     assert_eq!(
         m["days"],

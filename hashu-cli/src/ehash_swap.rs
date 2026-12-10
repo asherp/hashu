@@ -237,6 +237,18 @@ impl EhashInbox {
         })
     }
 
+    /// The pools the mine holds ehash from.
+    pub fn mints(&self) -> Vec<String> {
+        self.file
+            .lock()
+            .unwrap()
+            .held
+            .iter()
+            .filter(|(_, units)| units.values().any(|p| !p.is_empty()))
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+
     /// Past operator actions, oldest first.
     pub fn actions(&self) -> Vec<Action> {
         self.file.lock().unwrap().actions.clone()
