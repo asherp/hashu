@@ -7,8 +7,23 @@
 #   STOPPED      services with no running container
 #   ACTIVE       active_redemptions the mine reports ("" = unreachable)
 #   FAIL         a call (e.g. "pull", "backup", "config") that fails
+#   STUCK        services that keep their old container through any `up`
+#   LAZY         services a plain `up` (no --force-recreate) leaves alone,
+#                as compose does when only the tag moved
 printf '%s\n' "$*" >>"$CALLS"
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+# Did a `compose up` so far give SVC a new container?
+recreated() {
+  has "${STUCK:-}" "$1" && return 1
+  local line
+  while IFS= read -r line; do
+    case "$line" in "compose up "*) ;; *) continue ;; esac
+    has "$line" "$1" || continue
+    case "$line" in *--force-recreate*) return 0 ;; esac
+    has "${LAZY:-}" "$1" || return 0
+  done <"$CALLS"
+  return 1
+}
 
 if [ "$1" = compose ]; then
   shift
@@ -18,7 +33,7 @@ if [ "$1" = compose ]; then
     "config --hash")
       if has "$NEW_CONFIG" "$3"; then echo "$3 newhash-$3"; else echo "$3 hash-$3"; fi; exit 0 ;;
     "pull --quiet") has "$FAIL" pull && exit 1; exit 0 ;;
-    "ps -q") has "$STOPPED" "$3" || echo "cid-$3"; exit 0 ;;
+    "ps -q") { has "$STOPPED" "$3" && ! recreated "$3"; } || echo "cid-$3"; exit 0 ;;
     "exec -T")
       active=${ACTIVE:-}
       # ACTIVE_AFTER: what the mint reports once `compose up` has run.
@@ -35,7 +50,15 @@ case "$1" in
     fmt=$3 svc=${4#cid-}
     case "$fmt" in
       *Mounts*) echo "hashu_hashu_data" ;;
-      *config-hash*) echo "sha256:old-$svc ref-$svc hash-$svc" ;;
+      *config-hash*)
+        if recreated "$svc"; then
+          img=old hash=hash
+          has "$NEW_IMAGES" "$svc" && img=new
+          has "$NEW_CONFIG" "$svc" && hash=newhash
+          echo "sha256:$img-$svc ref-$svc $hash-$svc"
+        else
+          echo "sha256:old-$svc ref-$svc hash-$svc"
+        fi ;;
       *) echo "sha256:0123456789abcdef-$svc" ;;
     esac
     exit 0 ;;

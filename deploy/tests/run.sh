@@ -24,7 +24,7 @@ setup() {
   CALLS=$T/calls
   : >"$CALLS"
   export CALLS SERVICES="phoenixd ops-db hashu relay caddy" NEW_IMAGES="" NEW_CONFIG="" \
-    STOPPED="" ACTIVE=0 FAIL="" HASHU_DEPLOY_POLL=1 HASHU_DEPLOY_HEALTH_WAIT=0
+    STOPPED="" STUCK="" LAZY="" ACTIVE=0 FAIL="" HASHU_DEPLOY_POLL=1 HASHU_DEPLOY_HEALTH_WAIT=0
 }
 run_deploy() {
   OUT=$(PATH="$T/bin:$PATH" "$T/deploy/deploy.sh" "$@" 2>&1)
@@ -65,10 +65,10 @@ setup; run_deploy
 check "deploy: nothing changed is a no-op" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"already up to date"* ]] && ! called_like "^compose up"'
 
 setup; NEW_IMAGES=caddy ACTIVE=3 run_deploy
-check "deploy: wallet-only restarts caddy alone, without waiting" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps caddy" && ! called_like "exec -T" && ! called_like "^run "'
+check "deploy: wallet-only restarts caddy alone, without waiting" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps --force-recreate caddy" && ! called_like "exec -T" && ! called_like "^run "'
 
 setup; NEW_IMAGES=hashu run_deploy
-check "deploy: new mint image backs up, then restarts hashu only" eval '[ $CODE -eq 0 ] && called "compose stop hashu" && called "compose up -d --no-build --no-deps hashu" && ls "$T/deploy/backups"/hashu_data-*-0123456789ab.tgz >/dev/null'
+check "deploy: new mint image backs up, then restarts hashu only" eval '[ $CODE -eq 0 ] && called "compose stop hashu" && called "compose up -d --no-build --no-deps --force-recreate hashu" && ls "$T/deploy/backups"/hashu_data-*-0123456789ab.tgz >/dev/null'
 check "deploy: backup stops hashu before archiving and starts it after" eval '[ "$(grep -n "stop hashu" "$CALLS" | cut -d: -f1)" -lt "$(grep -n "^run " "$CALLS" | cut -d: -f1)" ] && [ "$(grep -n "^run " "$CALLS" | cut -d: -f1)" -lt "$(grep -n "^compose up" "$CALLS" | cut -d: -f1)" ]'
 check "deploy: backup is private" eval '[ "$(stat -c %a "$T/deploy/backups")" = 700 ] && [ "$(stat -c %a "$T/deploy/backups"/hashu_data-*.tgz)" = 600 ]'
 
@@ -79,7 +79,7 @@ setup; NEW_IMAGES=hashu ACTIVE=2 run_deploy --wait 2
 check "deploy: waits, then gives up" eval '[ $CODE -eq 75 ] && [ "$(grep -c "exec -T" "$CALLS")" -ge 2 ]'
 
 setup; NEW_IMAGES=hashu ACTIVE=2 run_deploy --force
-check "deploy: --force deploys with redemptions open" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps hashu"'
+check "deploy: --force deploys with redemptions open" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps --force-recreate hashu"'
 
 setup; NEW_IMAGES=hashu ACTIVE=4 run_deploy --force
 check "deploy: --force logs the redemptions it restarts over and finds them again" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"restarting over 4 open redemption(s)"* ]] && [[ "$OUT" == *"answering with 4 open redemption(s), as before"* ]]'
@@ -94,13 +94,27 @@ setup; NEW_IMAGES=relay ACTIVE=1 run_deploy --wait 0
 check "deploy: a new relay also waits (miners reconnect)" eval '[ $CODE -eq 75 ]'
 
 setup; NEW_CONFIG=phoenixd run_deploy
-check "deploy: changed compose definition counts, no backup without hashu" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps phoenixd" && ! called_like "^run "'
+check "deploy: changed compose definition counts, no backup without hashu" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps --force-recreate phoenixd" && ! called_like "^run "'
 
 setup; STOPPED=hashu NEW_IMAGES=hashu ACTIVE="" run_deploy
-check "deploy: hashu down: deploys without waiting or backup, then fails the health check" eval '[ $CODE -eq 1 ] && called "compose up -d --no-build --no-deps hashu" && ! called "compose stop hashu" && [[ "$OUT" == *"did not answer"* ]]'
+check "deploy: hashu down: deploys without waiting or backup, then fails the health check" eval '[ $CODE -eq 1 ] && called "compose up -d --no-build --no-deps --force-recreate hashu" && ! called "compose stop hashu" && [[ "$OUT" == *"did not answer"* ]]'
+
+# postgres:16-alpine moved to a newer image: compose alone kept the old
+# container, so every timer run logged "deployed: ops-db" and changed nothing.
+setup; NEW_IMAGES=ops-db LAZY=ops-db run_deploy
+check "deploy: a moved tag (ops-db) is recreated, not just upped" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps --force-recreate ops-db" && [[ "$OUT" == *"deployed: ops-db"* ]]'
+printf '%s\n' "compose up -d --no-build --no-deps --force-recreate ops-db" >"$CALLS"
+NEW_IMAGES=ops-db LAZY=ops-db run_deploy
+check "deploy: the next run finds ops-db up to date" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"already up to date"* ]] && [ "$(grep -c "^compose up" "$CALLS")" -eq 1 ]'
+
+setup; NEW_IMAGES="ops-db caddy" STUCK=ops-db run_deploy
+check "deploy: a service still on its old image after up fails, not \"deployed\"" eval '[ $CODE -eq 1 ] && [[ "$OUT" == *"still out of date after recreating: ops-db"* ]] && [[ "$OUT" != *"deployed:"* ]]'
+
+setup; STOPPED=caddy run_deploy
+check "deploy: a stopped service is started and counts as deployed" eval '[ $CODE -eq 0 ] && called "compose up -d --no-build --no-deps --force-recreate caddy" && [[ "$OUT" == *"deployed: caddy"* ]]'
 
 setup; NEW_IMAGES="hashu caddy" run_deploy --dry-run
-check "deploy: --dry-run changes nothing" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"would run: docker compose up -d --no-build --no-deps hashu caddy"* ]] && ! called_like "^compose up" && ! called_like "^run "'
+check "deploy: --dry-run changes nothing" eval '[ $CODE -eq 0 ] && [[ "$OUT" == *"would run: docker compose up -d --no-build --no-deps --force-recreate hashu caddy"* ]] && ! called_like "^compose up" && ! called_like "^run "'
 
 setup; NEW_IMAGES=hashu run_deploy --no-backup
 check "deploy: --no-backup skips the archive" eval '[ $CODE -eq 0 ] && ! called_like "^run " && ! called "compose stop hashu"'

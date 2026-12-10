@@ -16,9 +16,11 @@
 # 5. If `hashu` changed, stops it and archives its data volume (mint seed,
 #    cdk database, redemption journal) to deploy/backups/ before the new
 #    image can migrate the database. Keeps the newest $HASHU_BACKUP_KEEP (10).
-# 6. Recreates only the changed services (`up -d --no-build --no-deps`),
-#    so a wallet-only release restarts caddy alone and miners stay on the
-#    relay, then waits for the mint to answer again and checks that it
+# 6. Recreates only the changed services (`up -d --no-build --no-deps
+#    --force-recreate`), so a wallet-only release restarts caddy alone and
+#    miners stay on the relay, and a moved tag (postgres:16-alpine) really
+#    gets its new image. Checks each now runs its tag's image (exit 1 if
+#    not), then waits for the mint to answer again and checks that it
 #    reports as many open redemptions as before the restart (exit 1 if not).
 #
 # Exit codes: 0 deployed or already up to date, 1 failed, 2 bad usage,
@@ -87,23 +89,27 @@ compose config --quiet || die "the compose configuration is invalid (above)"
 log "pulling images"
 compose pull --quiet || die "docker compose pull failed"
 
-# Which services would `up` change? A service is changed when it has no
-# running container, its container runs another image than the one its
-# tag now names, or its compose definition (config hash) changed.
-changed=()
-while IFS= read -r svc; do
-  [ -n "$svc" ] || continue
+# Which services are out of date? A service is when it has no running
+# container, its container runs another image than the one its tag now
+# names, or its compose definition (config hash) changed. Compose's own
+# check is narrower (a tag that moved to a newer image, as postgres:16-alpine
+# does, can leave its container "up to date" to compose), so the services
+# found here are recreated with --force-recreate and checked again after.
+out_of_date() {
+  local svc=$1 cid running ref old_hash new_hash current
   cid=$(compose ps -q "$svc" 2>/dev/null | head -n1)
-  if [ -z "$cid" ]; then
-    changed+=("$svc"); continue
-  fi
+  [ -n "$cid" ] || return 0
   read -r running ref old_hash < <(docker inspect -f \
     '{{.Image}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.config-hash"}}' "$cid")
   new_hash=$(compose config --hash "$svc" | awk '{print $2}')
   current=$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null || true)
-  if [ "$running" != "$current" ] || [ "$old_hash" != "$new_hash" ]; then
-    changed+=("$svc")
-  fi
+  [ "$running" != "$current" ] || [ "$old_hash" != "$new_hash" ]
+}
+
+changed=()
+while IFS= read -r svc; do
+  [ -n "$svc" ] || continue
+  if out_of_date "$svc"; then changed+=("$svc"); fi
 done < <(compose config --services)
 
 if [ ${#changed[@]} -eq 0 ]; then
@@ -123,7 +129,7 @@ if $dry_run; then
     if $force; then log "would restart over any open redemptions"; else log "would wait for open redemptions to finish"; fi
   fi
   $hashu_changed && $backup && log "would back up the hashu data volume"
-  log "would run: docker compose up -d --no-build --no-deps ${changed[*]}"
+  log "would run: docker compose up -d --no-build --no-deps --force-recreate ${changed[*]}"
   exit 0
 fi
 
@@ -195,7 +201,17 @@ if $hashu_changed && $backup; then
 fi
 
 log "starting ${changed[*]}"
-compose up -d --no-build --no-deps "${changed[@]}"
+compose up -d --no-build --no-deps --force-recreate "${changed[@]}"
+
+# Every service recreated must now run its tag's image and definition;
+# otherwise the next run would find (and "deploy") it again.
+stale=()
+for svc in "${changed[@]}"; do
+  if out_of_date "$svc"; then stale+=("$svc"); fi
+done
+if [ ${#stale[@]} -gt 0 ]; then
+  die "still out of date after recreating: ${stale[*]} (see 'docker compose ps' and 'docker compose logs ${stale[*]}')"
+fi
 
 if $hashu_changed; then
   waited=0
