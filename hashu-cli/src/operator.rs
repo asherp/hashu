@@ -186,6 +186,9 @@ pub struct MintControls {
     /// TiH (see [`crate::ehash_swap`]), as normalized mint URLs. Empty:
     /// none.
     trusted_ehash_mints: Mutex<Vec<String>>,
+    /// Ehash pools the operator switched off: listed (with the ehash the
+    /// mine holds there) but their ehash isn't swapped.
+    ehash_mints_off: Mutex<Vec<String>>,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
@@ -219,6 +222,9 @@ struct SavedSettings {
     /// Ehash pools whose ehash the mine swaps for TiH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trusted_ehash_mints: Option<Vec<String>>,
+    /// Ehash pools switched off (listed, not swapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ehash_mints_off: Option<Vec<String>>,
 }
 
 impl MintControls {
@@ -236,6 +242,7 @@ impl MintControls {
             capacity,
             trusted_sat_mints: Mutex::new(Vec::new()),
             trusted_ehash_mints: Mutex::new(Vec::new()),
+            ehash_mints_off: Mutex::new(Vec::new()),
             settings_path: Mutex::new(None),
         }
     }
@@ -278,6 +285,19 @@ impl MintControls {
                 tracing::warn!(path = %path.display(), "ignoring saved ehash pool: {e}");
             }
         }
+        for url in saved.ehash_mints_off.unwrap_or_default() {
+            if self.trusted_ehash_mint(&url).is_some() {
+                continue;
+            }
+            if let Err(e) = list_add(
+                &self.ehash_mints_off,
+                &url,
+                MAX_TRUSTED_EHASH_MINTS,
+                "ehash pools",
+            ) {
+                tracing::warn!(path = %path.display(), "ignoring saved ehash pool: {e}");
+            }
+        }
         match saved.price_source.as_deref().map(PriceMode::parse) {
             None => {}
             Some(Some(mode)) => {
@@ -316,6 +336,7 @@ impl MintControls {
             fixed_msat_per_pih: self.fixed_msat_per_pih(),
             trusted_sat_mints: Some(self.trusted_sat_mints()),
             trusted_ehash_mints: Some(self.trusted_ehash_mints()),
+            ehash_mints_off: Some(self.ehash_mints_off()),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -480,16 +501,40 @@ impl MintControls {
     /// itself first ([`crate::ehash_swap::check_ehash_mint`]).
     pub fn add_trusted_ehash_mint(&self, url: &str) -> Result<String, String> {
         let u = self.store_trusted_ehash_mint(url)?;
+        list_remove(&self.ehash_mints_off, &u);
         self.save();
         Ok(u)
     }
-    /// Stop swapping `url`'s ehash. Returns whether it was trusted.
+    /// Stop swapping `url`'s ehash; it stays listed, switched off (see
+    /// [`Self::ehash_mints_off`]). Returns whether it was on.
     pub fn remove_trusted_ehash_mint(&self, url: &str) -> bool {
         let removed = list_remove(&self.trusted_ehash_mints, url);
         if removed {
+            if let Ok(u) = normalize_mint_url(url) {
+                let _ = list_add(
+                    &self.ehash_mints_off,
+                    &u,
+                    MAX_TRUSTED_EHASH_MINTS,
+                    "ehash pools",
+                );
+            }
             self.save();
         }
         removed
+    }
+    /// Ehash pools switched off: listed, their ehash not swapped.
+    pub fn ehash_mints_off(&self) -> Vec<String> {
+        self.ehash_mints_off.lock().unwrap().clone()
+    }
+    /// Drop `url` from the ehash pools altogether, on or off. Returns
+    /// whether it was listed.
+    pub fn forget_ehash_mint(&self, url: &str) -> bool {
+        let on = list_remove(&self.trusted_ehash_mints, url);
+        let off = list_remove(&self.ehash_mints_off, url);
+        if on || off {
+            self.save();
+        }
+        on || off
     }
     fn store_trusted_ehash_mint(&self, url: &str) -> Result<String, String> {
         list_add(
@@ -1004,7 +1049,21 @@ const EHASH_EPOCHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 async fn ehash_mints_json(s: &OperatorState) -> Value {
     let inbox = s.checkout.ehash_inbox.as_deref();
     let mut mints = Vec::new();
-    for url in s.controls.trusted_ehash_mints() {
+    // On first, then switched off, then any other pool the mine still
+    // holds ehash from.
+    let on = s.controls.trusted_ehash_mints();
+    let mut listed: Vec<(String, bool)> = on.iter().map(|u| (u.clone(), true)).collect();
+    let extra = s
+        .controls
+        .ehash_mints_off()
+        .into_iter()
+        .chain(inbox.map(|i| i.mints()).unwrap_or_default());
+    for u in extra {
+        if !listed.iter().any(|(l, _)| *l == u) {
+            listed.push((u, false));
+        }
+    }
+    for (url, accepting) in listed {
         let held = inbox.map(|i| i.summary(&url));
         let units = inbox.map(|i| i.held(&url)).unwrap_or_default();
         let converting = inbox.map(|i| i.converting()).unwrap_or_default();
@@ -1043,7 +1102,9 @@ async fn ehash_mints_json(s: &OperatorState) -> Value {
             Some(w) => w.balance_in(&url, cdk::nuts::CurrencyUnit::Msat).await.ok(),
             None => None,
         };
-        mints.push(json!({ "url": url, "held": held, "days": days, "msat": msat }));
+        mints.push(json!({
+            "url": url, "accepting": accepting, "held": held, "days": days, "msat": msat,
+        }));
     }
     let actions: Vec<Value> = inbox
         .map(|i| i.actions())
@@ -1068,9 +1129,12 @@ async fn ehash_mints_json(s: &OperatorState) -> Value {
 }
 
 /// `POST /api/ehash-mints`, one of:
-/// - `{ "add": url }` / `{ "remove": url }`: swap a pool's ehash for TiH,
-///   or stop. A pool is checked before it is added: it must publish its
-///   ehash epochs (`GET /v1/ehash/epochs`).
+/// - `{ "add": url }` / `{ "remove": url }`: swap a pool's ehash for TiH
+///   (switch it on), or stop (switch it off: it stays listed with the
+///   ehash the mine holds there). A pool is checked before it is switched
+///   on: it must publish its ehash epochs (`GET /v1/ehash/epochs`).
+/// - `{ "forget": url }`: drop a pool from the list (ehash the mine still
+///   holds there keeps it listed, switched off).
 /// - `{ "withdraw": { mint, unit } }`: hand that day's held ehash to the
 ///   operator as a token (answer `token`).
 /// - `{ "convert": { mint, unit } }`: swap a paid day's held ehash for msat
@@ -1087,6 +1151,10 @@ async fn set_ehash_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Re
     if let Some(url) = v["remove"].as_str() {
         if s.controls.remove_trusted_ehash_mint(url) {
             tracing::info!(mint = url, "operator stopped taking ehash from a pool");
+        }
+    } else if let Some(url) = v["forget"].as_str() {
+        if s.controls.forget_ehash_mint(url) {
+            tracing::info!(mint = url, "operator dropped an ehash pool from the list");
         }
     } else if let Some(url) = v["add"].as_str() {
         let url = match normalize_mint_url(url) {
@@ -1159,7 +1227,7 @@ async fn set_ehash_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Re
         }
     } else {
         return bad(
-            "send { \"add\": url }, { \"remove\": url }, or { \"withdraw\" | \"convert\": { mint, unit } }, { \"pay\": { mint, invoice } }".into(),
+            "send { \"add\": url }, { \"remove\": url }, { \"forget\": url }, or { \"withdraw\" | \"convert\": { mint, unit } }, { \"pay\": { mint, invoice } }".into(),
         );
     }
     let mut out = ehash_mints_json(&s).await;
