@@ -332,6 +332,8 @@ pub struct CheckoutState {
     pub epochs: Option<Arc<hashu_mint::epoch::Epochs>>,
     /// Redemption payment requests (NUT-18) waiting for TiH.
     pub(crate) redeem_requests: crate::redeem_request::RequestBook,
+    /// Open purchases paid in sats (see [`crate::sat_buy`]).
+    pub(crate) sat_quotes: crate::sat_buy::QuoteBook,
     /// Every redemption's share tree, served to its wallet. Unset: the
     /// shares route answers 404.
     pub audit: Option<Arc<ShareAudit>>,
@@ -384,6 +386,7 @@ impl CheckoutState {
             onchain: None,
             epochs: None,
             redeem_requests: Default::default(),
+            sat_quotes: Default::default(),
             audit: None,
             share_streams: Arc::new(tokio::sync::Semaphore::new(
                 crate::share_stream::MAX_SHARE_STREAMS,
@@ -522,6 +525,7 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
         .route("/api/redeem", post(paid_redeem))
         .merge(crate::redeem_request::routes())
         .merge(crate::ehash_swap::routes())
+        .merge(crate::sat_buy::routes())
         .route("/checkout/order/{id}", get(page))
         .route("/checkout/api/order/{id}", get(order))
         .route("/checkout/api/order/{id}/stop", post(stop_order))
@@ -819,6 +823,9 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         } else {
             Vec::new()
         },
+        // True when the mine holds sats it takes and melts them in
+        // batches: a sat purchase then costs the invoice's sats, no fee.
+        "sats_held": s.controls.sat_melt_at_sats().is_some(),
         // Ehash pools whose ehash this mine swaps for TiH at
         // POST /checkout/api/ehash/swap (operator's choice); empty: none.
         "ehash_mints": if s.ehash_inbox.is_some() {

@@ -1238,9 +1238,11 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // Lightning: mint-only.
     let mut fake_lightning = false;
     let mut phoenixd = false;
+    let mut sweep_node: Option<DynMintPayment> = None;
     if let Some((node, kind)) = lightning_node(&args).await? {
         fake_lightning = kind == "fake";
         phoenixd = kind == "phoenixd";
+        sweep_node = Some(node.clone());
         let issuer = TihIssuer::new(sats_controlled.clone(), node, CurrencyUnit::Sat);
         builder = add_lightning_issuance(builder, issuer, limits)
             .await
@@ -1454,6 +1456,31 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             }
         });
     }
+    // Sats held from trusted mints melt in batches into the mine's own
+    // node (see crate::sat_mints): after a payment reaches the operator's
+    // threshold, and every ten minutes for a melt that failed.
+    let sat_inbox = {
+        let inbox = crate::sat_mints::SatInbox::open(&args.data_dir, &seed)
+            .await
+            .context("open the sat inbox")?;
+        Arc::new(match sweep_node {
+            Some(node) => inbox.with_node(node),
+            None => inbox,
+        })
+    };
+    {
+        let inbox = sat_inbox.clone();
+        let controls = controls.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                tick.tick().await;
+                if let Some(at) = controls.sat_melt_at_sats() {
+                    inbox.melt_due(at).await;
+                }
+            }
+        });
+    }
     let checkout = Arc::new(
         CheckoutState::new(
             internal_url.clone(),
@@ -1484,11 +1511,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .with_onchain(onchain_rail.clone())
         .with_epochs(epochs.clone())
         .with_audit(audit.clone())
-        .with_sat_inbox(Arc::new(
-            crate::sat_mints::SatInbox::open(&args.data_dir, &seed)
-                .await
-                .context("open the sat inbox")?,
-        ))
+        .with_sat_inbox(sat_inbox)
         .with_ehash_inbox(ehash_inbox.clone()),
     );
 

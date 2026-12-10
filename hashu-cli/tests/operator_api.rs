@@ -1013,7 +1013,12 @@ async fn trusted_sat_mints_are_checked_listed_and_saved() {
         .post("/api/sat-mints", json!({ "add": format!("{sat}/") }))
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
-    assert_eq!(v["mints"], json!([{ "url": sat, "balance_sats": 0 }]));
+    assert_eq!(
+        v["mints"],
+        json!([{ "url": sat, "trusted": true, "balance_sats": 0, "last_melt": null }])
+    );
+    // No batch melt threshold until the operator sets one.
+    assert_eq!(v["melt_at_sats"], Value::Null);
     assert_eq!(api.controls.trusted_sat_mints(), vec![sat.clone()]);
     // Adding it again changes nothing.
     let (_, v) = api.post("/api/sat-mints", json!({ "add": sat })).await;
@@ -1034,6 +1039,10 @@ async fn trusted_sat_mints_are_checked_listed_and_saved() {
             "doesn't pay Lightning invoices with sats",
         ),
         (json!({}), "add"),
+        (json!({ "melt_at_sats": 0 }), "1 to"),
+        (json!({ "melt_at_sats": 100_000_001u64 }), "1 to"),
+        (json!({ "melt_at_sats": "ten" }), "whole number"),
+        (json!({ "melt": "mint.example" }), "https://"),
     ] {
         let (code, v) = api.post("/api/sat-mints", body).await;
         assert_eq!(code, StatusCode::BAD_REQUEST, "{needle}: {v}");
@@ -1043,16 +1052,56 @@ async fn trusted_sat_mints_are_checked_listed_and_saved() {
         );
     }
 
+    // A batch melt threshold, then a melt by hand: nothing held there
+    // yet, so it fails and says so on the mint's row.
+    let (code, v) = api
+        .post("/api/sat-mints", json!({ "melt_at_sats": 500 }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["melt_at_sats"], 500);
+    assert_eq!(api.controls.sat_melt_at_sats(), Some(500));
+    let (code, v) = api.post("/api/sat-mints", json!({ "melt": sat })).await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY, "{v}");
+    let (_, v) = api.get("/api/sat-mints").await;
+    assert!(
+        v["mints"][0]["last_melt"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no Lightning node"),
+        "{v}"
+    );
+
     // Saved, and a restart reads it back.
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["trusted_sat_mints"], json!([sat]));
+    assert_eq!(saved["sat_melt_at_sats"], 500);
     let restarted = MintControls::new(0);
     restarted.persist_to(path.clone()).unwrap();
     assert!(restarted.trusts_sat_mint(&format!("{sat}/")));
+    assert_eq!(restarted.sat_melt_at_sats(), Some(500));
+    // Cleared: every payment melts at once again.
+    let (_, v) = api
+        .post("/api/sat-mints", json!({ "melt_at_sats": null }))
+        .await;
+    assert_eq!(v["melt_at_sats"], Value::Null);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.get("sat_melt_at_sats").is_none(), "{saved}");
 
+    // Sats held there stay listed after the operator stops trusting it.
+    api.wallets
+        .keep(
+            &sat,
+            CurrencyUnit::Sat,
+            proofs_in(&sat, CurrencyUnit::Sat, 7).await,
+        )
+        .await
+        .unwrap();
     let (code, v) = api.post("/api/sat-mints", json!({ "remove": sat })).await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(v["mints"], json!([]));
+    assert_eq!(v["mints"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["mints"][0]["url"], sat);
+    assert_eq!(v["mints"][0]["trusted"], false);
+    assert_eq!(v["mints"][0]["balance_sats"], 7);
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["trusted_sat_mints"], json!([]));
 }
@@ -1157,9 +1206,13 @@ fn fake_ehash(amount: u64) -> cdk::nuts::Proofs {
 
 /// `amount` msat minted at the msat mint `url`.
 async fn msat_proofs(url: &str, amount: u64) -> cdk::nuts::Proofs {
+    proofs_in(url, CurrencyUnit::Msat, amount).await
+}
+
+async fn proofs_in(url: &str, unit: CurrencyUnit, amount: u64) -> cdk::nuts::Proofs {
     let wallet = cdk::wallet::Wallet::new(
         url,
-        CurrencyUnit::Msat,
+        unit,
         Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
         std::array::from_fn(|_| rand::random()),
         None,
@@ -1184,7 +1237,7 @@ async fn msat_proofs(url: &str, amount: u64) -> cdk::nuts::Proofs {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("msat mint never issued");
+    panic!("mint never issued");
 }
 
 /// The operator controls the ehash the mine holds: each day listed with
