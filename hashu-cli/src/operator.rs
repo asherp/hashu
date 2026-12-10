@@ -189,6 +189,10 @@ pub struct MintControls {
     /// Ehash pools the operator switched off: listed (with the ehash the
     /// mine holds there) but their ehash isn't swapped.
     ehash_mints_off: Mutex<Vec<String>>,
+    /// Hold sat payments from trusted mints and melt each mint's batch to
+    /// the mine's node once it holds this many sats (see
+    /// [`crate::sat_mints`]). Unset: every payment melts at once.
+    sat_melt_at_sats: Mutex<Option<u64>>,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
@@ -196,6 +200,10 @@ pub struct MintControls {
 
 /// Most sat mints an operator can trust at once.
 pub const MAX_TRUSTED_SAT_MINTS: usize = 20;
+
+/// Highest batch melt threshold: 1 BTC. Held ecash is that mint's IOU, so
+/// a mine shouldn't sit on more.
+pub const MAX_SAT_MELT_AT_SATS: u64 = 100_000_000;
 
 /// Most ehash pools an operator can trust at once.
 pub const MAX_TRUSTED_EHASH_MINTS: usize = 20;
@@ -225,6 +233,9 @@ struct SavedSettings {
     /// Ehash pools switched off (listed, not swapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ehash_mints_off: Option<Vec<String>>,
+    /// Held sats per trusted mint that start a batch melt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sat_melt_at_sats: Option<u64>,
 }
 
 impl MintControls {
@@ -243,6 +254,7 @@ impl MintControls {
             trusted_sat_mints: Mutex::new(Vec::new()),
             trusted_ehash_mints: Mutex::new(Vec::new()),
             ehash_mints_off: Mutex::new(Vec::new()),
+            sat_melt_at_sats: Mutex::new(None),
             settings_path: Mutex::new(None),
         }
     }
@@ -298,6 +310,11 @@ impl MintControls {
                 tracing::warn!(path = %path.display(), "ignoring saved ehash pool: {e}");
             }
         }
+        if let Some(n) = saved.sat_melt_at_sats {
+            if let Err(e) = self.store_sat_melt_at_sats(Some(n)) {
+                tracing::warn!(path = %path.display(), "ignoring saved sat melt threshold: {e}");
+            }
+        }
         match saved.price_source.as_deref().map(PriceMode::parse) {
             None => {}
             Some(Some(mode)) => {
@@ -318,6 +335,7 @@ impl MintControls {
             heat_j_per_th = self.heat_j_per_th(),
             trusted_sat_mints = ?self.trusted_sat_mints(),
             trusted_ehash_mints = ?self.trusted_ehash_mints(),
+            sat_melt_at_sats = ?self.sat_melt_at_sats(),
             "operator settings"
         );
         *self.settings_path.lock().unwrap() = Some(path);
@@ -337,6 +355,7 @@ impl MintControls {
             trusted_sat_mints: Some(self.trusted_sat_mints()),
             trusted_ehash_mints: Some(self.trusted_ehash_mints()),
             ehash_mints_off: Some(self.ehash_mints_off()),
+            sat_melt_at_sats: self.sat_melt_at_sats(),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -447,6 +466,28 @@ impl MintControls {
         }
         self.price_fixed
             .store(mode == PriceMode::Fixed, Ordering::Relaxed);
+        Ok(())
+    }
+    /// Held sats per trusted mint that start a batch melt to the mine's
+    /// node. `None`: the mine holds nothing and melts every payment at once.
+    pub fn sat_melt_at_sats(&self) -> Option<u64> {
+        *self.sat_melt_at_sats.lock().unwrap()
+    }
+    /// Set (or clear, with `None`) the batch melt threshold.
+    pub fn set_sat_melt_at_sats(&self, sats: Option<u64>) -> Result<(), String> {
+        self.store_sat_melt_at_sats(sats)?;
+        self.save();
+        Ok(())
+    }
+    fn store_sat_melt_at_sats(&self, sats: Option<u64>) -> Result<(), String> {
+        if let Some(n) = sats {
+            if !(1..=MAX_SAT_MELT_AT_SATS).contains(&n) {
+                return Err(format!(
+                    "the melt threshold must be 1 to {MAX_SAT_MELT_AT_SATS} sats"
+                ));
+            }
+        }
+        *self.sat_melt_at_sats.lock().unwrap() = sats;
         Ok(())
     }
     /// Sat mints whose ecash the mine takes as payment, in the order the
@@ -982,26 +1023,61 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
 }
 
 /// `GET /api/sat-mints`: the sat mints whose ecash the mine takes as
-/// payment, each with the sats the mine holds there (unused fee reserves).
+/// payment, each with the sats the mine holds there (held payments and
+/// unused fee reserves) and its last batch melt; mints the operator no
+/// longer trusts are listed too while the mine holds sats there. Also the
+/// batch melt threshold (`melt_at_sats`, null: every payment melts at
+/// once).
 async fn sat_mints(State(s): State<Arc<OperatorState>>) -> Response {
     Json(sat_mints_json(&s).await).into_response()
 }
 
 async fn sat_mints_json(s: &OperatorState) -> Value {
+    let inbox = s.checkout.sat_inbox.as_deref();
+    let held = match inbox {
+        Some(i) => i.held().await.unwrap_or_default(),
+        None => Default::default(),
+    };
+    let held_at = |url: &str| {
+        held.iter()
+            .find(|(m, _)| normalize_mint_url(m).is_ok_and(|m| m == url))
+            .map(|(_, v)| *v)
+    };
     let mut mints = Vec::new();
-    for url in s.controls.trusted_sat_mints() {
-        let balance = match &s.checkout.sat_inbox {
-            Some(inbox) => inbox.balance(&url).await.ok(),
-            None => None,
-        };
-        mints.push(json!({ "url": url, "balance_sats": balance }));
+    let trusted = s.controls.trusted_sat_mints();
+    for url in &trusted {
+        mints.push(json!({
+            "url": url,
+            "trusted": true,
+            "balance_sats": inbox.map(|_| held_at(url).unwrap_or(0)),
+            "last_melt": inbox.and_then(|i| i.last_melt(url)),
+        }));
     }
-    json!({ "mints": mints, "max": MAX_TRUSTED_SAT_MINTS })
+    for (url, sats) in &held {
+        let norm = normalize_mint_url(url).unwrap_or_else(|_| url.clone());
+        if trusted.contains(&norm) {
+            continue;
+        }
+        mints.push(json!({
+            "url": norm,
+            "trusted": false,
+            "balance_sats": sats,
+            "last_melt": inbox.and_then(|i| i.last_melt(&norm)),
+        }));
+    }
+    json!({
+        "mints": mints,
+        "max": MAX_TRUSTED_SAT_MINTS,
+        "melt_at_sats": s.controls.sat_melt_at_sats(),
+        "max_melt_at_sats": MAX_SAT_MELT_AT_SATS,
+    })
 }
 
 /// `POST /api/sat-mints` `{ "add": url }` or `{ "remove": url }`: trust a
 /// sat mint's ecash as payment, or stop. A mint is checked before it is
 /// added: it must answer and pay Lightning invoices with sats.
+/// `{ "melt_at_sats": n | null }` sets or clears the batch melt threshold;
+/// `{ "melt": url }` melts what the mine holds there now.
 async fn set_sat_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     let v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -1030,8 +1106,42 @@ async fn set_sat_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Resp
             return bad(e);
         }
         tracing::info!(mint = %url, "operator trusted a sat mint");
+    } else if let Some(t) = v.get("melt_at_sats") {
+        let at = match t {
+            Value::Null => None,
+            t => match t.as_u64() {
+                Some(n) => Some(n),
+                None => return bad("melt_at_sats must be a whole number of sats, or null".into()),
+            },
+        };
+        if let Err(e) = s.controls.set_sat_melt_at_sats(at) {
+            return bad(e);
+        }
+        tracing::info!(melt_at_sats = ?at, "operator set the sat batch melt threshold");
+    } else if let Some(url) = v["melt"].as_str() {
+        let Some(inbox) = &s.checkout.sat_inbox else {
+            return bad("this mine holds no sats".into());
+        };
+        let url = match normalize_mint_url(url) {
+            Ok(u) => u,
+            Err(e) => return bad(e),
+        };
+        // The inbox names mints as the wallets do; melt under that name.
+        let name = inbox
+            .held()
+            .await
+            .unwrap_or_default()
+            .into_keys()
+            .find(|m| normalize_mint_url(m).is_ok_and(|m| m == url))
+            .unwrap_or(url.clone());
+        if let Err(e) = inbox.melt_to_node(&name).await {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response();
+        }
     } else {
-        return bad("send { \"add\": url } or { \"remove\": url }".into());
+        return bad(
+            "send { \"add\": url }, { \"remove\": url }, { \"melt\": url } or { \"melt_at_sats\": n }"
+                .into(),
+        );
     }
     Json(sat_mints_json(&s).await).into_response()
 }

@@ -1616,3 +1616,55 @@ async fn a_redemption_bought_with_sats_from_a_trusted_mint() {
     let (code, _) = post_raw(&api, body("sat")).await;
     assert_eq!(code, 400);
 }
+
+/// With a batch melt threshold a sat request costs the invoice's sats
+/// alone, names every trusted mint (none is asked for a fee), and the mine
+/// keeps the sats it is paid, to melt later with others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redemption_bought_with_held_sats() {
+    use cdk::nuts::nut18::PaymentRequest;
+    use hashu_cli::sat_mints::SatInbox;
+    let h = harness(4).await;
+    let trusted = sat_mint().await;
+    let capacity = Arc::new(hashu_mint::capacity::CapacityBook::new());
+    capacity.set_limit(Some(false));
+    let controls = Arc::new(MintControls::with_capacity(0, capacity));
+    let inbox = Arc::new(SatInbox::in_memory(&[9u8; 64]).await.unwrap());
+    let (mine, _) = serve_mine_with(&h, controls.clone(), Some(inbox.clone())).await;
+    let api = format!("{mine}/checkout/api/redeem-request");
+    let body = serde_json::json!({
+        "pool_url": "stratum+tcp://pool.example:3333",
+        "worker_name": "bob.rig1",
+        "amount_tih": 8,
+        "unit": "sat",
+    });
+    controls.add_trusted_sat_mint(&trusted).unwrap();
+    let at_once = post_json(&api, body.clone()).await["amount_sats"]
+        .as_u64()
+        .unwrap();
+
+    let dead = "http://127.0.0.1:9";
+    controls.add_trusted_sat_mint(dead).unwrap();
+    controls.set_sat_melt_at_sats(Some(1_000)).unwrap();
+    let created = post_json(&api, body).await;
+    let amount_sats = created["amount_sats"].as_u64().unwrap();
+    assert_eq!(amount_sats + 2, at_once, "{created}");
+    assert_eq!(created["mints"], serde_json::json!([trusted, dead]));
+    let req = PaymentRequest::from_str(created["request"].as_str().unwrap()).unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let payer = sat_wallet(&trusted, amount_sats).await;
+    payer
+        .prepare_pay_request(req, None)
+        .await
+        .unwrap()
+        .confirm()
+        .await
+        .unwrap();
+    let paid = get_json(&format!("{api}/{id}")).await;
+    assert_eq!(paid["state"], "paid", "{paid}");
+    let rid: hashu_core::redemption::RedemptionId =
+        paid["redemption_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(opened(&h.ledger, &rid).await.amount_tih, 8);
+    assert_eq!(inbox.balance(&trusted).await.unwrap(), amount_sats);
+}

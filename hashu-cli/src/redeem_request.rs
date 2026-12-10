@@ -101,18 +101,23 @@ struct Pending {
     stage: Stage,
 }
 
-/// A request paid in sats: the purchase it makes first.
+/// A purchase of TiH paid in sats from a trusted mint (a sat redemption
+/// request makes one first; so does [`crate::sat_buy`]).
 #[derive(Debug, Clone)]
-struct SatPay {
+pub(crate) struct SatPay {
     /// The wallet holding the TiH mint quote, which mints the TiH.
-    wallet: cdk::wallet::Wallet,
+    pub(crate) wallet: cdk::wallet::Wallet,
     /// This mine's mint quote for the TiH, and its Lightning invoice.
-    quote_id: String,
-    invoice: String,
-    /// Sats asked: the invoice plus the largest fee reserve.
-    amount_sats: u64,
-    /// The trusted mints that quoted, as listed in the request.
-    mints: Vec<String>,
+    pub(crate) quote_id: String,
+    pub(crate) invoice: String,
+    pub(crate) amount_tih: u64,
+    /// Sats asked: the invoice, plus the largest fee reserve when each
+    /// payment melts at once.
+    pub(crate) amount_sats: u64,
+    /// The trusted mints whose sats it takes.
+    pub(crate) mints: Vec<String>,
+    /// The mine holds the sats and melts them later, in a batch.
+    pub(crate) held: bool,
 }
 
 impl Pending {
@@ -592,9 +597,12 @@ async fn settle(s: &CheckoutState, pending: &Pending, p: Payload) -> Result<Valu
     .await
 }
 
-/// Start the purchase a sat request makes: a Lightning invoice for
-/// `amount_tih` from this mine, and the trusted mints' fees to pay it.
-async fn sat_purchase(s: &CheckoutState, amount_tih: u64) -> Result<SatPay, Response> {
+/// Start a purchase paid in sats: a Lightning invoice for `amount_tih`
+/// from this mine, and, when each payment melts at once, the trusted mints'
+/// fees to pay it. When the operator set a batch melt threshold the mine
+/// holds the sats instead, so it asks for the invoice's sats only and
+/// takes them from any trusted mint.
+pub(crate) async fn sat_purchase(s: &CheckoutState, amount_tih: u64) -> Result<SatPay, Response> {
     let Some(inbox) = &s.sat_inbox else {
         return Err(no_sats());
     };
@@ -631,6 +639,17 @@ async fn sat_purchase(s: &CheckoutState, amount_tih: u64) -> Result<SatPay, Resp
         .and_then(|i| i.amount_milli_satoshis())
         .map(|m| m.div_ceil(1000))
         .ok_or_else(|| err(StatusCode::BAD_GATEWAY, "the mine's invoice has no amount"))?;
+    if s.controls.sat_melt_at_sats().is_some() {
+        return Ok(SatPay {
+            wallet,
+            quote_id,
+            invoice,
+            amount_tih,
+            amount_sats: invoice_sats,
+            mints: trusted,
+            held: true,
+        });
+    }
     // Each trusted mint's fee to pay it; a mint that doesn't answer in
     // time is left out of this request.
     let inv = invoice.as_str();
@@ -666,8 +685,10 @@ async fn sat_purchase(s: &CheckoutState, amount_tih: u64) -> Result<SatPay, Resp
         wallet,
         quote_id,
         invoice,
+        amount_tih,
         amount_sats: invoice_sats + crate::sat_mints::fee_allowance(&fees),
         mints: quoted.into_iter().map(|(m, _)| m).collect(),
+        held: false,
     })
 }
 
@@ -684,71 +705,16 @@ fn no_sats() -> Response {
     )
 }
 
-/// Pay a sat request: melt the sats at their mint into the mine's
-/// invoice, mint the TiH, and redeem them.
+/// Pay a sat request: buy its TiH with the sats, and redeem them.
 async fn settle_sats(
     s: &CheckoutState,
     pending: &Pending,
     sat: &SatPay,
     p: Payload,
 ) -> Result<Value, Response> {
-    let named = p.mint.as_deref().unwrap_or_default();
-    let mint = sat
-        .mints
-        .iter()
-        .find(|m| crate::operator::normalize_mint_url(named).is_ok_and(|n| n == **m))
-        .cloned()
-        .ok_or_else(|| {
-            err(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "this request takes sats only from {}; nothing was spent",
-                    sat.mints.join(", ")
-                ),
-            )
-        })?;
-    // The operator may have stopped trusting it since the request.
-    if !s.controls.trusts_sat_mint(&mint) {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            format!("this mine no longer takes sats from {mint}; nothing was spent"),
-        ));
-    }
-    let inbox = s.sat_inbox.as_ref().ok_or_else(no_sats)?;
-    use crate::sat_mints::PayError;
-    match inbox.pay_invoice(&mint, &sat.invoice, p.proofs).await {
-        Ok(()) => {}
-        Err(PayError::Short { have, need }) => {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "{mint} needs {need} sats to pay for this (invoice and its fee); the payment holds {have}. Nothing was spent"
-                ),
-            ))
-        }
-        Err(PayError::Mint(e)) => {
-            return Err(err(
-                StatusCode::BAD_GATEWAY,
-                format!("{mint} couldn't quote the payment: {e}. Nothing was spent"),
-            ))
-        }
-        Err(PayError::Refused(e)) => {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                format!("{mint} refused these sats: {e}. Nothing was spent"),
-            ))
-        }
-        Err(PayError::Failed(e)) => {
-            tracing::error!(mint = %mint, quote = %sat.quote_id, error = %e, "melting a sat payment failed after it was sent");
-            return Err(err(
-                StatusCode::BAD_GATEWAY,
-                format!("{mint} took the sats but its Lightning payment failed: {e}. Ask the mine's operator, who can see it"),
-            ));
-        }
-    }
-    tracing::info!(mint = %mint, quote = %sat.quote_id, "sat payment melted into the mine's invoice");
-    // The invoice is paid: mint the TiH once the mine sees it.
-    let proofs = mint_paid_quote(sat).await?;
+    let proofs = pay_sats(s, sat, p.mint.as_deref(), p.proofs)
+        .await
+        .map_err(|f| f.response)?;
     let token = Token::new(
         MintUrl::from_str(&s.public_url).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?,
         proofs,
@@ -766,6 +732,154 @@ async fn settle_sats(
         pending.stop_hash.clone(),
     )
     .await
+}
+
+/// Why [`pay_sats`] issued no TiH.
+pub(crate) struct PayFail {
+    pub(crate) response: Response,
+    /// The payer's sats were taken (melted or held) all the same.
+    pub(crate) taken: bool,
+}
+
+impl From<Response> for PayFail {
+    fn from(response: Response) -> Self {
+        Self {
+            response,
+            taken: false,
+        }
+    }
+}
+
+fn taken(response: Response) -> PayFail {
+    PayFail {
+        response,
+        taken: true,
+    }
+}
+
+/// Payment ids of TiH quotes paid with sats the mine holds start with
+/// this.
+pub const HELD_SATS_PREFIX: &str = "sats-";
+
+/// Buy `sat`'s TiH with `proofs` from the mint named `named`: melt them
+/// there into the mine's invoice, or, in batch mode, take them as the
+/// mine's own to melt later. Returns the TiH proofs. Every refusal before
+/// the sats are taken leaves them unspent.
+pub(crate) async fn pay_sats(
+    s: &CheckoutState,
+    sat: &SatPay,
+    named: Option<&str>,
+    proofs: Proofs,
+) -> Result<Proofs, PayFail> {
+    let named = named.unwrap_or_default();
+    let mint = sat
+        .mints
+        .iter()
+        .find(|m| crate::operator::normalize_mint_url(named).is_ok_and(|n| n == **m))
+        .cloned()
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "this takes sats only from {}; nothing was spent",
+                    sat.mints.join(", ")
+                ),
+            )
+        })?;
+    // The operator may have stopped trusting it since the quote.
+    if !s.controls.trusts_sat_mint(&mint) {
+        return Err(PayFail::from(err(
+            StatusCode::BAD_REQUEST,
+            format!("this mine no longer takes sats from {mint}; nothing was spent"),
+        )));
+    }
+    let inbox = s.sat_inbox.as_ref().ok_or_else(no_sats)?;
+    use crate::sat_mints::PayError;
+    let outcome = if sat.held {
+        inbox.take(&mint, proofs, sat.amount_sats).await
+    } else {
+        inbox
+            .pay_invoice(&mint, &sat.invoice, proofs)
+            .await
+            .map(|()| 0)
+    };
+    match outcome {
+        Ok(_) => {}
+        Err(PayError::Short { have, need }) => {
+            return Err(PayFail::from(err(
+                StatusCode::BAD_REQUEST,
+                if sat.held {
+                    format!("this costs {need} sats; the payment holds {have}. Nothing was spent")
+                } else {
+                    format!(
+                        "{mint} needs {need} sats to pay for this (invoice and its fee); the payment holds {have}. Nothing was spent"
+                    )
+                },
+            )))
+        }
+        Err(PayError::Mint(e)) => {
+            return Err(PayFail::from(err(
+                StatusCode::BAD_GATEWAY,
+                format!("{mint} couldn't take the payment: {e}. Nothing was spent"),
+            )))
+        }
+        Err(PayError::Refused(e)) => {
+            return Err(PayFail::from(err(
+                StatusCode::BAD_REQUEST,
+                format!("{mint} refused these sats: {e}. Nothing was spent"),
+            )))
+        }
+        Err(PayError::Failed(e)) => {
+            tracing::error!(mint = %mint, quote = %sat.quote_id, error = %e, "a sat payment failed after it was sent");
+            return Err(taken(err(
+                StatusCode::BAD_GATEWAY,
+                if sat.held {
+                    format!("{mint} took the sats but the swap's answer was lost: {e}. Ask the mine's operator, who can see it")
+                } else {
+                    format!("{mint} took the sats but its Lightning payment failed: {e}. Ask the mine's operator, who can see it")
+                },
+            )));
+        }
+    }
+    if !sat.held {
+        tracing::info!(mint = %mint, quote = %sat.quote_id, "sat payment melted into the mine's invoice");
+        // The invoice is paid: mint the TiH once the mine sees it.
+        return mint_paid_quote(sat).await.map_err(taken);
+    }
+    tracing::info!(mint = %mint, quote = %sat.quote_id, sats = sat.amount_sats, "sat payment held for a batch melt");
+    let minted = crate::checkout::mint_marked_paid(
+        s,
+        &s.mint,
+        &sat.wallet,
+        "bolt11",
+        &sat.quote_id,
+        sat.amount_tih,
+        HELD_SATS_PREFIX,
+    )
+    .await;
+    // Melt the batch once it is big enough, without holding up the payer.
+    if let Some(at) = s.controls.sat_melt_at_sats() {
+        let inbox = inbox.clone();
+        tokio::spawn(async move {
+            if inbox
+                .held()
+                .await
+                .ok()
+                .and_then(|h| h.values().max().copied())
+                .unwrap_or(0)
+                >= at
+            {
+                inbox.melt_due(at).await;
+            }
+        });
+    }
+    minted.map(|(p, _)| p).map_err(|(code, e)| {
+        tracing::error!(quote = %sat.quote_id, error = %e, "sats held, but minting failed");
+        taken(err(
+            code,
+            format!("the mine took the sats but minting the TiH failed ({e}); ask the operator about quote {}", sat.quote_id),
+        ))
+    })
 }
 
 /// Mint the TiH of `sat`'s quote once the mine sees its invoice paid.
