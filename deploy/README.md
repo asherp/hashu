@@ -38,6 +38,7 @@ mint and phoenixd state): see [DIGITALOCEAN.md](DIGITALOCEAN.md).
 | 3334 | compose network only | control API + operator GUI (behind Caddy) |
 | 9740 | compose network only | phoenixd HTTP API |
 | `mdk:3030` | behind Caddy at `https://$HASHU_MDK_DOMAIN/` | optional MDK dashboard demo (`COMPOSE_PROFILES=mdk`; `/mdk` on the mint redirects there) |
+| `caddy:8080` | compose network only | the same site over plain HTTP for the optional `tor` service, which serves it at `http://<key>.onion` ([Tor](#tor-onion-address)) |
 
 phoenixd never gets a host port. Hashu talks to it with phoenixd's
 **limited-access** password, which can create invoices and read payments
@@ -180,6 +181,7 @@ again at startup, so running them without compose fails the same way.
 | `HASHU_ONCHAIN_XPUB` | no | On-chain bitcoin rail, on when set: the operator's account xpub (zpub/xpub, vpub/tpub for Testnet4, or a single-key descriptor). Each order gets a fresh address from it; the mint holds no key and never pays out. `HASHU_ONCHAIN_ADDRESS_TYPE` (plain xpub/tpub: `p2wpkh` default, `p2tr`, `p2sh-p2wpkh`, `p2pkh`), `HASHU_ONCHAIN_NETWORK` (test keys: `testnet4` default), `HASHU_ONCHAIN_ESPLORA` (default: public API for the network), `HASHU_ONCHAIN_CONFIRMATIONS` (1), `HASHU_ONCHAIN_MIN_SATS` (10000), `HASHU_ONCHAIN_MAX_OPEN` (20 unpaid orders at once; addresses are never reused, so if abandoned orders leave 20+ unused in a row the mine warns you to raise your wallet's gap limit), `HASHU_ONCHAIN_EPOCH_BRANCHES` (`false`; `true` derives `<xpub>/N/i` for orders opened in difficulty epoch N, so each branch's birthday is height N×2016, but the wallet must import `wpkh(<xpub>/N/*)` per epoch to see the coins). Payments are found by a BIP-157/158 light client (`HASHU_ONCHAIN_BACKEND=cbf`, default) that matches compact filters locally, at 1+ confirmations, never the mempool; `HASHU_ONCHAIN_PEERS` pins peers (`ip:port`, e.g. your own Core with `peerblockfilters=1`), `HASHU_ONCHAIN_PROXY` a SOCKS5/Tor proxy, `HASHU_ONCHAIN_CHECKPOINT` (`height:hash`) the first-run start (default: the start of the current difficulty epoch, since no order predates it; only that block's hash is asked from Esplora). `esplora` looks up each address on the Esplora server instead. Suppliers set their own xpub at sign-up or on their dashboard. |
 | `MRR_API_KEY`, `MRR_API_SECRET`, `HASHU_MRR_RENTAL_IDS` | no | Capacity from your MiningRigRentals rentals (or set them in the operator GUI). |
 | `HASHU_HEAT_J_PER_TH` | no | Heat estimate default, 30 J/TH. |
+| `COMPOSE_PROFILES=tor` | no | Also serve the mine as a Tor onion service, see [Tor](#tor-onion-address). Combine profiles with commas: `COMPOSE_PROFILES=tor,mdk`. |
 | `COMPOSE_PROFILES=mdk` + `HASHU_MDK_DOMAIN`, `MDK_DEMO_USER`, `MDK_DEMO_PASSWORD` | no | The mock MDK dashboard demo. Off by default; when on, all three are required. |
 | `HASHU_APP_DOMAIN` | no | Serves the [hashu.me wallet](https://github.com/asherp/hashu.me) (built into the caddy image) on this host, e.g. `app.hashu.io`. Needs an A record pointing here. The mint's landing and checkout pages then link to it ("Open wallet", "Open in wallet" for tokens). Unset: no wallet. |
 | `HASHU_SELLER_NAME` | no | Legal name of the seller of this mint's vouchers, e.g. `Example Mining, LLC`, named on the checkout page. Unset: no seller line. |
@@ -627,6 +629,30 @@ With no rentals (no MRR key, or no active MRR rental) nothing can be
 sold: the mint refuses quotes and the checkout and landing page show
 "Sold out" with the buy button off. Set `{"limit": false}` (Capacity
 card → Off) only to sell without a cap, for example in local testing.
+
+## Tor (onion address)
+
+With `COMPOSE_PROFILES=tor` in `.env`, `docker compose up -d` also starts
+`tor`, an onion service for the mine. Buyers and wallets can then reach
+the landing page, checkout and Cashu API at `http://<key>.onion` without
+showing the mine their IP address. Tor encrypts the connection end to end
+and the address is the key, so it needs no certificate.
+
+- Outbound only: no port opens on the host. tor forwards to `caddy:8080`
+  on the compose network.
+- `/operator/` answers 404 over Tor. Every onion visitor reaches the mine
+  from the same address, so one wrong password would lock them all out.
+  Sign in on the clearnet host or the operator app.
+- The mine lists `http://<key>.onion` in its info (NUT-06 `urls`) after
+  `https://$HASHU_DOMAIN`. Tokens still name `https://$HASHU_DOMAIN`, so
+  vouchers stay the same mine whichever way a wallet reaches it.
+- Find the address: `docker compose logs tor | grep onion`, or
+  `curl -s https://$HASHU_DOMAIN/v1/info | jq .urls`.
+- **Back up the `tor_keys` volume.** The key is the address: lose it and
+  the mine gets a new .onion.
+- Turning Tor off: remove the profile, then `docker compose up -d
+  --remove-orphans` and `docker volume rm hashu_onion` so the mine stops
+  listing the old address at its next restart.
 
 ## Operations
 
