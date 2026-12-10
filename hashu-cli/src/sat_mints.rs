@@ -13,12 +13,24 @@
 //! in the data dir) under a seed derived from the mine's. A melt's unused
 //! fee reserve comes back to that wallet as change and stays there: the
 //! operator sees it per mint.
+//!
+//! **Batches.** A melt per payment costs a Lightning fee reserve each time
+//! (4 sats at least at Hashpool), more than a small payment is worth. So
+//! the operator can set a threshold (`sat_melt_at_sats`, no default): the
+//! mine then swaps each payment at its mint into proofs of its own (no
+//! Lightning, so no routing fee), keeps them here, mints the TiH at once,
+//! and melts a mint's whole balance into an invoice from its own node once
+//! it holds the threshold there ([`SatInbox::melt_to_node`]), or when the
+//! operator says so. Held ecash is the mint's IOU until it is melted: if
+//! that mint fails, the mine loses it. Still one-way: sats in, never out.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cdk::cdk_payment::DynMintPayment;
 use cdk::nuts::{CurrencyUnit, PaymentMethod};
 use cdk::wallet::Wallet;
+use serde::Serialize;
 use tokio::sync::Mutex;
 
 /// The database type the wallets share.
@@ -29,7 +41,30 @@ pub struct SatInbox {
     db: Db,
     seed: [u8; 64],
     wallets: Mutex<HashMap<String, Wallet>>,
+    /// The mine's Lightning node, which invoices a batch melt.
+    node: Option<DynMintPayment>,
+    /// One batch melt at a time.
+    melting: Mutex<()>,
+    /// The last batch melt per mint (kept in memory).
+    melts: std::sync::Mutex<HashMap<String, BatchMelt>>,
 }
+
+/// One batch melt of held sats into the mine's node, as it went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BatchMelt {
+    pub at_ms: u64,
+    /// Sats the invoice was for (what reached the node).
+    pub sats: u64,
+    /// Lightning fee the mint charged.
+    pub fee_sats: u64,
+    /// Why it didn't melt, when it didn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Tries a batch melt makes at sizing its invoice under the mint's fee
+/// reserve.
+pub const MELT_TRIES: usize = 5;
 
 impl std::fmt::Debug for SatInbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,7 +85,16 @@ impl SatInbox {
             db,
             seed,
             wallets: Mutex::new(HashMap::new()),
+            node: None,
+            melting: Mutex::new(()),
+            melts: Default::default(),
         }
+    }
+
+    /// Batch melts are paid into invoices from `node`, the mine's own.
+    pub fn with_node(mut self, node: DynMintPayment) -> Self {
+        self.node = Some(node);
+        self
     }
 
     /// In `<data_dir>/sat-inbox.sqlite`.
@@ -219,6 +263,176 @@ impl SatInbox {
         Ok(())
     }
 
+    /// Take `proofs` (a payer's sats at `mint_url`) as the mine's own:
+    /// swap them there for fresh proofs held here. Checks first that they
+    /// cover `need` and are unspent, so a refusal spends nothing. Returns
+    /// the sats now held from them (after the mint's input fee).
+    pub async fn take(
+        &self,
+        mint_url: &str,
+        proofs: cdk::nuts::Proofs,
+        need: u64,
+    ) -> Result<u64, PayError> {
+        let w = self.wallet(mint_url).await.map_err(PayError::Mint)?;
+        let have: u64 = proofs.iter().map(|p| u64::from(p.amount)).sum();
+        if have < need {
+            return Err(PayError::Short { have, need });
+        }
+        if !self.all_unspent(&w, &proofs).await? {
+            return Err(PayError::Refused(
+                "some of them are already spent or in use".into(),
+            ));
+        }
+        match w
+            .receive_proofs(proofs.clone(), Default::default(), None, None)
+            .await
+        {
+            Ok(got) => Ok(u64::from(got)),
+            Err(e) => Err(match self.all_unspent(&w, &proofs).await {
+                Ok(true) => PayError::Refused(e.to_string()),
+                _ => PayError::Failed(e.to_string()),
+            }),
+        }
+    }
+
+    /// Sats held per mint (any mint the inbox has a sat wallet at, trusted
+    /// now or not), by mint URL. Mints holding nothing are left out.
+    pub async fn held(&self) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
+        let proofs = self
+            .db
+            .get_proofs(
+                None,
+                Some(CurrencyUnit::Sat),
+                Some(vec![cdk::nuts::State::Unspent]),
+                None,
+            )
+            .await?;
+        let mut out = std::collections::BTreeMap::new();
+        for p in proofs {
+            let url = p.mint_url.to_string();
+            *out.entry(url).or_insert(0) += u64::from(p.proof.amount);
+        }
+        out.retain(|_, v| *v > 0);
+        Ok(out)
+    }
+
+    /// The last batch melt at `mint_url`, if any since the mine started.
+    pub fn last_melt(&self, mint_url: &str) -> Option<BatchMelt> {
+        self.melts.lock().unwrap().get(&melt_key(mint_url)).cloned()
+    }
+
+    /// Melt every sat held at `mint_url` into an invoice from the mine's
+    /// node: the invoice is sized so it plus the mint's fee reserve fits
+    /// what is held. Unused reserve comes back as change and stays held.
+    pub async fn melt_to_node(&self, mint_url: &str) -> Result<BatchMelt, String> {
+        let r = self.try_melt_to_node(mint_url).await;
+        let rec = match &r {
+            Ok(m) => m.clone(),
+            Err(e) => BatchMelt {
+                at_ms: now_ms(),
+                sats: 0,
+                fee_sats: 0,
+                error: Some(e.clone()),
+            },
+        };
+        match &r {
+            Ok(m) => tracing::info!(
+                mint = mint_url,
+                sats = m.sats,
+                fee = m.fee_sats,
+                "held sats melted to the mine's node"
+            ),
+            Err(e) => tracing::warn!(mint = mint_url, error = %e, "batch melt of held sats failed"),
+        }
+        self.melts.lock().unwrap().insert(melt_key(mint_url), rec);
+        r
+    }
+
+    async fn try_melt_to_node(&self, mint_url: &str) -> Result<BatchMelt, String> {
+        let _one = self.melting.lock().await;
+        let node = self
+            .node
+            .as_ref()
+            .ok_or("this mine has no Lightning node to melt into")?;
+        let w = self.wallet(mint_url).await.map_err(|e| e.to_string())?;
+        let held = u64::from(w.total_balance().await.map_err(|e| e.to_string())?);
+        if held == 0 {
+            return Err(format!("the mine holds no sats at {mint_url}"));
+        }
+        let mut amount = held;
+        for _ in 0..MELT_TRIES {
+            let invoice = node
+                .create_incoming_payment_request(cdk::cdk_payment::IncomingPaymentOptions::Bolt11(
+                    cdk::cdk_payment::Bolt11IncomingPaymentOptions {
+                        description: Some("Hashu: held sats melted".into()),
+                        amount: cdk::Amount::new(amount, CurrencyUnit::Sat),
+                        unix_expiry: Some(now_ms() / 1000 + 600),
+                    },
+                ))
+                .await
+                .map_err(|e| format!("the mine's node made no invoice: {e}"))?
+                .request;
+            let quote = w
+                .melt_quote(
+                    PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+                    invoice,
+                    None,
+                    None,
+                )
+                .await
+                .map_err(|e| format!("{mint_url} wouldn't quote the melt: {e}"))?;
+            let need = u64::from(quote.amount) + u64::from(quote.fee_reserve);
+            if need > held {
+                // Shrink the invoice by what didn't fit, and quote again.
+                match amount.checked_sub(need - held).filter(|a| *a > 0) {
+                    Some(a) => {
+                        amount = a;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let done = w
+                .prepare_melt(&quote.id, HashMap::new())
+                .await
+                .map_err(|e| e.to_string())?
+                .confirm()
+                .await
+                .map_err(|e| e.to_string())?;
+            if done.state() != cdk::nuts::MeltQuoteState::Paid {
+                return Err(format!("the melt is {} at {mint_url}", done.state()));
+            }
+            return Ok(BatchMelt {
+                at_ms: now_ms(),
+                sats: u64::from(done.amount()),
+                fee_sats: u64::from(done.fee_paid()),
+                error: None,
+            });
+        }
+        Err(format!(
+            "{held} sats held at {mint_url} don't cover a melt and its fee reserve yet"
+        ))
+    }
+
+    /// Melt every mint's held sats that reached `threshold`. Returns how
+    /// many mints melted.
+    pub async fn melt_due(&self, threshold: u64) -> usize {
+        let held = match self.held().await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't read held sats");
+                return 0;
+            }
+        };
+        let mut n = 0;
+        for (mint, sats) in held {
+            if sats >= threshold && self.melt_to_node(&mint).await.is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
     async fn all_unspent(&self, w: &Wallet, proofs: &cdk::nuts::Proofs) -> Result<bool, PayError> {
         let states = w
             .check_proofs_spent(proofs.clone())
@@ -228,7 +442,17 @@ impl SatInbox {
     }
 }
 
-/// Why [`SatInbox::pay_invoice`] didn't pay.
+fn melt_key(mint_url: &str) -> String {
+    crate::operator::normalize_mint_url(mint_url).unwrap_or_else(|_| mint_url.to_string())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Why [`SatInbox::pay_invoice`] or [`SatInbox::take`] didn't pay.
 #[derive(Debug)]
 pub enum PayError {
     /// The mint couldn't be reached or wouldn't quote: nothing spent.
