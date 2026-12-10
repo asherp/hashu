@@ -1436,6 +1436,24 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .map(|p| crate::terms::load(p, &terms_vars(&args)))
         .transpose()?
         .map(Arc::new);
+    // Ehash taken for TiH from the pools the operator trusts (#227); swaps
+    // whose pool answer was lost are retried every ten minutes.
+    let ehash_inbox = Arc::new(
+        crate::ehash_swap::EhashInbox::in_data_dir(&args.data_dir)
+            .context("open the ehash inbox")?,
+    );
+    {
+        let inbox = ehash_inbox.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                tick.tick().await;
+                if !inbox.pending().is_empty() {
+                    inbox.retry_pending().await;
+                }
+            }
+        });
+    }
     let checkout = Arc::new(
         CheckoutState::new(
             internal_url.clone(),
@@ -1470,7 +1488,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             crate::sat_mints::SatInbox::open(&args.data_dir, &seed)
                 .await
                 .context("open the sat inbox")?,
-        )),
+        ))
+        .with_ehash_inbox(ehash_inbox.clone()),
     );
 
     let waitlist = if args.waitlist {

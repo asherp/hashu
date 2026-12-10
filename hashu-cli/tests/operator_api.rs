@@ -64,6 +64,9 @@ struct Api {
     mint: Arc<cdk::Mint>,
     /// Bearer token, with login on.
     token: Option<String>,
+    /// The mine's ehash store and its wallets at other mints.
+    ehash: Arc<hashu_cli::ehash_swap::EhashInbox>,
+    wallets: Arc<hashu_cli::sat_mints::SatInbox>,
 }
 
 impl Api {
@@ -197,6 +200,12 @@ async fn start_full(
         ledger.clone(),
         Duration::from_secs(60),
     ));
+    let wallets = Arc::new(
+        hashu_cli::sat_mints::SatInbox::in_memory(&[1u8; 64])
+            .await
+            .unwrap(),
+    );
+    let ehash = Arc::new(hashu_cli::ehash_swap::EhashInbox::open(None).unwrap());
     let checkout = Arc::new(
         CheckoutState::new(
             mint_url.clone(),
@@ -213,11 +222,8 @@ async fn start_full(
             Arc::new(OrderBook::new()),
         )
         .with_epochs(epochs.clone())
-        .with_sat_inbox(Arc::new(
-            hashu_cli::sat_mints::SatInbox::in_memory(&[1u8; 64])
-                .await
-                .unwrap(),
-        )),
+        .with_sat_inbox(wallets.clone())
+        .with_ehash_inbox(ehash.clone()),
     );
     let auth = if login {
         let hash = bcrypt::hash(PASSWORD, 4).unwrap();
@@ -300,6 +306,8 @@ async fn start_full(
         keys,
         mint: mint_out,
         token: None,
+        ehash,
+        wallets,
     }
 }
 
@@ -1047,4 +1055,272 @@ async fn trusted_sat_mints_are_checked_listed_and_saved() {
     assert_eq!(v["mints"], json!([]));
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["trusted_sat_mints"], json!([]));
+}
+
+/// An ehash pool stand-in: lists one flat day and one weighted day.
+async fn ehash_pool(weighted: bool) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    let s = wiremock::MockServer::start().await;
+    let mut epochs = vec![json!({"unit": "hash_02ab_1", "number": 1, "share_scale": null})];
+    if weighted {
+        epochs.push(json!({"unit": "hash_02ab_2", "number": 7, "share_scale": 13}));
+        // Closed and paid out: 1 sat over 97 ehash.
+        epochs.push(json!({
+            "unit": "hash_02ab_3", "number": 8, "share_scale": 13, "settled_at": 1,
+            "pot_sats": 1, "issued_total": 97, "spent_total": 0, "paid_msat": 0,
+        }));
+    }
+    wiremock::Mock::given(method("GET"))
+        .and(path("/v1/ehash/epochs"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({ "epochs": epochs })),
+        )
+        .mount(&s)
+        .await;
+    s
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ehash_pools_are_checked_listed_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+    let (code, v) = api.get("/api/ehash-mints").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+    assert_eq!(v["enabled"], true);
+
+    let pool = ehash_pool(true).await.uri();
+    let (code, v) = api
+        .post("/api/ehash-mints", json!({ "add": format!("{pool}/") }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["mints"][0]["url"], pool);
+    assert_eq!(v["mints"][0]["held"]["units"], json!({}));
+    assert_eq!(api.controls.trusted_ehash_mints(), vec![pool.clone()]);
+    let (_, v) = api.get("/api/operator").await;
+    assert_eq!(v["mint"]["controls"]["trusted_ehash_mints"], json!([pool]));
+
+    // Refused: not a URL, nothing answering, the mine itself, a pool with
+    // only flat days, and no add or remove at all.
+    let flat = ehash_pool(false).await.uri();
+    for (body, needle) in [
+        (json!({ "add": "mint.example" }), "https://"),
+        (json!({ "add": "http://127.0.0.1:9" }), "didn't answer"),
+        (json!({ "add": api.mint_url }), "this mine"),
+        (json!({ "add": flat }), "no epoch with a share scale"),
+        (json!({}), "add"),
+        (json!("x"), "add"),
+    ] {
+        let (code, v) = api.post("/api/ehash-mints", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{needle}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains(needle),
+            "{needle}: {v}"
+        );
+    }
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["trusted_ehash_mints"], json!([pool]));
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert_eq!(
+        restarted.trusted_ehash_mint(&format!("{pool}/")),
+        Some(pool.clone())
+    );
+
+    let (code, v) = api
+        .post("/api/ehash-mints", json!({ "remove": pool }))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+    assert!(!api.controls.remove_trusted_ehash_mint("nonsense"));
+}
+
+/// Proofs of `amount` that only look like ehash (the operator API only
+/// lists and hands them out here).
+fn fake_ehash(amount: u64) -> cdk::nuts::Proofs {
+    let key = cdk::nuts::SecretKey::generate().public_key();
+    let id = cdk::nuts::Id::from_bytes(&[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    (0..64)
+        .filter(|i| amount & (1 << i) != 0)
+        .map(|i| {
+            cdk::nuts::Proof::new(
+                cdk::Amount::from(1u64 << i),
+                id,
+                cdk::secret::Secret::generate(),
+                key,
+            )
+        })
+        .collect()
+}
+
+/// `amount` msat minted at the msat mint `url`.
+async fn msat_proofs(url: &str, amount: u64) -> cdk::nuts::Proofs {
+    let wallet = cdk::wallet::Wallet::new(
+        url,
+        CurrencyUnit::Msat,
+        Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+        std::array::from_fn(|_| rand::random()),
+        None,
+    )
+    .unwrap();
+    let quote = wallet
+        .mint_quote(
+            PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+            Some(cdk::Amount::from(amount)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        let _ = wallet.check_mint_quote_status(&quote.id).await;
+        if let Ok(p) = wallet
+            .mint(&quote.id, cdk::amount::SplitTarget::default(), None)
+            .await
+        {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("msat mint never issued");
+}
+
+/// The operator controls the ehash the mine holds: each day listed with
+/// where it stands at the pool and what a paid day pays, withdrawn as a
+/// token, converted (paid days only), and the msat it converted to spent
+/// on a Lightning invoice.
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_controls_held_ehash() {
+    let api = start(false, None).await;
+    let pool = ehash_pool(true).await.uri();
+    api.controls.add_trusted_ehash_mint(&pool).unwrap();
+    api.ehash
+        .hold(&pool, "hash_02ab_2", fake_ehash(64))
+        .unwrap();
+    api.ehash
+        .hold(&pool, "hash_02ab_3", fake_ehash(32))
+        .unwrap();
+
+    let (code, v) = api.get("/api/ehash-mints").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let m = &v["mints"][0];
+    assert_eq!(m["msat"], 0);
+    assert_eq!(
+        m["days"],
+        json!([
+            {"unit": "hash_02ab_2", "ehash": 64, "number": 7, "stage": "mining",
+             "share_scale": 13, "msat_due": null, "converting": false},
+            // 32000/97 = 329.
+            {"unit": "hash_02ab_3", "ehash": 32, "number": 8, "stage": "paid",
+             "share_scale": 13, "msat_due": 329, "converting": false},
+        ])
+    );
+    assert_eq!(v["actions"], json!([]));
+
+    // Refused: the day isn't paid out; the pool has no msat keyset; no
+    // such pool or day; a bad URL.
+    for (body, needle) in [
+        (
+            json!({"convert": {"mint": pool, "unit": "hash_02ab_2"}}),
+            "hasn't paid out",
+        ),
+        (
+            json!({"convert": {"mint": pool, "unit": "hash_02ab_3"}}),
+            "keysets",
+        ),
+        (
+            json!({"withdraw": {"mint": pool, "unit": "hash_02ab_1"}}),
+            "holds no",
+        ),
+        (
+            json!({"withdraw": {"mint": "mint.example", "unit": "x"}}),
+            "pool's URL",
+        ),
+        (
+            json!({"pay": {"mint": pool, "invoice": " "}}),
+            "Lightning invoice",
+        ),
+    ] {
+        let (code, v) = api.post("/api/ehash-mints", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{needle}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains(needle),
+            "{needle}: {v}"
+        );
+    }
+
+    // Withdrawn: the token comes back and is kept in the record.
+    let (code, v) = api
+        .post(
+            "/api/ehash-mints",
+            json!({"withdraw": {"mint": format!("{pool}/"), "unit": "hash_02ab_2"}}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["done"]["ehash"], 64);
+    let token: cdk::nuts::Token = v["done"]["token"].as_str().unwrap().parse().unwrap();
+    assert_eq!(u64::from(token.value().unwrap()), 64);
+    assert_eq!(v["mints"][0]["days"].as_array().unwrap().len(), 1);
+    assert_eq!(v["actions"][0]["kind"], "withdraw");
+    assert_eq!(v["actions"][0]["token"], v["done"]["token"]);
+
+    // Msat the mine holds at a pool pay a Lightning invoice.
+    let msat_mint = cashu_mint(CurrencyUnit::Msat).await;
+    api.wallets
+        .keep(
+            &msat_mint,
+            CurrencyUnit::Msat,
+            msat_proofs(&msat_mint, 5000).await,
+        )
+        .await
+        .unwrap();
+    let invoice_at = cashu_mint(CurrencyUnit::Msat).await;
+    let invoice = |amount: u64| {
+        let at = invoice_at.clone();
+        async move {
+            let w = cdk::wallet::Wallet::new(
+                &at,
+                CurrencyUnit::Msat,
+                Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+                std::array::from_fn(|_| rand::random()),
+                None,
+            )
+            .unwrap();
+            w.mint_quote(
+                PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+                Some(cdk::Amount::from(amount)),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .request
+        }
+    };
+    let (code, v) = api
+        .post(
+            "/api/ehash-mints",
+            json!({"pay": {"mint": msat_mint, "invoice": invoice(9000).await}}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("holds 5000"), "{v}");
+    let (code, v) = api
+        .post(
+            "/api/ehash-mints",
+            json!({"pay": {"mint": msat_mint, "invoice": invoice(2000).await}}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["done"]["msat"], 2000);
+    let fee = v["done"]["fee_msat"].as_u64().unwrap();
+    assert_eq!(
+        api.wallets
+            .balance_in(&msat_mint, CurrencyUnit::Msat)
+            .await
+            .unwrap(),
+        3000 - fee
+    );
 }

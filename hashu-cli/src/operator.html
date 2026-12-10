@@ -367,6 +367,18 @@ td.num, th.num { text-align: right; }
       <p class="note">Quotes already issued keep their price. Redemptions and the proxy keep running while issuance is paused.</p>
     </section>
 
+    <section class="card" aria-labelledby="h-ehash" id="ehash-card" hidden>
+      <h2 id="h-ehash">Ehash pools</h2>
+      <p class="note">Pools whose ehash this mine takes for TiH, 1:1 by work at each pool's own share scale. The ehash comes to the mine: withdraw a day as a token, or convert a paid-out day to msat at the pool and pay a Lightning invoice from it.</p>
+      <div id="ehash-pools"></div>
+      <div class="row">
+        <input type="text" id="ehash-add" style="flex:1;min-width:0" placeholder="https://mint.hashpool.dev" aria-label="Pool URL" spellcheck="false">
+        <button class="act primary" id="btn-ehash-add">Add pool</button>
+      </div>
+      <textarea id="ehash-token" class="mono" rows="3" readonly hidden placeholder="withdrawn token" style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;resize:vertical"></textarea>
+      <p class="note" id="ehash-note"></p>
+    </section>
+
     <section class="card" aria-labelledby="h-cap">
       <div class="card-head">
         <h2 id="h-cap">Hashrate capacity</h2>
@@ -1575,6 +1587,77 @@ $('btn-plan').addEventListener('click', async () => {
 $('btn-plan-reset').addEventListener('click', () => { state.planEdits = {}; $('plan-note').textContent = ''; renderPlan() })
 pollPlan()
 setInterval(pollPlan, 15000)
+
+// ---- ehash pools (#227) -------------------------------------------------
+const ehashState = { data: null, busy: false }
+const EHASH_STAGE = { paid: 'paid out', waiting: 'waiting for payout', mining: 'mining' }
+function renderEhash () {
+  const d = ehashState.data
+  $('ehash-card').hidden = !d || !d.enabled
+  if (!d) return
+  $('ehash-pools').innerHTML = d.mints.map((m) => {
+    const days = (m.days || []).map((x) => {
+      const stage = x.converting ? 'answer lost: convert again' : (EHASH_STAGE[x.stage] || 'not listed by the pool')
+      const due = x.msat_due == null ? '' : `<br><span class="note">pays ${fmtTih(x.msat_due, 0)} msat</span>`
+      const canConvert = x.stage === 'paid' || x.converting
+      return `<tr><td style="white-space:nowrap">${x.number == null ? esc(x.unit.slice(-8)) : `Day ${esc(x.number)}`}</td><td>${fmtTih(x.ehash, 0)}</td><td>${esc(stage)}${due}</td>` +
+        `<td><div style="display:flex;flex-direction:column;gap:4px;align-items:stretch">${canConvert ? `<button class="act" data-ehash="convert" data-mint="${esc(m.url)}" data-unit="${esc(x.unit)}">Convert</button>` : ''}` +
+        `<button class="act" data-ehash="withdraw" data-mint="${esc(m.url)}" data-unit="${esc(x.unit)}">Withdraw</button></div></td></tr>`
+    }).join('')
+    const held = m.held || {}
+    return `<div style="margin-bottom:10px"><div class="card-head"><h3 class="sub-h mono">${esc(m.url)}</h3>` +
+      `<button class="act danger" data-ehash="remove" data-mint="${esc(m.url)}">Remove</button></div>` +
+      (days ? `<div class="scroll"><table><thead><tr><th>Day</th><th>Ehash</th><th>Stage</th><th></th></tr></thead><tbody>${days}</tbody></table></div>` : '<p class="note">No ehash held from this pool.</p>') +
+      `<dl class="kv"><dt>TiH issued for its ehash</dt><dd>${fmtTih(held.tih_issued || 0, 0)} TiH</dd>` +
+      `<dt>Converted, held at the pool</dt><dd>${m.msat == null ? '—' : `${fmtTih(m.msat, 0)} msat`}</dd></dl>` +
+      (m.msat > 0 ? `<div class="row"><input type="text" data-invoice="${esc(m.url)}" style="flex:1;min-width:0" placeholder="lnbc… invoice" aria-label="Lightning invoice" spellcheck="false"><button class="act" data-ehash="pay" data-mint="${esc(m.url)}">Pay invoice</button></div>` : '') +
+      '</div>'
+  }).join('') || '<p class="note">No pools yet: this mine takes no ehash.</p>'
+}
+async function pollEhash () {
+  try { ehashState.data = await api('api/ehash-mints'); renderEhash() } catch (e) { /* the next poll retries */ }
+}
+async function ehashPost (body, btn) {
+  if (ehashState.busy) return
+  ehashState.busy = true
+  if (btn) btn.disabled = true
+  try {
+    const v = await api('api/ehash-mints', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    ehashState.data = v
+    const done = v.done || {}
+    if (body.withdraw) {
+      $('ehash-token').hidden = false; $('ehash-token').value = done.token
+      $('ehash-note').textContent = `Withdrew ${fmtTih(done.ehash, 0)} ehash. Copy the token above into a wallet: the mine no longer holds it.`
+    } else if (body.convert) {
+      $('ehash-note').textContent = `Converted ${fmtTih(done.ehash, 0)} ehash to ${fmtTih(done.msat, 0)} msat at the pool.`
+    } else if (body.pay) {
+      $('ehash-note').textContent = `Paid ${fmtTih(done.msat, 0)} msat (fee ${fmtTih(done.fee_msat, 0)} msat).`
+    } else $('ehash-note').textContent = ''
+    alertMsg('')
+  } catch (e) { alertMsg(e.message) } finally { ehashState.busy = false; if (btn) btn.disabled = false; renderEhash() }
+}
+$('btn-ehash-add').addEventListener('click', (ev) => {
+  const url = $('ehash-add').value.trim()
+  if (!url) return alertMsg('Enter the pool\'s mint URL.')
+  ehashPost({ add: url }, ev.target).then(() => { $('ehash-add').value = '' })
+})
+$('ehash-pools').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-ehash]'); if (!b) return
+  const mint = b.dataset.mint, unit = b.dataset.unit
+  switch (b.dataset.ehash) {
+    case 'remove': return ehashPost({ remove: mint }, b)
+    case 'withdraw': return ehashPost({ withdraw: { mint, unit } }, b)
+    case 'convert': return ehashPost({ convert: { mint, unit } }, b)
+    case 'pay': {
+      const input = [...document.querySelectorAll('input[data-invoice]')].find((i) => i.dataset.invoice === mint)
+      const invoice = input ? input.value.trim() : ''
+      if (!invoice) return alertMsg('Paste a Lightning invoice to pay.')
+      return ehashPost({ pay: { mint, invoice } }, b)
+    }
+  }
+})
+pollEhash()
+setInterval(pollEhash, 60000)
 
 // ---- direct messages (NIP-17) ------------------------------------------
 const inbox = { data: null, peer: null, draftNpub: '' }
