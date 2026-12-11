@@ -590,6 +590,11 @@ identity that survives losing the domain. Tags: `d=<NUT-06 mint pubkey>`
 (the URL if it has none), `u=<mint url>`, `nuts=1,2,3,…`, `n=mainnet`
 (`regtest` with fake Lightning), plus Hashu's `unit=tih`, `t=hashu` and a
 NIP-31 `alt`. `content` is kind-0 style metadata (name, about, website).
+A mint served over Tor (its NUT-06 `urls` list `http://<key>.onion`) adds
+one more `u` tag per onion, after the clearnet one (clients that read a
+single `u` keep the clearnet URL), and its kind 0 profile gets an extra
+`onion` key. No NIP standardises an onion field yet; website and NIP-05
+stay clearnet.
 
 The operator's receipt key also publishes a **kind 38000** recommendation
 of each supplier mint it hosts (`k=38172`, `d`, `u`, and an `a` pointer to

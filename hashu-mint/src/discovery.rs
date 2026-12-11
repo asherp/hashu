@@ -98,6 +98,32 @@ pub struct Announcement {
     pub name: Option<String>,
     pub description: Option<String>,
     pub icon_url: Option<String>,
+    /// The mint's Tor addresses (`http://<key>.onion`) from NUT-06 `urls`:
+    /// an extra `u` tag each in the announcement (after the clearnet one,
+    /// which stays first for clients that read only one) and an `onion`
+    /// key in the profile.
+    #[serde(default)]
+    pub onions: Vec<String>,
+}
+
+/// `url` is a v3 onion address (56 base32 characters + `.onion`), with an
+/// optional port and path.
+pub fn is_onion_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("");
+    host.len() == 62
+        && host
+            .to_ascii_lowercase()
+            .strip_suffix(".onion")
+            .is_some_and(|key| {
+                key.bytes()
+                    .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+            })
 }
 
 impl Announcement {
@@ -113,6 +139,13 @@ impl Announcement {
             name: info.name.clone().filter(|s| !s.is_empty()),
             description: info.description.clone().filter(|s| !s.is_empty()),
             icon_url: info.icon_url.clone().filter(|s| !s.is_empty()),
+            onions: info
+                .urls
+                .iter()
+                .flatten()
+                .map(|u| u.trim_end_matches('/').to_string())
+                .filter(|u| is_onion_url(u))
+                .collect(),
         }
     }
 
@@ -133,9 +166,12 @@ impl Announcement {
         let mut tags = vec![
             Tag::parse(["d", self.d().as_str()])?,
             Tag::parse(["u", self.url.as_str()])?,
-            Tag::parse(["nuts", nuts.as_str()])?,
-            Tag::parse(["n", self.network.as_str()])?,
         ];
+        for o in &self.onions {
+            tags.push(Tag::parse(["u", o.as_str()])?);
+        }
+        tags.push(Tag::parse(["nuts", nuts.as_str()])?);
+        tags.push(Tag::parse(["n", self.network.as_str()])?);
         for u in &self.units {
             tags.push(Tag::parse(["unit", u.as_str()])?);
         }
@@ -196,6 +232,7 @@ impl Announcement {
     /// - `name`, `about`, `picture`, `website` from NUT-06 (`about` also
     ///   points at the hourly delivery record).
     /// - `nip05` = `_@<mint host>`, so the profile shows a verified domain.
+    /// - `onion`: the mint's Tor address, when it has one.
     /// - `bot: true` (NIP-24): every post from this key is automated.
     /// - `tip`: `lud16`/`lud06` where tips go (the operator's tip jar, or a
     ///   supplier's own LNURL), with a line in `about` saying a tip buys no
@@ -229,6 +266,11 @@ impl Announcement {
         m.insert("website".into(), self.url.clone().into());
         if let Some(n) = self.nip05() {
             m.insert("nip05".into(), n.into());
+        }
+        // Extra key: the Tor address, signed by the mint's own key. The
+        // website and NIP-05 stay clearnet, which every client can open.
+        if let Some(o) = self.onions.first() {
+            m.insert("onion".into(), o.clone().into());
         }
         m.insert("bot".into(), true.into());
         serde_json::Value::Object(m).to_string()
@@ -337,6 +379,7 @@ mod tests {
             name: Some("Hashu".into()),
             description: None,
             icon_url: None,
+            onions: vec![],
         }
     }
 
@@ -369,6 +412,60 @@ mod tests {
         let c: serde_json::Value = serde_json::from_str(&a.content()).unwrap();
         assert_eq!(c["name"], "Hashu");
         assert_eq!(c["website"], "https://mint.example");
+    }
+
+    const ONION: &str = "http://abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion";
+
+    #[test]
+    fn onion_urls_are_v3_only() {
+        assert!(is_onion_url(ONION));
+        assert!(is_onion_url(&format!("{ONION}/mint")));
+        assert!(is_onion_url(
+            &ONION
+                .replace("http://", "https://")
+                .replace(".onion", ".ONION")
+        ));
+        assert!(is_onion_url(&format!("{ONION}:8080")));
+        assert!(!is_onion_url("http://short.onion"));
+        assert!(!is_onion_url(&format!("{ONION}.example")));
+        assert!(!is_onion_url(&ONION.replace("http://", "ftp://")));
+        assert!(!is_onion_url(&ONION.replace('a', "1")));
+        assert!(!is_onion_url("https://mint.example"));
+    }
+
+    #[test]
+    fn onion_from_info_goes_in_a_second_u_tag_and_the_profile() {
+        let info: MintInfo = serde_json::from_value(json!({
+            "name": "Hashu",
+            "pubkey": "02".to_string() + &"ab".repeat(32),
+            "urls": ["https://mint.example", format!("{ONION}/"), "http://short.onion"],
+            "nuts": {}
+        }))
+        .unwrap();
+        let a = Announcement::from_info(&info, "https://mint.example/", "mainnet");
+        assert_eq!(a.onions, vec![ONION.to_string()]);
+        let tags: Vec<Vec<String>> = a.tags().unwrap().into_iter().map(|t| t.to_vec()).collect();
+        assert_eq!(
+            tags[1],
+            vec!["u", "https://mint.example"],
+            "clearnet stays first"
+        );
+        assert_eq!(tags[2], vec!["u", ONION]);
+        assert_eq!(tags[3][0], "nuts");
+        let c: serde_json::Value = serde_json::from_str(&a.profile_content(None, None)).unwrap();
+        assert_eq!(c["onion"], ONION);
+        assert_eq!(c["website"], "https://mint.example");
+        assert_eq!(c["nip05"], "_@mint.example");
+        // Still valid kind 0 metadata for stock clients.
+        assert!(nostr::Metadata::from_json(a.profile_content(None, None)).is_ok());
+        // Announcements stored before this field read back with no onion.
+        let mut old = serde_json::to_value(sample()).unwrap();
+        old.as_object_mut().unwrap().remove("onions");
+        let back: Announcement = serde_json::from_value(old).unwrap();
+        assert!(back.onions.is_empty());
+        let c: serde_json::Value =
+            serde_json::from_str(&sample().profile_content(None, None)).unwrap();
+        assert!(c.get("onion").is_none());
     }
 
     #[test]

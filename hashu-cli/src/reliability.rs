@@ -963,6 +963,7 @@ mod tests {
             name: None,
             description: None,
             icon_url: None,
+            onions: vec![],
         }
     }
 
