@@ -502,6 +502,10 @@ impl Tenants {
             .await
             .context("build mint HTTP router")?
             .layer(axum::middleware::from_fn(crate::refusals::restore))
+            .layer(axum::middleware::from_fn_with_state(
+                mint.clone(),
+                crate::melt_change::fill,
+            ))
             .merge(supplier_router(SupplierCtx {
                 name: name.to_string(),
                 tenants: self.me.clone(),

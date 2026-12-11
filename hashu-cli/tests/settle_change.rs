@@ -150,7 +150,11 @@ async fn harness(tih: u64) -> Harness {
 
     let app = cdk_axum::create_mint_router(mint.clone(), vec![HASHRATE.to_string()])
         .await
-        .unwrap();
+        .unwrap()
+        .layer(axum::middleware::from_fn_with_state(
+            mint.clone(),
+            hashu_cli::melt_change::fill,
+        ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -1667,4 +1671,33 @@ async fn a_redemption_bought_with_held_sats() {
         paid["redemption_id"].as_str().unwrap().parse().unwrap();
     assert_eq!(opened(&h.ledger, &rid).await.amount_tih, 8);
     assert_eq!(inbox.balance(&trusted).await.unwrap(), amount_sats);
+}
+
+/// cdk 0.18.7 leaves the change out of a custom method's melt quote answer
+/// (it signs and stores it, then answers `change: null`). A wallet reading
+/// the quote over HTTP, like the Hashu wallet, must still find it there:
+/// the mine's `melt_change` layer puts it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_redemptions_quote_answer_carries_its_change() {
+    let h = harness(10).await;
+    let (quote_id, rid) = redeem_all(&h, 10).await;
+    let url = format!("{}/v1/melt/quote/hashrate/{quote_id}", h.url);
+    // While it runs, the answer is left alone.
+    let mut body: serde_json::Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+    assert_eq!(body["state"], "PENDING");
+    assert!(body.get("change").is_none_or(|c| c.is_null()), "{body}");
+
+    let s = h.ledger.settle(&rid).unwrap();
+    assert_eq!(s.change_tih, 9);
+    for _ in 0..200 {
+        body = reqwest::get(&url).await.unwrap().json().await.unwrap();
+        if body["state"] == "PAID" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(body["state"], "PAID", "{body}");
+    let change = body["change"].as_array().expect("change in the answer");
+    let sum: u64 = change.iter().map(|c| c["amount"].as_u64().unwrap()).sum();
+    assert_eq!(sum, 9, "{body}");
 }
