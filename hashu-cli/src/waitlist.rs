@@ -13,7 +13,7 @@
 //! agent or cookie is stored. Rate limiting keys on a salted hash of the
 //! client address that lives only in memory and is forgotten within the hour.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -98,6 +98,186 @@ pub struct Entry {
     pub payout_other: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Answers to the draft supplier terms questionnaire ([`TERMS`]), by
+    /// question key. Questions left blank are absent; entries from before
+    /// the questionnaire have none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub terms: BTreeMap<String, TermsAnswer>,
+}
+
+/// One answer to a [`TermsQuestion`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct TermsAnswer {
+    /// An option key of the question, or `"other"`.
+    pub choice: String,
+    /// What "other" means, when `choice` is `"other"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+}
+
+/// A multiple-choice question about the draft supplier terms, so miners
+/// can say what they'd be on board for while the terms are being written.
+/// Every question also takes "Something else" (`other`, spelled out).
+#[derive(Debug, Serialize)]
+pub struct TermsQuestion {
+    pub key: &'static str,
+    /// Short name, used in the operator list and CSV header.
+    pub topic: &'static str,
+    /// The draft term, in a sentence or two.
+    pub draft: &'static str,
+    pub question: &'static str,
+    /// `(key, label)` pairs, in the order shown.
+    pub options: &'static [(&'static str, &'static str)],
+}
+
+/// The supplier terms questionnaire, in the order the form shows it.
+/// `{{SUPPLIER_DOMAIN}}` is filled in with the supplier domain.
+pub const TERMS: &[TermsQuestion] = &[
+    TermsQuestion {
+        key: "fee",
+        topic: "Fee",
+        draft: "The operator takes a small share of each issuance, paid in your own vouchers (not sats), and redeems them like any buyer.",
+        question: "What fee per issuance would you accept?",
+        options: &[
+            ("le1", "1% or less"),
+            ("1.5", "1.5%"),
+            ("le3", "Up to 3%"),
+            ("flat", "I'd rather pay a flat monthly fee"),
+        ],
+    },
+    TermsQuestion {
+        key: "price",
+        topic: "Price",
+        draft: "You set your own ask and can change it any time, but a price quoted to a buyer at checkout must be honored.",
+        question: "Does that work for you?",
+        options: &[
+            ("ok", "Yes"),
+            ("auto", "Yes, but I'd want my ask to follow the market automatically"),
+            ("expiry", "Only if quotes expire quickly"),
+        ],
+    },
+    TermsQuestion {
+        key: "offline",
+        topic: "Offline",
+        draft: "If your rigs go offline, redemptions pause and your reputation score drops. Failed spot checks become public record. You never refund buyers or make them whole, and you may point rented hashrate at your mine to cover gaps.",
+        question: "Would you be on board with that?",
+        options: &[
+            ("ok", "Yes"),
+            ("grace", "Yes, with a grace period before downtime counts"),
+            ("bond", "I'd rather post a bond so buyers can be made whole"),
+        ],
+    },
+    TermsQuestion {
+        key: "horizon",
+        topic: "Horizon",
+        draft: "How far ahead your mine can sell (its horizon) starts at a few hours and grows with your track record.",
+        question: "What should grow your horizon?",
+        options: &[
+            ("redemptions", "Only hashes delivered to buyers' redemptions"),
+            ("proxy", "All hashes my rigs send through the proxy"),
+            ("both", "Both, with redemptions counting more"),
+        ],
+    },
+    TermsQuestion {
+        key: "fungibility",
+        topic: "Other mines",
+        draft: "Your vouchers are yours alone unless you choose to accept other mines' vouchers.",
+        question: "Would you accept other mines' vouchers?",
+        options: &[
+            ("no", "No, my vouchers only"),
+            ("picked", "Yes, from mines I pick, at swap ratios I set"),
+            ("any", "Yes, any mine with a good record, 1:1"),
+        ],
+    },
+    TermsQuestion {
+        key: "hosting",
+        topic: "Hosting",
+        draft: "The operator hosts your mine at <name>.{{SUPPLIER_DOMAIN}}. You may self-host any time, keep the name, and export all your data.",
+        question: "Where would you run your mine?",
+        options: &[
+            ("hosted", "Hosted for me"),
+            ("self-name", "Self-hosted, keeping my hosted name"),
+            ("self-domain", "Self-hosted on my own domain"),
+        ],
+    },
+    TermsQuestion {
+        key: "expiry",
+        topic: "Expiry",
+        draft: "Vouchers are dated to a difficulty epoch (about two weeks). Ones nobody redeemed by the epoch's end are mined into an ecash pool such as Hashpool, and their holders claim the pool's ecash pro rata.",
+        question: "Would you be on board with that?",
+        options: &[
+            ("ok", "Yes"),
+            ("rollover", "I'd rather they roll over to the next epoch 1:1"),
+            ("never", "I'd rather vouchers never expire"),
+        ],
+    },
+    TermsQuestion {
+        key: "exit",
+        topic: "Exit",
+        draft: "You can pause or stop sales and redemptions at any time. Vouchers still outstanding are covered by mining them out after their epoch ends.",
+        question: "Would you be on board with that?",
+        options: &[
+            ("ok", "Yes"),
+            ("notice", "I'd rather give a fixed notice period"),
+            ("handoff", "I'd want to hand my outstanding vouchers to another mine"),
+        ],
+    },
+    TermsQuestion {
+        key: "compliance",
+        topic: "Compliance",
+        draft: "You handle your own taxes, licences and legal duties. The operator does not KYC buyers and doesn't require you to.",
+        question: "Would that work where you operate?",
+        options: &[
+            ("ok", "Yes"),
+            ("kyc", "I'd need buyers to be KYC'd"),
+            ("check", "I'd need to check first"),
+        ],
+    },
+];
+
+/// Escapes text for HTML.
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The questionnaire as form fieldsets: one radio group per question plus
+/// "Something else" with a text box.
+fn terms_html() -> String {
+    let mut out = String::new();
+    for q in TERMS {
+        out.push_str(&format!(
+            "<fieldset class=\"q\" data-q=\"{k}\"><legend>{t}</legend><p class=\"draft\">{d}</p><p class=\"ask\">{a}</p>",
+            k = q.key,
+            t = esc(q.topic),
+            d = esc(q.draft),
+            a = esc(q.question)
+        ));
+        for (v, label) in q.options.iter().chain([&("other", "Something else")]) {
+            out.push_str(&format!(
+                "<label class=\"opt\"><input type=\"radio\" name=\"terms.{k}\" value=\"{v}\"> {l}</label>",
+                k = q.key,
+                l = esc(label)
+            ));
+        }
+        out.push_str(&format!(
+            "<input class=\"q-other\" name=\"terms_other.{k}\" maxlength=\"{MAX_HASHRATE}\" autocomplete=\"off\" placeholder=\"What would you be on board for?\" aria-label=\"{t}: something else\" hidden></fieldset>",
+            k = q.key,
+            t = esc(q.topic)
+        ));
+    }
+    out
+}
+
+/// What the form posts for one question.
+#[derive(Debug, Default, Deserialize)]
+pub struct TermsAnswerIn {
+    #[serde(default)]
+    pub choice: String,
+    #[serde(default)]
+    pub other: String,
 }
 
 /// Commitment horizons the form offers, with their length in hours. The
@@ -175,6 +355,9 @@ pub struct Submission {
     pub payout_other: String,
     #[serde(default)]
     pub note: String,
+    /// Questionnaire answers by question key (see [`TERMS`]).
+    #[serde(default)]
+    pub terms: BTreeMap<String, TermsAnswerIn>,
     /// Honeypot: a field hidden from people. Bots that fill it get a
     /// success reply and nothing is stored.
     #[serde(default)]
@@ -508,6 +691,7 @@ fn validate(s: Submission) -> Result<Entry, Refusal> {
     } else {
         None
     };
+    let terms = validate_terms(s.terms)?;
     Ok(Entry {
         id: hex::encode(rand::random::<[u8; 8]>()),
         at: SystemTime::now()
@@ -526,7 +710,59 @@ fn validate(s: Submission) -> Result<Entry, Refusal> {
         payout,
         payout_other,
         note: clean(&s.note, MAX_NOTE, "note")?,
+        terms,
     })
+}
+
+/// Keeps answers to known questions with known choices; blank choices are
+/// skipped (the question is optional), "other" needs its text.
+fn validate_terms(
+    answers: BTreeMap<String, TermsAnswerIn>,
+) -> Result<BTreeMap<String, TermsAnswer>, Refusal> {
+    let mut out = BTreeMap::new();
+    for (key, a) in answers {
+        let Some(q) = TERMS.iter().find(|q| q.key == key) else {
+            let key: String = key.chars().take(16).collect();
+            return Err(Refusal::Invalid(format!("no question {key:?}")));
+        };
+        let choice = a.choice.trim();
+        if choice.is_empty() {
+            continue;
+        }
+        let other = if choice == "other" {
+            Some(clean(&a.other, MAX_HASHRATE, q.topic)?.ok_or_else(|| {
+                Refusal::Invalid(format!("{}: say what you'd be on board for", q.topic))
+            })?)
+        } else if q.options.iter().any(|(k, _)| *k == choice) {
+            None
+        } else {
+            return Err(Refusal::Invalid(format!(
+                "{}: pick one of the options",
+                q.topic
+            )));
+        };
+        out.insert(
+            key,
+            TermsAnswer {
+                choice: choice.to_string(),
+                other,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// The answer to `q` as a label ("Something else" answers as typed).
+fn terms_label(q: &TermsQuestion, a: &TermsAnswer) -> String {
+    match &a.other {
+        Some(o) => o.clone(),
+        None => q
+            .options
+            .iter()
+            .find(|(k, _)| *k == a.choice)
+            .map(|(_, l)| l.to_string())
+            .unwrap_or_else(|| a.choice.clone()),
+    }
 }
 
 fn err(code: StatusCode, msg: &str) -> Response {
@@ -580,7 +816,10 @@ async fn submit(
 /// `domain` is the supplier domain hosted mints are named under
 /// (`<name>.<domain>`), shown on the page.
 pub fn router(w: Arc<Waitlist>, domain: Option<&str>) -> Router {
-    let page = Html(PAGE.replace("{{SUPPLIER_DOMAIN}}", domain.unwrap_or("this-mint")));
+    let page = Html(
+        PAGE.replace("{{TERMS}}", &terms_html())
+            .replace("{{SUPPLIER_DOMAIN}}", domain.unwrap_or("this-mint")),
+    );
     Router::new()
         .route(
             "/waitlist",
@@ -600,7 +839,7 @@ pub fn router(w: Arc<Waitlist>, domain: Option<&str>) -> Router {
 async fn list(State(w): State<Arc<Waitlist>>) -> Json<serde_json::Value> {
     let mut e = w.entries();
     e.reverse();
-    Json(json!({ "count": e.len(), "max": MAX_ENTRIES, "entries": e }))
+    Json(json!({ "count": e.len(), "max": MAX_ENTRIES, "entries": e, "terms": TERMS }))
 }
 
 fn csv_field(s: &str) -> String {
@@ -615,7 +854,11 @@ fn csv_field(s: &str) -> String {
 
 async fn csv(State(w): State<Arc<Waitlist>>) -> Response {
     let mut out =
-        String::from("id,at,email,npub,contact,mint_name,hashrate,hashrate_ths,hashrate_unit,horizon,tih_for_sale,payout,payout_other,note\n");
+        String::from("id,at,email,npub,contact,mint_name,hashrate,hashrate_ths,hashrate_unit,horizon,tih_for_sale,payout,payout_other,note");
+    for q in TERMS {
+        out.push_str(&format!(",terms_{}", q.key));
+    }
+    out.push('\n');
     for e in w.entries() {
         let row = [
             csv_field(&e.id),
@@ -634,6 +877,11 @@ async fn csv(State(w): State<Arc<Waitlist>>) -> Response {
             csv_field(e.note.as_deref().unwrap_or("")),
         ];
         out.push_str(&row.join(","));
+        for q in TERMS {
+            let a = e.terms.get(q.key).map(|a| terms_label(q, a));
+            out.push(',');
+            out.push_str(&csv_field(a.as_deref().unwrap_or("")));
+        }
         out.push('\n');
     }
     (
@@ -930,6 +1178,67 @@ mod tests {
             Err(Refusal::RateLimited)
         );
         assert_eq!(w.submit("8.8.8.8", sub("other@x.io")), Ok(Outcome::Added));
+    }
+
+    #[test]
+    fn terms_questionnaire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w");
+        // An entry from before the questionnaire loads with no answers.
+        std::fs::write(
+            &path,
+            "{\"id\":\"old\",\"at\":1,\"contact\":\"old@x.io\"}\n",
+        )
+        .unwrap();
+        let w = Waitlist::open(path.clone()).unwrap();
+        assert!(w.entries()[0].terms.is_empty());
+        let with = |c: &str, terms: &str| -> Submission {
+            serde_json::from_str(&format!(r#"{{"contact":"{c}@x.io","terms":{terms}}}"#)).unwrap()
+        };
+        let ok = with(
+            "a",
+            r#"{"fee":{"choice":"1.5"},"exit":{"choice":" other ","other":" 60 days notice "},"price":{"choice":""}}"#,
+        );
+        assert_eq!(w.submit("a", ok), Ok(Outcome::Added));
+        for bad in [
+            r#"{"nope":{"choice":"ok"}}"#,
+            r#"{"fee":{"choice":"free"}}"#,
+            r#"{"fee":{"choice":"other","other":"  "}}"#,
+        ] {
+            assert!(
+                matches!(w.submit("b", with("b", bad)), Err(Refusal::Invalid(_))),
+                "{bad}"
+            );
+        }
+        let e = Waitlist::open(path).unwrap().entries();
+        let t = &e[1].terms;
+        assert_eq!(t.len(), 2, "blank answers are skipped");
+        assert_eq!(t["fee"].choice, "1.5");
+        assert_eq!(t["fee"].other, None);
+        assert_eq!(t["exit"].other.as_deref(), Some("60 days notice"));
+        let fee = TERMS.iter().find(|q| q.key == "fee").unwrap();
+        assert_eq!(terms_label(fee, &t["fee"]), "1.5%");
+        assert_eq!(terms_label(fee, &t["exit"]), "60 days notice");
+        let odd = TermsAnswer {
+            choice: "gone".into(),
+            other: None,
+        };
+        assert_eq!(terms_label(fee, &odd), "gone");
+    }
+
+    #[test]
+    fn terms_form_has_every_option() {
+        let html = terms_html();
+        for q in TERMS {
+            assert!(html.contains(&format!("name=\"terms_other.{}\"", q.key)));
+            for (k, _) in q.options {
+                assert!(html.contains(&format!("name=\"terms.{}\" value=\"{k}\"", q.key)));
+            }
+            // Keys are unique and none clashes with "other".
+            assert_eq!(TERMS.iter().filter(|o| o.key == q.key).count(), 1);
+            assert!(q.options.iter().all(|(k, _)| *k != "other"));
+        }
+        assert!(html.contains("&lt;name&gt;.{{SUPPLIER_DOMAIN}}"));
     }
 
     #[test]
