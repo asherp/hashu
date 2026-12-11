@@ -208,6 +208,9 @@ services:
       # Capacity from MRR active rentals (optional; see .env.example).
       MRR_API_KEY: ${MRR_API_KEY:-}
       MRR_API_SECRET: ${MRR_API_SECRET:-}
+      NICEHASH_API_KEY: ${NICEHASH_API_KEY:-}
+      NICEHASH_API_SECRET: ${NICEHASH_API_SECRET:-}
+      NICEHASH_ORG_ID: ${NICEHASH_ORG_ID:-}
       HASHU_MRR_RENTAL_IDS: ${HASHU_MRR_RENTAL_IDS:-}
       # Heat estimate: J/TH for rigs whose name does not name a model.
       HASHU_HEAT_J_PER_TH: ${HASHU_HEAT_J_PER_TH:-30}

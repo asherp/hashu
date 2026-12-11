@@ -17,6 +17,7 @@ use cdk::nuts::{CurrencyUnit, PaymentMethod};
 use cdk_fake_wallet::FakeWallet;
 use hashu_cli::checkout::CheckoutState;
 use hashu_cli::mrr_sync::MrrSync;
+use hashu_cli::nicehash_settings::NiceHashSettings;
 use hashu_cli::operator::{
     router, ControlledPricer, DaemonInfo, MintControls, OperatorState, MAX_MARKUP_BPS,
     MAX_TEST_MINT_TIH,
@@ -287,6 +288,7 @@ async fn start_full(
         checkout,
         waitlist: None,
         mrr,
+        nicehash: Arc::new(NiceHashSettings::load(mrr_base.into(), None, None).unwrap()),
         auth: Arc::new(auth),
         planner: None,
         reliability,
@@ -372,6 +374,7 @@ async fn operator_api_needs_a_login() {
         "/api/operator",
         "/api/capacity",
         "/api/mrr",
+        "/api/nicehash",
         "/api/hashrate",
     ] {
         assert_eq!(api.get(path).await.0, StatusCode::UNAUTHORIZED, "{path}");
@@ -814,6 +817,78 @@ async fn mrr_keys_are_checked_then_kept_for_filter_changes() {
     let (code, v) = api.post("/api/mrr", json!({ "rental_ids": null })).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().contains("nothing to change"));
+}
+
+/// A NiceHash key is checked (balance read) before it is saved, shown
+/// only as its last 4 characters, checked again on request and cleared.
+#[tokio::test]
+async fn nicehash_keys_are_checked_shown_masked_and_cleared() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let nh = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/time"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "serverTime": 1u64 })))
+        .mount(&nh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/main/api/v2/accounting/account2/BTC"))
+        .and(header("X-Organization-Id", "org-good"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "currency": "BTC", "available": "0.0012", "totalBalance": "0.0012"
+        })))
+        .mount(&nh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/main/api/v2/accounting/account2/BTC"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "errors": [{ "message": "Invalid organization" }]
+        })))
+        .mount(&nh)
+        .await;
+    let api = start_full(false, None, None, &nh.uri(), false).await;
+
+    let (code, v) = api.get("/api/nicehash").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["connected"], false);
+    // Missing parts, bad JSON, nothing to check, and keys NiceHash refuses.
+    for body in [
+        json!({ "key": "k", "secret": "s" }),
+        json!({ "check": true }),
+        json!({ "key": "k", "secret": "s", "org_id": "org-bad" }),
+    ] {
+        let (code, v) = api.post("/api/nicehash", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let (code, _) = answer(api.req(reqwest::Method::POST, "/api/nicehash").body("{")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    let (code, v) = api
+        .post(
+            "/api/nicehash",
+            json!({ "key": "key-AAAA", "secret": "top-secret", "org_id": "org-good" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["connected"], true);
+    assert_eq!(v["source"], "gui");
+    assert_eq!(v["key_hint"], "…AAAA");
+    assert_eq!(v["org_id"], "org-good");
+    assert_eq!(v["last_check"]["balance"]["available"], 0.0012);
+    assert!(!v.to_string().contains("top-secret"));
+    // The dashboard carries the same status, still without the secret.
+    let (_, op) = api.get("/api/operator").await;
+    assert_eq!(op["nicehash"]["key_hint"], "…AAAA");
+    assert!(!op.to_string().contains("top-secret"));
+
+    let (code, v) = api.post("/api/nicehash", json!({ "check": true })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["last_check"]["error"].is_null());
+
+    let (code, v) = api.post("/api/nicehash", json!({ "clear": true })).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["connected"], false);
+    assert!(v["key_hint"].is_null());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

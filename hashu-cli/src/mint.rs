@@ -508,6 +508,18 @@ pub struct RunArgs {
     /// Seconds between MRR rental syncs.
     #[arg(long, default_value_t = 60)]
     pub mrr_refresh_secs: u64,
+    /// NiceHash API key, with `--nicehash-api-secret` and
+    /// `--nicehash-org-id`, for buying hashrate there. The operator GUI
+    /// or app can set (and clear) them instead; a saved choice wins.
+    #[arg(long, env = "NICEHASH_API_KEY", hide_env_values = true)]
+    pub nicehash_api_key: Option<String>,
+    #[arg(long, env = "NICEHASH_API_SECRET", hide_env_values = true)]
+    pub nicehash_api_secret: Option<String>,
+    #[arg(long, env = "NICEHASH_ORG_ID")]
+    pub nicehash_org_id: Option<String>,
+    /// NiceHash API base URL (for a test double).
+    #[arg(long, env = "NICEHASH_API_BASE", default_value = hashu_mint::nicehash::DEFAULT_BASE_URL)]
+    pub nicehash_api_base: String,
 }
 
 pub async fn run(cmd: MintCmd) -> Result<()> {
@@ -1004,6 +1016,56 @@ fn start_mrr_sync(args: &RunArgs, capacity: &Arc<CapacityBook>) -> Result<Arc<Mr
     )
 }
 
+/// The NiceHash API key: env unless the operator GUI saved a choice in
+/// `nicehash.json` (see [`crate::nicehash_settings`]).
+fn load_nicehash(args: &RunArgs) -> Result<crate::nicehash_settings::NiceHashSettings> {
+    crate::nicehash_settings::NiceHashSettings::load(
+        args.nicehash_api_base.clone(),
+        Some(args.data_dir.join("nicehash.json")),
+        nicehash_env(
+            args.nicehash_api_key.as_deref(),
+            args.nicehash_api_secret.as_deref(),
+            args.nicehash_org_id.as_deref(),
+        )?,
+    )
+}
+
+/// All three NiceHash settings or none: half a key is a mistake.
+fn nicehash_env(
+    key: Option<&str>,
+    secret: Option<&str>,
+    org_id: Option<&str>,
+) -> Result<Option<crate::nicehash_settings::NiceHashCredentials>> {
+    let blank = |v: Option<&str>| v.is_none_or(|v| v.trim().is_empty());
+    match (key, secret, org_id) {
+        (k, s, o) if blank(k) && blank(s) && blank(o) => Ok(None),
+        (Some(k), Some(s), Some(o)) if !blank(Some(k)) && !blank(Some(s)) && !blank(Some(o)) => {
+            Ok(crate::nicehash_settings::NiceHashCredentials::new(k, s, o))
+        }
+        _ => bail!(
+            "set all three of NICEHASH_API_KEY, NICEHASH_API_SECRET and NICEHASH_ORG_ID, or none"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod nicehash_env_tests {
+    use super::nicehash_env;
+
+    #[test]
+    fn all_three_or_none() {
+        assert!(nicehash_env(None, None, None).unwrap().is_none());
+        // Compose passes empty values for unset ones.
+        assert!(nicehash_env(Some(""), Some(" "), None).unwrap().is_none());
+        let c = nicehash_env(Some("k"), Some("s"), Some("o"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((c.key.as_str(), c.org_id.as_str()), ("k", "o"));
+        assert!(nicehash_env(Some("k"), Some("s"), None).is_err());
+        assert!(nicehash_env(Some("k"), Some(""), Some("o")).is_err());
+    }
+}
+
 /// List the mint's receipt key as a NUT-06 `nostr` contact, unless it is
 /// listed already.
 pub(crate) fn add_nostr_contact(
@@ -1115,6 +1177,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // Rented hashrate: what the mint can still sell (operator GUI / MRR).
     let capacity = Arc::new(CapacityBook::load(args.data_dir.join("capacity.json"))?);
     let mrr_sync = start_mrr_sync(&args, &capacity)?;
+    let nicehash = Arc::new(load_nicehash(&args)?);
     // Live operator settings. Rails price at the base rate and the
     // controlled pricer adds the markup, so the GUI can change it.
     let controls = Arc::new(MintControls::with_capacity(
@@ -1907,6 +1970,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             checkout: checkout.clone(),
             waitlist: waitlist.clone(),
             mrr: mrr_sync.clone(),
+            nicehash: nicehash.clone(),
             auth: Arc::new(auth),
             planner: planner.clone(),
             reliability: Some(reliability.clone()),
