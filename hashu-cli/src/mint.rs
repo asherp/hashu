@@ -167,6 +167,12 @@ pub struct RunArgs {
     /// `<mint url>/nostr/avatar.png`. Empty: no logo.
     #[arg(long, env = "HASHU_MINT_ICON_URL")]
     pub icon_url: Option<String>,
+    /// File holding this mine's Tor onion host name (`<key>.onion`), as
+    /// the deploy's `tor` service writes it. Its `http://` URL is listed
+    /// in the mine's info (NUT-06 `urls`) after `--mint-url`. Unset or no
+    /// file: no onion URL.
+    #[arg(long, env = "HASHU_ONION_HOSTNAME_FILE")]
+    pub onion_hostname_file: Option<PathBuf>,
     /// How to reach the operator (NUT-06 `contact`), comma separated
     /// `method:info` pairs, e.g. `email:ops@example.com,nostr:npub1...`.
     /// Shown on the landing page. Empty: no contact.
@@ -849,6 +855,34 @@ pub(crate) fn mint_icon_url(configured: Option<&str>, mint_url: Option<&str>) ->
     }
 }
 
+/// `http://<key>.onion` from the onion host name file, or `None` when
+/// there is no file or it holds anything but a v3 onion name (56 base32
+/// characters + `.onion`).
+pub(crate) fn onion_url(path: Option<&Path>) -> Option<String> {
+    let path = path?;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(file = %path.display(), "no onion host name file: no .onion URL");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(file = %path.display(), error = %e, "can't read onion host name file");
+            return None;
+        }
+    };
+    let host = raw.trim().to_ascii_lowercase();
+    let valid = host.strip_suffix(".onion").is_some_and(|key| {
+        key.len() == 56 && key.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    });
+    if !valid {
+        tracing::warn!(file = %path.display(), "onion host name file holds no v3 .onion name");
+        return None;
+    }
+    tracing::info!(url = %format!("http://{host}"), "serving over Tor");
+    Some(format!("http://{host}"))
+}
+
 /// cdk saves the mint info (NUT-06) in the database on first boot and
 /// serves that copy from then on, so a later `--mint-url`, a newly enabled
 /// payment rail or a new description would never show up in `/v1/info`.
@@ -1148,8 +1182,14 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     for c in contacts {
         builder = builder.with_contact_info(c);
     }
-    if let Some(url) = &args.mint_url {
-        builder = builder.with_urls(vec![url.clone()]);
+    let urls: Vec<String> = args
+        .mint_url
+        .iter()
+        .cloned()
+        .chain(onion_url(args.onion_hostname_file.as_deref()))
+        .collect();
+    if !urls.is_empty() {
+        builder = builder.with_urls(urls);
     }
     if let Some(icon) = mint_icon_url(args.icon_url.as_deref(), args.mint_url.as_deref()) {
         builder = builder.with_icon_url(icon);
@@ -2296,5 +2336,44 @@ mod icon_url_tests {
             Some("https://cdn.example/logo.png")
         );
         assert_eq!(mint_icon_url(Some(""), Some("https://mint.example")), None);
+    }
+}
+
+#[cfg(test)]
+mod onion_url_tests {
+    use super::onion_url;
+
+    const KEY: &str = "glimopxlcfcdzse4jmyi3fecr4xixl37tnaladxudeybcu2ctrbq24qd";
+
+    #[test]
+    fn reads_the_tor_hostname_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hostname");
+        std::fs::write(&file, format!("{}.onion\n", KEY.to_uppercase())).unwrap();
+        assert_eq!(
+            onion_url(Some(&file)).as_deref(),
+            Some(format!("http://{KEY}.onion").as_str())
+        );
+    }
+
+    #[test]
+    fn no_setting_no_file_or_junk_means_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(onion_url(None), None);
+        assert_eq!(onion_url(Some(&dir.path().join("missing"))), None);
+        // A directory can't be read as a file.
+        assert_eq!(onion_url(Some(dir.path())), None);
+        let file = dir.path().join("hostname");
+        for junk in [
+            "",
+            "mint.example.com",
+            "abc.onion",
+            &format!("{KEY}.onion.example"),
+            &format!("{}1.onion", &KEY[1..]),
+            &format!("http://{KEY}.onion"),
+        ] {
+            std::fs::write(&file, junk).unwrap();
+            assert_eq!(onion_url(Some(&file)), None, "{junk:?}");
+        }
     }
 }

@@ -50,7 +50,11 @@
 	}
 }
 
-{$HASHU_DOMAIN} {$HASHU_EXTRA_DOMAINS} {
+# http://:8080 is the same site for Tor: the `tor` service (compose
+# profile "tor") forwards http://<key>.onion here over the compose network.
+# Port 8080 is never published on the host. Onion hosts get the mine's
+# landing page at / and no operator GUI.
+{$HASHU_DOMAIN} {$HASHU_EXTRA_DOMAINS} http://:8080 {
 	import security_headers
 	encode gzip
 
@@ -59,7 +63,7 @@
 	# landing page at /; every other path behaves the same on all hosts.
 	@splash {
 		path /
-		not host {$HASHU_DOMAIN}
+		not host {$HASHU_DOMAIN} *.onion
 	}
 	handle @splash {
 		root * /srv/site
@@ -103,8 +107,12 @@
 	# the operator login (HASHU_OPERATOR_PASSWORD_HASH), rate limits wrong
 	# passwords and refuses cross-site POSTs; X-Forwarded-Prefix scopes its
 	# session cookie to /operator/.
+	# Not over Tor: every onion visitor shares one client address
+	# (the tor container), so its login lockout would lock them all out.
 	redir /operator /operator/
 	handle_path /operator/* {
+		@onion host *.onion
+		respond @onion 404
 		reverse_proxy hashu:3334 {
 			header_up X-Forwarded-Prefix /operator
 		}
