@@ -191,13 +191,14 @@ pub const TERMS: &[TermsQuestion] = &[
     },
     TermsQuestion {
         key: "hosting",
-        topic: "Hosting",
-        draft: "The operator hosts your mine at <name>.{{SUPPLIER_DOMAIN}}. You may self-host any time, keep the name, and export all your data.",
-        question: "Where would you run your mine?",
+        topic: "Network",
+        draft: "Hashu is open source, so anyone can run a mine on their own. Joining the mining network lists your mine in in-app discovery and search, whether it is hosted for you at <name>.{{SUPPLIER_DOMAIN}} or you run it yourself. You can export all your data any time.",
+        question: "How would you run your mine?",
         options: &[
-            ("hosted", "Hosted for me"),
-            ("self-name", "Self-hosted, keeping my hosted name"),
-            ("self-domain", "Self-hosted on my own domain"),
+            ("hosted", "Hosted for me, in the network"),
+            ("self-name", "Self-hosted in the network, keeping a hosted name"),
+            ("self-domain", "Self-hosted in the network, on my own domain"),
+            ("independent", "Self-hosted on my own, not listed"),
         ],
     },
     TermsQuestion {
