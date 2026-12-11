@@ -1,0 +1,16 @@
+{
+  "name": "hashu-loadtest",
+  "private": true,
+  "description": "Load and stress test for a local Hashu mine: stratum proxy, Cashu API and /v1/hashu endpoints.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test stats.test.mjs"
+  },
+  "dependencies": {
+    "@cashu/cashu-ts": "4.13.0",
+    "@noble/hashes": "2.4.0"
+  }
+}

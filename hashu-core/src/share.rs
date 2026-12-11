@@ -54,6 +54,11 @@ fn hash_pair(left: &Hash, right: &Hash) -> Hash {
 #[derive(Clone, Debug, Default)]
 pub struct MerkleTree {
     leaves: Vec<Hash>,
+    /// Roots of the perfect subtrees the leaves split into, largest first
+    /// (one per set bit of the leaf count), kept on every push so
+    /// [`Self::root`] folds O(log n) hashes instead of rehashing every
+    /// leaf (the share stream and shares route read it per page).
+    frontier: Vec<Hash>,
 }
 
 impl MerkleTree {
@@ -71,12 +76,21 @@ impl MerkleTree {
 
     /// Append a share. Returns the leaf index assigned.
     pub fn push(&mut self, leaf: &ShareLeaf) -> u64 {
-        self.leaves.push(leaf.leaf_hash());
-        (self.leaves.len() - 1) as u64
+        self.push_hash(leaf.leaf_hash())
     }
 
     /// Append a precomputed leaf hash (for re-import or testing).
     pub fn push_hash(&mut self, h: Hash) -> u64 {
+        // Merge equal-sized subtrees, as adding 1 carries through the
+        // count's trailing one bits.
+        let mut carry = h;
+        let mut n = self.leaves.len();
+        while n & 1 == 1 {
+            let left = self.frontier.pop().expect("one subtree per set bit");
+            carry = hash_pair(&left, &carry);
+            n >>= 1;
+        }
+        self.frontier.push(carry);
         self.leaves.push(h);
         (self.leaves.len() - 1) as u64
     }
@@ -87,10 +101,11 @@ impl MerkleTree {
 
     /// Root of the current tree, or `None` if empty.
     pub fn root(&self) -> Option<Hash> {
-        if self.leaves.is_empty() {
-            return None;
-        }
-        Some(merkle_tree_hash(&self.leaves))
+        // The tree splits at the largest power of two below its size, so
+        // the root is the subtrees folded from the right.
+        let mut subtrees = self.frontier.iter().rev();
+        let last = *subtrees.next()?;
+        Some(subtrees.fold(last, |right, left| hash_pair(left, &right)))
     }
 
     /// Inclusion proof for the leaf at `idx` against the current tree state.
@@ -196,6 +211,68 @@ pub fn verify_inclusion(leaf_hash: &Hash, proof: &InclusionProof, expected_root:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kept root matches the recursive definition at every size,
+    /// including each power of two and the sizes either side.
+    #[test]
+    fn kept_root_matches_full_rehash() {
+        let mut t = MerkleTree::new();
+        assert_eq!(t.root(), None);
+        for i in 0..300u32 {
+            let mut h = [0u8; 32];
+            h[..4].copy_from_slice(&i.to_be_bytes());
+            t.push_hash(h);
+            assert_eq!(
+                t.root(),
+                Some(merkle_tree_hash(&t.leaves)),
+                "size {}",
+                i + 1
+            );
+            assert_eq!(t.frontier.len(), t.len().count_ones() as usize);
+        }
+    }
+
+    /// Shared test vector with the hashu.me wallet
+    /// (`src/js/__tests__/share-proofs.test.ts`): three leaves of the
+    /// genesis block header. The wallet rebuilds the same root.
+    #[test]
+    fn wallet_test_vector() {
+        let header = hex::decode(
+            "0100000000000000000000000000000000000000000000000000000000000000\
+             000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa\
+             4b1e5e4a29ab5f49ffff001d1dac2b7c",
+        )
+        .unwrap();
+        let mut tree = MerkleTree::new();
+        for seq in 0..3 {
+            let leaf = ShareLeaf {
+                preimage: header.clone(),
+                target_bits: 0x1d00_ffff,
+                ntime: 1_231_006_505,
+                seq,
+            };
+            if seq == 0 {
+                assert_eq!(
+                    hex::encode(leaf.leaf_hash()),
+                    "8d501e7dfa444aa3e9cad6eeb888461ae3667024c317fdbf142b109328bd4d4e"
+                );
+            }
+            tree.push(&leaf);
+        }
+        assert_eq!(
+            hex::encode(tree.root().unwrap()),
+            "07003fa6155047e8d0b6122668a54804d13589bebb2db4040d1e73609760ffc1"
+        );
+    }
+
+    #[test]
+    fn precomputed_leaves_count() {
+        let mut t = MerkleTree::new();
+        assert_eq!(t.push_hash([1; 32]), 0);
+        assert_eq!(t.push_hash([2; 32]), 1);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.leaf_at(1), Some(&[2; 32]));
+    }
 
     fn mk_leaf(seq: u64) -> ShareLeaf {
         ShareLeaf {

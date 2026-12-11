@@ -252,7 +252,11 @@ impl Tenants {
     ) -> Result<SupplierSettings, String> {
         let new = new.validated()?;
         let t = self.get(name).await.map_err(|e| e.to_string())?;
-        let old = t.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let old = t
+            .settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let rail_changed = old.lnurl != new.lnurl || old.xpub != new.xpub;
         // The npub is in the mint's NUT-06 contact: rebuild to show it.
         let rebuild = rail_changed || old.npub != new.npub;
@@ -263,7 +267,9 @@ impl Tenants {
         }
         new.save(&self.cfg.dir.join(name))
             .map_err(|e| e.to_string())?;
-        *t.settings.write().unwrap_or_else(|e| e.into_inner()) = new.clone();
+        *t.settings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new.clone();
         if old.horizon_hours != new.horizon_hours {
             t.pricer.horizon_changed(hashu_mint::capacity::now_ms());
         }
@@ -303,14 +309,15 @@ impl Tenants {
                 .await
                 .with_context(|| format!("open {db_path:?}"))?,
         );
-        {
+        let melt_quotes = {
             use cdk::cdk_database::MintQuotesDatabase;
             let quotes = db
                 .get_melt_quotes()
                 .await
                 .map_err(|e| anyhow::anyhow!("read melt quotes: {e}"))?;
             reopen_pending_quotes_in(Some(name), &self.cfg.ledger, &quotes);
-        }
+            quotes
+        };
 
         let url = format!("https://{}", self.host_for(name));
         let mut builder = MintBuilder::new(db.clone())
@@ -329,7 +336,7 @@ impl Tenants {
         // receipt key, which signs its profile and record.
         let supplier_npub = settings
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .npub
             .clone();
         {
@@ -360,16 +367,18 @@ impl Tenants {
                 tih_unit(),
                 PaymentMethod::Custom(HASHRATE.into()),
                 MintMeltLimits::new(self.cfg.min_redeem_tih.max(1), self.cfg.max_tih),
-                Arc::new({
+                hashu_mint::detail::public({
                     let m = HashrateMelter::new(self.cfg.ledger.clone())
                         .with_supplier(name)
                         .with_min_tih(self.cfg.min_redeem_tih)
                         .with_max_tih(self.cfg.max_tih)
                         .with_encrypted_pools_only(self.cfg.encrypted_pools_only);
-                    match &self.cfg.rigs {
+                    let m = match &self.cfg.rigs {
                         Some(r) => m.with_rigs(r.clone()),
                         None => m,
-                    }
+                    };
+                    m.track_pending_quotes(&melt_quotes);
+                    m
                 }),
             )
             .await
@@ -381,7 +390,7 @@ impl Tenants {
                     tih_unit(),
                     PaymentMethod::Custom(EPOCH.into()),
                     MintMeltLimits::new(1, self.cfg.max_tih),
-                    Arc::new(EpochConverter::new(e.clone())),
+                    hashu_mint::detail::public(EpochConverter::new(e.clone())),
                 )
                 .await
                 .context("register epoch conversion")?;
@@ -389,7 +398,7 @@ impl Tenants {
         }
         let address = settings
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .lnurl
             .clone();
         let rail: Option<cdk::cdk_payment::DynMintPayment> = match &address {
@@ -427,7 +436,7 @@ impl Tenants {
         // On-chain: the supplier's own xpub, priced at their ask.
         let xpub = settings
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .xpub
             .clone();
         if let Some(xpub) = xpub {
@@ -443,7 +452,7 @@ impl Tenants {
                     tih_unit(),
                     PaymentMethod::Custom(hashu_mint::onchain::METHOD.into()),
                     MintMeltLimits::new(MIN_PURCHASE_TIH, self.cfg.max_tih),
-                    Arc::new(rail),
+                    hashu_mint::detail::public(rail),
                 )
                 .await
                 .context("register on-chain rail")?;
@@ -473,19 +482,13 @@ impl Tenants {
         );
         crate::mint::refresh_stored_mint_info(&mint, info).await?;
         mint.start().await.context("start mint")?;
-        let mut tasks = vec![tokio::spawn(hashu_mint::melt::run_melt_finalizer(
-            mint.clone(),
-            Some(name.to_string()),
-            self.cfg.ledger.clone(),
-            crate::mint::MELT_FINALIZE_EVERY,
-        ))];
-        tasks.push(tokio::spawn(refresh_owed(
+        let mut tasks = vec![tokio::spawn(refresh_owed(
             mint.clone(),
             self.cfg.ledger.clone(),
             name.to_string(),
             pricer.clone(),
             epochs.clone(),
-        )));
+        ))];
         let planner = match (&epochs, &self.cfg.epochs) {
             (Some(e), Some(clock)) => {
                 let (p, t) =
@@ -498,6 +501,7 @@ impl Tenants {
         let mut app = cdk_axum::create_mint_router(mint.clone(), methods)
             .await
             .context("build mint HTTP router")?
+            .layer(axum::middleware::from_fn(crate::refusals::restore))
             .merge(supplier_router(SupplierCtx {
                 name: name.to_string(),
                 tenants: self.me.clone(),
@@ -660,7 +664,10 @@ impl Tenants {
             return Err((StatusCode::CONFLICT, RegisterError::Taken.to_string()));
         }
         {
-            let mut joins = self.joins.lock().unwrap_or_else(|e| e.into_inner());
+            let mut joins = self
+                .joins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let hour_ago = Instant::now() - Duration::from_secs(3600);
             while joins.front().is_some_and(|t| *t < hour_ago) {
                 joins.pop_front();
@@ -788,7 +795,11 @@ async fn supplier_status(State(ctx): State<SupplierCtx>) -> Response {
         Ok(t) => t,
         Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     };
-    let s = t.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let s = t
+        .settings
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let cap = t.pricer.capacity();
     Json(json!({
         "name": ctx.name,
@@ -829,7 +840,13 @@ async fn get_settings(State(ctx): State<SupplierCtx>, headers: HeaderMap) -> Res
         return (StatusCode::UNAUTHORIZED, "wrong dashboard key").into_response();
     }
     match tenants.get(&ctx.name).await {
-        Ok(t) => Json(t.settings.read().unwrap_or_else(|e| e.into_inner()).clone()).into_response(),
+        Ok(t) => Json(
+            t.settings
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .into_response(),
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     }
 }
@@ -1335,6 +1352,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restock_plan_and_sign_up_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tenants_on(dir.path(), 1.0, true, None);
+        let app = app(&t);
+        let alice = "alice.mint.example.com";
+        let op = "mint.example.com";
+
+        // Restock needs the key; without a price set there's nothing to sell.
+        let (s, _) = send(&app, "POST", alice, "/api/restock", Some("nope"), None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, body) = send(&app, "POST", alice, "/api/restock", Some("k3y"), None).await;
+        assert!(
+            s == StatusCode::OK || s == StatusCode::SERVICE_UNAVAILABLE,
+            "{s}: {body}"
+        );
+        // No epochs: no planner.
+        let (s, body) = send(&app, "GET", alice, "/api/plan", None, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("HASHU_EPOCHS"));
+        let plan = json!({"epochs": {"11": 5.0}});
+        let (s, _) = send(&app, "POST", alice, "/api/plan", Some("k3y"), Some(plan)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // Bad settings are refused.
+        let bad = json!({"ask_sats_per_eih": 0, "horizon_hours": 0});
+        let (s, _) = send(&app, "POST", alice, "/api/settings", Some("k3y"), Some(bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(&app, "GET", alice, "/api/settings", Some("nope"), None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        // A browser's preflight is answered without the key.
+        let (s, _) = send(&app, "OPTIONS", alice, "/api/settings", None, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // Sign-up: every field it needs, a free name, and not too many.
+        let join = |v: serde_json::Value| send(&app, "POST", op, "/api/join", None, Some(v));
+        let (s, body) =
+            join(json!({"name": "carol", "ask_sats_per_eih": 600, "horizon_hours": 24})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Lightning address"));
+        let (s, body) = join(
+            json!({"name": "carol", "lightning_address": "x@wallet.example", "horizon_hours": 24}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        let (s, _) = join(json!({"name": "Not A Name!", "lightning_address": "x@wallet.example", "ask_sats_per_eih": 600, "horizon_hours": 24})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = join(json!({"name": "alice", "lightning_address": "x@wallet.example", "ask_sats_per_eih": 600, "horizon_hours": 24})).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        // A wallet without LUD-21 can't take payments here.
+        let (s, body) = join(json!({"name": "dave", "lightning_address": "x@other.example", "ask_sats_per_eih": 600, "horizon_hours": 24})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        let mut last = StatusCode::OK;
+        for i in 0..JOINS_PER_HOUR + 1 {
+            last = join(json!({"name": format!("eve{i}"), "lightning_address": "x@wallet.example", "ask_sats_per_eih": 600, "horizon_hours": 24})).await.0;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn join_on_the_supplier_domain() {
         let dir = tempfile::tempdir().unwrap();
         let t = tenants_on(dir.path(), 0.0, false, Some("example.com"));
@@ -1536,7 +1611,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|m| m["method"] == "onchain")
+                .any(|m| m["method"] == hashu_mint::onchain::METHOD)
         };
         assert!(has("4") && !has("5"), "{info}");
         t.stop_all().await;
@@ -1597,6 +1672,112 @@ mod tests {
         )
         .await;
         assert_ne!(s, StatusCode::OK, "{body}");
+        t.stop_all().await;
+    }
+
+    /// A supplier router outliving the operator's tenants (during a
+    /// shutdown) answers 503, not a panic.
+    #[tokio::test]
+    async fn supplier_routes_without_tenants_are_unavailable() {
+        let app = supplier_router(SupplierCtx {
+            name: "alice".into(),
+            tenants: std::sync::Weak::new(),
+        });
+        let settings = serde_json::to_value(SupplierSettings::default()).unwrap();
+        for (method, path, body) in [
+            ("GET", "/api/supplier", None),
+            ("GET", "/api/settings", None),
+            ("POST", "/api/settings", Some(settings)),
+            ("POST", "/api/restock", None),
+            ("GET", "/api/plan", None),
+            (
+                "POST",
+                "/api/plan",
+                Some(serde_json::json!({ "epochs": {} })),
+            ),
+        ] {
+            let (s, _) = send(&app, method, "alice.mint.example.com", path, None, body).await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        }
+    }
+
+    /// Each supplier's dashboard key opens only its own mine: another
+    /// supplier's key, a rig secret, or a key that isn't text is refused on
+    /// every route that changes anything, and a refused Lightning address
+    /// leaves the saved settings as they were.
+    #[tokio::test]
+    async fn one_suppliers_key_never_opens_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tenants_with(dir.path(), 1.0, true);
+        t.registry
+            .register(
+                "bob",
+                &secret_hash("b0b-rig"),
+                Some(&secret_hash("b0b-key")),
+            )
+            .unwrap();
+        let app = app(&t);
+        let (alice, bob) = ("alice.mint.example.com", "bob.mint.example.com");
+        let set = json!({"ask_sats_per_eih": 700, "horizon_hours": 2});
+        let plan = json!({"epochs": {"11": 5.0}});
+        for (host, wrong) in [
+            (alice, "b0b-key"),
+            (alice, "s3cret"),
+            (bob, "k3y"),
+            (bob, "b0b-rig"),
+            (bob, ""),
+        ] {
+            for (method, path, body) in [
+                ("GET", "/api/settings", None),
+                ("POST", "/api/settings", Some(set.clone())),
+                ("POST", "/api/restock", None),
+                ("POST", "/api/plan", Some(plan.clone())),
+            ] {
+                let (s, body) = send(&app, method, host, path, Some(wrong), body).await;
+                assert_eq!(
+                    s,
+                    StatusCode::UNAUTHORIZED,
+                    "{host} {method} {path}: {body}"
+                );
+            }
+        }
+        // A key header that isn't valid text is no key at all.
+        let req = Request::builder()
+            .uri("/api/settings")
+            .header(header::HOST, alice)
+            .header(
+                KEY_HEADER,
+                header::HeaderValue::from_bytes(b"k3y\xff").unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // Nobody's key works for a name that isn't registered.
+        assert!(!t.registry.check_key("mallory", Some("k3y")));
+        assert!(!t.registry.check_key("alice", None));
+
+        // Alice's own key works; her settings were never touched above.
+        let (s, body) = send(&app, "GET", alice, "/api/settings", Some("k3y"), None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let before: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_ne!(before["ask_sats_per_eih"], 700);
+        // A new payout address must pass the probe first; a refused one
+        // changes nothing.
+        let moved = json!({"ask_sats_per_eih": 700, "horizon_hours": 2, "lightning_address": "thief@elsewhere.example"});
+        let (s, body) = send(
+            &app,
+            "POST",
+            alice,
+            "/api/settings",
+            Some("k3y"),
+            Some(moved),
+        )
+        .await;
+        assert_eq!((s, body.as_str()), (StatusCode::BAD_REQUEST, "no LUD-21"));
+        let (_, body) = send(&app, "GET", alice, "/api/settings", Some("k3y"), None).await;
+        let after: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(before, after);
         t.stop_all().await;
     }
 }

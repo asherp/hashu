@@ -14,11 +14,21 @@
 //!
 //! - `GET  /checkout/`: the page.
 //! - `GET  /checkout/api/info`: price, rails, limits, whether issuance is on.
+//! - `GET  /v1/hashu/hashprice`: what the mine sells hashes for, per epoch
+//!   it sells (the current one and each future one its horizon reaches).
 //! - `POST /checkout/api/buy` `{ amount_tih, method }`: a quote to pay.
 //! - `GET  /checkout/api/buy/{id}`: quote state; once paid, the token.
 //! - `POST /checkout/api/redeem` `{ token, pool_url, worker_name, outputs?,
 //!   stop_hash? }`.
 //! - `GET  /checkout/api/redemption/{id}`: progress and delivered work.
+//! - `GET  /checkout/api/redemption/{id}/shares?from=n&limit=m`: the shares
+//!   mined for it so far (block headers, from the share audit tree) and the
+//!   tree's root, so the redeeming wallet can keep and check its own copy.
+//! - `GET  /checkout/api/redemption/{id}/shares/rejected?from=n&limit=m`:
+//!   shares the pool refused for it, with the pool's reason (never
+//!   credited).
+//! - `GET  /checkout/api/redemption/{id}/shares/ws?from=n&rejected_from=m`:
+//!   both pushed over a WebSocket as they happen ([`crate::share_stream`]).
 //! - `POST /api/redeem` `{ pool_url, worker_name, amount_tih? }`: the same
 //!   redemption paid over HTTP 402 (Cashu NUT-24): no `X-Cashu` header
 //!   gets a `402` with a payment request, a `cashuB` TiH token in
@@ -50,7 +60,7 @@ use cdk::amount::SplitTarget;
 use cdk::mint_url::MintUrl;
 use cdk::nuts::nut00::KnownMethod;
 use cdk::nuts::{CurrencyUnit, MintQuoteState, PaymentMethod, State as ProofSpentState, Token};
-use cdk::wallet::{KeysetFilter, Wallet};
+use cdk::wallet::Wallet;
 use cdk::Amount;
 use hashu_core::availability::RigsDown;
 use hashu_core::redemption::{Pauser, RedemptionId, RedemptionLedger, HASHES_PER_TIH};
@@ -58,6 +68,7 @@ use hashu_mint::capacity::{LiveView, MIN_PURCHASE_TIH};
 use hashu_mint::melt::{redemption_id_for, METHOD as HASHRATE};
 use hashu_mint::onchain::{OnchainPayments, METHOD as ONCHAIN};
 use hashu_mint::tether::{METHOD as USDT, USDC_METHOD as USDC};
+use hashu_proxy::audit::ShareAudit;
 use hashu_proxy::meter::HashrateMeter;
 use hashu_proxy::router::upstream_for_pool_url;
 use serde_json::{json, Value};
@@ -162,14 +173,36 @@ async fn mint_in_process(
     )?)
 }
 
+/// Every TiH keyset the mint has published, active or not, so a token from
+/// before a rotation still resolves.
+pub(crate) async fn all_keysets(wallet: &Wallet) -> Result<Vec<cdk::nuts::KeySetInfo>, cdk::Error> {
+    Ok(wallet
+        .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
+        .await?
+        .into_iter()
+        .map(|k| cdk::nuts::KeySetInfo {
+            id: k.id,
+            unit: k.unit,
+            active: k.active.unwrap_or(false),
+            input_fee_ppk: k.input_fee_ppk,
+            final_expiry: k.final_expiry,
+        })
+        .collect())
+}
+
 /// Whether a quote is paid, asked of the mint directly.
 async fn quote_paid(s: &CheckoutState, quote_id: &str) -> anyhow::Result<bool> {
     let id = cdk::mint::QuoteId::from_str(quote_id)?;
     let q = s.mint.check_mint_quote(&id).await?;
     let state = match q {
         cdk::mint::MintQuoteResponse::Bolt11(r) => r.state,
-        cdk::mint::MintQuoteResponse::Bolt12(_) => return Ok(false),
-        cdk::mint::MintQuoteResponse::Custom { response, .. } => response.state,
+        cdk::mint::MintQuoteResponse::Bolt12(_) | cdk::mint::MintQuoteResponse::Onchain(_) => {
+            return Ok(false)
+        }
+        // Custom quotes report what was paid, not a state (cdk 0.18).
+        cdk::mint::MintQuoteResponse::Custom { response, .. } => {
+            return Ok(response.amount_paid > Amount::ZERO)
+        }
     };
     Ok(matches!(
         state,
@@ -183,7 +216,7 @@ async fn quote_paid(s: &CheckoutState, quote_id: &str) -> anyhow::Result<bool> {
 /// posts the `(method, request)` tuple as a JSON array, which the mint
 /// rejects. For those, ask the mint in-process and record the quote in the
 /// wallet's store so `wallet.mint` can redeem it as usual.
-async fn new_quote(
+pub(crate) async fn new_quote(
     s: &CheckoutState,
     wallet: &Wallet,
     method: &str,
@@ -204,9 +237,9 @@ async fn new_quote(
     let resp = s
         .mint
         .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-            method: method.to_string(),
+            method: PaymentMethod::Custom(method.to_string()),
             request: cdk::nuts::MintQuoteCustomRequest {
-                amount: Amount::from(amount_tih),
+                amount: Some(Amount::from(amount_tih)),
                 unit: unit.clone(),
                 description: None,
                 pubkey: None,
@@ -299,6 +332,19 @@ pub struct CheckoutState {
     pub epochs: Option<Arc<hashu_mint::epoch::Epochs>>,
     /// Redemption payment requests (NUT-18) waiting for TiH.
     pub(crate) redeem_requests: crate::redeem_request::RequestBook,
+    /// Open purchases paid in sats (see [`crate::sat_buy`]).
+    pub(crate) sat_quotes: crate::sat_buy::QuoteBook,
+    /// Every redemption's share tree, served to its wallet. Unset: the
+    /// shares route answers 404.
+    pub audit: Option<Arc<ShareAudit>>,
+    /// Open share streams (see [`crate::share_stream`]), capped.
+    pub(crate) share_streams: Arc<tokio::sync::Semaphore>,
+    /// The mine's wallets at the sat mints the operator trusts (see
+    /// [`crate::sat_mints`]). Unset: payment requests are TiH only.
+    pub sat_inbox: Option<Arc<crate::sat_mints::SatInbox>>,
+    /// The ehash the mine took for TiH from the pools the operator trusts
+    /// (see [`crate::ehash_swap`]). Unset: no ehash swaps.
+    pub ehash_inbox: Option<Arc<crate::ehash_swap::EhashInbox>>,
     checkouts: Mutex<HashMap<String, Arc<Mutex<Checkout>>>>,
 }
 
@@ -340,8 +386,25 @@ impl CheckoutState {
             onchain: None,
             epochs: None,
             redeem_requests: Default::default(),
+            sat_quotes: Default::default(),
+            audit: None,
+            share_streams: Arc::new(tokio::sync::Semaphore::new(
+                crate::share_stream::MAX_SHARE_STREAMS,
+            )),
+            sat_inbox: None,
+            ehash_inbox: None,
             checkouts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Take sats from the mints the operator trusts, through `inbox`.
+    pub fn with_ehash_inbox(mut self, inbox: Arc<crate::ehash_swap::EhashInbox>) -> Self {
+        self.ehash_inbox = Some(inbox);
+        self
+    }
+    pub fn with_sat_inbox(mut self, inbox: Arc<crate::sat_mints::SatInbox>) -> Self {
+        self.sat_inbox = Some(inbox);
+        self
     }
 
     pub fn with_app_url(mut self, app_url: Option<String>) -> Self {
@@ -370,6 +433,11 @@ impl CheckoutState {
 
     pub fn with_onchain(mut self, onchain: Option<OnchainPayments>) -> Self {
         self.onchain = onchain;
+        self
+    }
+
+    pub fn with_audit(mut self, audit: Arc<ShareAudit>) -> Self {
+        self.audit = Some(audit);
         self
     }
 
@@ -418,6 +486,10 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
             "/checkout/api/info",
             get(info).layer(from_fn(allow_any_origin)),
         )
+        .route(
+            "/v1/hashu/hashprice",
+            get(hashprice).layer(from_fn(allow_any_origin)),
+        )
         .route("/checkout/api/buy", post(buy))
         .route("/checkout/api/buy/{id}", get(buy_status))
         .route("/checkout/api/token", post(check_token))
@@ -425,6 +497,18 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
         .route(
             "/checkout/api/redemption/{id}",
             get(redemption).layer(from_fn(allow_any_origin)),
+        )
+        .route(
+            "/checkout/api/redemption/{id}/shares",
+            get(shares).layer(from_fn(allow_any_origin)),
+        )
+        .route(
+            "/checkout/api/redemption/{id}/shares/rejected",
+            get(rejected_shares).layer(from_fn(allow_any_origin)),
+        )
+        .route(
+            "/checkout/api/redemption/{id}/shares/ws",
+            get(crate::share_stream::shares_ws),
         )
         .route(
             "/checkout/api/redemption/{id}/{action}",
@@ -440,6 +524,8 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
         )
         .route("/api/redeem", post(paid_redeem))
         .merge(crate::redeem_request::routes())
+        .merge(crate::ehash_swap::routes())
+        .merge(crate::sat_buy::routes())
         .route("/checkout/order/{id}", get(page))
         .route("/checkout/api/order/{id}", get(order))
         .route("/checkout/api/order/{id}/stop", post(stop_order))
@@ -489,7 +575,7 @@ static POOL_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8
 /// carries `warning` for a plain `stratum+tcp://` pool and `refused` when
 /// this mint takes only encrypted pools (`HASHU_ENCRYPTED_POOLS_ONLY`).
 async fn pool_check(State(s): State<Arc<CheckoutState>>, Json(v): Json<Value>) -> Response {
-    use hashu_proxy::pool_check::{check_pool, transport_of};
+    use hashu_proxy::pool_check::{check_pool_reach, transport_of};
     let field = |k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
     let pool_url = field("pool_url");
     let worker = field("worker_name");
@@ -514,7 +600,15 @@ async fn pool_check(State(s): State<Arc<CheckoutState>>, Json(v): Json<Value>) -
             "too many pool checks right now; try again in a few seconds",
         );
     };
-    let check = check_pool(&pool_url, &worker, password.as_deref()).await;
+    // Dial only public addresses, and the one checked above resolves to
+    // again at dial time: a DNS answer that changed since is refused.
+    let check = check_pool_reach(
+        &pool_url,
+        &worker,
+        password.as_deref(),
+        hashu_proxy::upstream::Reach::PublicOnly,
+    )
+    .await;
     tracing::info!(pool_url = %pool_url, ok = check.ok, transport = ?check.transport, error = ?check.error, "pool check");
     let mut out = serde_json::to_value(&check).unwrap_or_default();
     let refused = s.encrypted_pools_only && !check.encrypted;
@@ -551,39 +645,7 @@ async fn public_pool_host(pool_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Not loopback, private, link-local, shared (CGNAT), multicast,
-/// documentation or unspecified.
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)
-                || (o[0] == 198 && (o[1] & 0xfe) == 18)
-                || o[0] >= 240)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] == 0x2001 && s[1] == 0x0db8))
-        }
-    }
-}
+use hashu_proxy::upstream::is_public_ip;
 
 pub(crate) fn err(code: StatusCode, msg: impl ToString) -> Response {
     (code, Json(json!({ "error": msg.to_string() }))).into_response()
@@ -639,7 +701,7 @@ pub(crate) fn qr_svg(data: &str) -> Option<String> {
 /// One proof per set bit of the amount. The cdk wallet's default split
 /// keeps several proofs of each size for making change, which only makes
 /// a token we hand over longer (and its QR code harder to scan).
-fn fewest_proofs(amount_tih: u64) -> SplitTarget {
+pub(crate) fn fewest_proofs(amount_tih: u64) -> SplitTarget {
     SplitTarget::Values(
         (0..64)
             .filter(|b| amount_tih >> b & 1 == 1)
@@ -668,6 +730,57 @@ fn method_of(name: &str) -> PaymentMethod {
         "bolt11" => PaymentMethod::Known(KnownMethod::Bolt11),
         other => PaymentMethod::Custom(other.to_string()),
     }
+}
+
+/// `GET /v1/hashu/hashprice`: the rate the mine sells hashes at, per epoch
+/// it sells. Each row is what a purchase of that epoch's hashes is billed
+/// now: future-epoch quotes go through the same pricer as current ones,
+/// only checked against that epoch's capacity instead of the live stock,
+/// so every epoch shows the same rate today. Without epochs there is one
+/// row, `epoch: null`, for the mine's undated vouchers. Prices are per PiH
+/// (2^50 hashes = 1,024 TiH); null where that rail is off.
+async fn hashprice(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
+    let msat = s.sats.as_deref().and_then(crate::operator::msat_per_pih);
+    let usdt = s.usdt.as_deref().and_then(crate::operator::usdt_per_pih);
+    let row = |epoch: Option<u64>, current: bool| {
+        json!({
+            "epoch": epoch,
+            "current": current,
+            "msat_per_pih": msat,
+            "usdt_per_pih": usdt,
+            "sats_per_th_day": msat.map(|m| hashu_core::denom::sats_per_th_day(m as f64)),
+        })
+    };
+    let now_s = now_ms() / 1000;
+    let clocked = s.epochs.as_deref().and_then(|e| Some((e, e.clock()?)));
+    let rates: Vec<Value> = match (&s.epochs, clocked) {
+        (None, _) => vec![row(None, true)],
+        // Epochs on, chain not read yet: no epoch to price.
+        (Some(_), None) => Vec::new(),
+        (Some(_), Some((e, clock))) => {
+            let current = clock.current();
+            let plan = e.plan().unwrap_or_default();
+            (current..=e.last_epoch().unwrap_or(current))
+                .map(|n| {
+                    let mut r = row(Some(n), n == current);
+                    let at = |epoch| now_s + (clock.hours_until(epoch) * 3600.0) as u64;
+                    r["starts_at"] = json!(at(n));
+                    r["ends_at"] = json!(at(n + 1));
+                    r["free_tih"] = json!(plan
+                        .iter()
+                        .find(|p| p.epoch == n)
+                        .map(|p| p.free_tih.floor() as u64));
+                    r
+                })
+                .collect()
+        }
+    };
+    Json(json!({
+        "unit": "tih",
+        "tih_per_pih": hashu_core::denom::TIH_PER_PIH,
+        "issuance_paused": s.controls.issuance_paused(),
+        "rates": rates,
+    }))
 }
 
 async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
@@ -703,6 +816,23 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         "sats_per_th_day": s.sats.as_deref().and_then(crate::operator::msat_per_pih).map(|m| hashu_core::denom::sats_per_th_day(m as f64)),
         "tih_per_pih": hashu_core::denom::TIH_PER_PIH,
         "tih_per_thh": hashu_core::denom::TIH_PER_THH,
+        // Sat mints whose ecash pays a redemption request (operator's
+        // choice); empty: TiH only.
+        "sat_mints": if s.sat_inbox.is_some() && s.methods.iter().any(|m| m == "bolt11") {
+            s.controls.trusted_sat_mints()
+        } else {
+            Vec::new()
+        },
+        // True when the mine holds sats it takes and melts them in
+        // batches: a sat purchase then costs the invoice's sats, no fee.
+        "sats_held": s.controls.sat_melt_at_sats().is_some(),
+        // Ehash pools whose ehash this mine swaps for TiH at
+        // POST /checkout/api/ehash/swap (operator's choice); empty: none.
+        "ehash_mints": if s.ehash_inbox.is_some() {
+            s.controls.trusted_ehash_mints()
+        } else {
+            Vec::new()
+        },
         "min_redeem_tih": s.min_redeem_tih,
         // Backup pools a redemption may list after its own (melt request
         // field `fallback_pools`).
@@ -1416,8 +1546,7 @@ pub(crate) async fn inspect_token(wallet: &Wallet, raw: &str) -> Result<CheckedT
     // The token names the mint's public URL; resolve its proofs against our
     // keysets over loopback. Every keyset, not just the active ones, so a
     // token from before a rotation works.
-    let keysets = wallet
-        .get_mint_keysets(KeysetFilter::All)
+    let keysets = all_keysets(wallet)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
     let Ok(proofs) = token.proofs(&keysets) else {
@@ -1554,31 +1683,46 @@ pub(crate) async fn operator_mint_proofs(
         s.controls.set_issuance_paused(true);
     }
     let (quote_id, _) = quote.map_err(|e| bad_gw(format!("mint refused the quote: {e}")))?;
+    let (proofs, payment_id) = mint_marked_paid(
+        s,
+        mint,
+        &wallet,
+        &method,
+        &quote_id,
+        amount_tih,
+        "operator-test-",
+    )
+    .await?;
+    tracing::warn!(
+        amount_tih,
+        quote = %quote_id,
+        %payment_id,
+        "operator minted test TiH without payment"
+    );
+    Ok((proofs, quote_id))
+}
 
-    let lookup = mint
-        .mint_quotes()
-        .await
-        .map_err(|e| bad_gw(e.to_string()))?
-        .into_iter()
-        .find(|q| q.id.to_string() == quote_id)
-        .map(|q| q.request_lookup_id)
-        .ok_or_else(|| bad_gw("quote not found in the mint".into()))?;
-    let payment_id = format!("operator-test-{}", hex::encode(rand::random::<[u8; 8]>()));
-    mint.pay_mint_quote_for_request_id(cdk::cdk_payment::WaitPaymentResponse {
-        payment_identifier: lookup,
-        payment_amount: cdk::Amount::new(amount_tih, hashu_mint::payment::tih_unit()),
-        payment_id: payment_id.clone(),
-    })
-    .await
-    .map_err(|e| bad_gw(format!("marking the quote paid failed: {e}")))?;
-
+/// Mark `quote_id` (made by `wallet` over `method`) paid from inside the
+/// mint with a payment id starting `payment_prefix`, and mint its
+/// `amount_tih` TiH. The proofs and the payment id.
+pub(crate) async fn mint_marked_paid(
+    s: &CheckoutState,
+    mint: &cdk::mint::Mint,
+    wallet: &Wallet,
+    method: &str,
+    quote_id: &str,
+    amount_tih: u64,
+    payment_prefix: &str,
+) -> Result<(cdk::nuts::Proofs, String), (StatusCode, String)> {
+    let bad_gw = |e: String| (StatusCode::BAD_GATEWAY, e);
+    let payment_id = mark_paid(mint, quote_id, amount_tih, payment_prefix).await?;
     let proofs = if method == "bolt11" {
         wallet
-            .mint(&quote_id, fewest_proofs(amount_tih), None)
+            .mint(quote_id, fewest_proofs(amount_tih), None)
             .await
             .map_err(|e| e.to_string())
     } else {
-        mint_in_process(s, &quote_id, amount_tih)
+        mint_in_process(s, quote_id, amount_tih)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1589,11 +1733,123 @@ pub(crate) async fn operator_mint_proofs(
             "minted {minted} TiH, expected {amount_tih}"
         )));
     }
+    Ok((proofs, payment_id))
+}
+
+/// Mark mint quote `quote_id` paid from inside the mint, with a payment id
+/// of `prefix` and random hex (`operator-test-` for an operator test
+/// payment). The payment id.
+async fn mark_paid(
+    mint: &cdk::mint::Mint,
+    quote_id: &str,
+    amount_tih: u64,
+    prefix: &str,
+) -> Result<String, (StatusCode, String)> {
+    let bad_gw = |e: String| (StatusCode::BAD_GATEWAY, e);
+    let lookup = mint
+        .mint_quotes()
+        .await
+        .map_err(|e| bad_gw(e.to_string()))?
+        .into_iter()
+        .find(|q| q.id.to_string() == quote_id)
+        .map(|q| q.request_lookup_id)
+        .ok_or_else(|| bad_gw("quote not found in the mint".into()))?;
+    let payment_id = format!("{prefix}{}", hex::encode(rand::random::<[u8; 8]>()));
+    mint.pay_mint_quote_for_request_id(cdk::cdk_payment::WaitPaymentResponse {
+        payment_identifier: lookup,
+        payment_amount: cdk::Amount::new(amount_tih, hashu_mint::payment::tih_unit()),
+        payment_id: payment_id.clone(),
+    })
+    .await
+    .map_err(|e| bad_gw(format!("marking the quote paid failed: {e}")))?;
+
+    Ok(payment_id)
+}
+
+/// Like [`operator_mint_proofs`], dated to future epoch `epoch` (#126):
+/// checked against that epoch's capacity instead of the live stock,
+/// reserved there like a future-epoch purchase (so it is owed in that
+/// epoch, not now) and signed with the epoch's key. The proofs carry that
+/// epoch's keyset: wallets can't spend them until it starts, except in a
+/// swap that stays inside the epoch (Hashu's wallet).
+pub(crate) async fn operator_mint_future_proofs(
+    s: &CheckoutState,
+    mint: &cdk::mint::Mint,
+    epochs: &hashu_mint::epoch::Epochs,
+    epoch: u64,
+    amount_tih: u64,
+) -> Result<(cdk::nuts::Proofs, String), (StatusCode, String)> {
+    use cdk::nuts::PreMintSecrets;
+    let bad_gw = |e: String| (StatusCode::BAD_GATEWAY, e);
+    let Some(method) = s.methods.first().cloned() else {
+        return Err((
+            StatusCode::CONFLICT,
+            "no payment rail is enabled, so there is no quote to mark paid".into(),
+        ));
+    };
+    epochs
+        .reserve_check(epoch, amount_tih)
+        .map_err(|e| (StatusCode::CONFLICT, e))?;
+    let keyset = epochs.keys_for(epoch).ok_or((
+        StatusCode::CONFLICT,
+        "epochs are not anchored yet".to_string(),
+    ))?;
+    let paused = s.controls.issuance_paused();
+    if paused {
+        s.controls.set_issuance_paused(false);
+    }
+    let quote = crate::epochs::new_future_quote(
+        mint,
+        &method,
+        json!({ "amount": amount_tih, "unit": "tih" }),
+    )
+    .await;
+    if paused {
+        s.controls.set_issuance_paused(true);
+    }
+    let (quote_id, expiry, _) =
+        quote.map_err(|e| bad_gw(format!("mint refused the quote: {e}")))?;
+    let purchase = epochs
+        .reserve_purchase(&quote_id, epoch, amount_tih, expiry)
+        .map_err(|e| (StatusCode::CONFLICT, e))?;
+    let issued = async {
+        let payment_id = mark_paid(mint, &quote_id, amount_tih, "operator-test-").await?;
+        let amounts: Vec<u64> = keyset.keys.iter().map(|(a, _)| u64::from(*a)).collect();
+        let premint = PreMintSecrets::random(
+            keyset.id,
+            Amount::from(amount_tih),
+            &fewest_proofs(amount_tih),
+            &(0u64, amounts).into(),
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let sigs = crate::epochs::issue_purchase(
+            epochs,
+            mint,
+            &quote_id,
+            &purchase,
+            &premint.blinded_messages(),
+        )
+        .await?;
+        let proofs =
+            cdk::dhke::construct_proofs(sigs, premint.rs(), premint.secrets(), &keyset.keys)
+                .map_err(|e| bad_gw(format!("minting failed: {e}")))?;
+        Ok::<_, (StatusCode, String)>((proofs, payment_id))
+    }
+    .await;
+    let (proofs, payment_id) = match issued {
+        Ok(v) => v,
+        Err(e) => {
+            // Nothing was handed out: free the epoch's room again.
+            epochs.drop_purchase(&quote_id);
+            return Err(e);
+        }
+    };
     tracing::warn!(
         amount_tih,
+        epoch,
         quote = %quote_id,
         %payment_id,
-        "operator minted test TiH without payment"
+        "operator minted future-epoch TiH without payment"
     );
     Ok((proofs, quote_id))
 }
@@ -1606,6 +1862,140 @@ async fn redemption(State(s): State<Arc<CheckoutState>>, Path(id): Path<String>)
         Some(v) => ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
         None => err(StatusCode::NOT_FOUND, "unknown redemption"),
     }
+}
+
+/// Most shares one `shares` call returns.
+pub const SHARES_PAGE_MAX: usize = 1000;
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct SharesQuery {
+    /// First share (by `seq`) to return.
+    pub from: u64,
+    /// At most this many; 0 or above [`SHARES_PAGE_MAX`] means the max.
+    pub limit: usize,
+}
+
+/// `GET /checkout/api/redemption/{id}/shares?from=n&limit=m`: the shares
+/// credited to a redemption from `from` on, in credit order, with the root
+/// and leaf count of its whole share tree at the same moment.
+///
+/// Each share is the 80-byte block header the rig hashed, the compact
+/// share target it was credited against, its ntime and seq: the leaf
+/// fields of [`hashu_core::share::ShareLeaf`]. Nothing names a pool or
+/// worker (the progress route already shows those to whoever has the id).
+/// A wallet that pages to `leaf_count` can rebuild `root` itself
+/// (RFC 6962 split, `SHA256(left || right)` inner nodes) and check every
+/// header meets its target. The mint keeps no balance for this: it is the
+/// share audit journal it already writes.
+async fn shares(
+    State(s): State<Arc<CheckoutState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<SharesQuery>,
+) -> Response {
+    let Some(rid) = parse_id(&id) else {
+        return err(StatusCode::BAD_REQUEST, "bad redemption id");
+    };
+    let Some(audit) = s.audit.as_ref() else {
+        return err(StatusCode::NOT_FOUND, "this mine keeps no share record");
+    };
+    if s.ledger.get(&rid).is_none() {
+        return err(StatusCode::NOT_FOUND, "unknown redemption");
+    }
+    let limit = match q.limit {
+        0 => SHARES_PAGE_MAX,
+        n => n.min(SHARES_PAGE_MAX),
+    };
+    let page = audit.page(&rid, q.from, limit);
+    let next = q.from.saturating_add(page.leaves.len() as u64);
+    let shares: Vec<Value> = page
+        .leaves
+        .iter()
+        .zip(&page.info)
+        .map(|(l, i)| share_json(l, i))
+        .collect();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": id,
+            "from": q.from,
+            "next": next,
+            "leaf_count": page.leaf_count,
+            "more": next < page.leaf_count,
+            "root": page.root.map(hex::encode),
+            "shares": shares,
+        })),
+    )
+        .into_response()
+}
+
+/// One credited share as the shares routes send it: the leaf fields, when
+/// it was credited and the redemption's delivered TiH right after it (both
+/// null for shares journaled before the mine recorded them).
+pub(crate) fn share_json(
+    l: &hashu_core::share::ShareLeaf,
+    i: &hashu_proxy::audit::LeafInfo,
+) -> Value {
+    json!({
+        "seq": l.seq,
+        "header": hex::encode(&l.preimage),
+        "target_bits": l.target_bits,
+        "ntime": l.ntime,
+        "sent_ms": i.sent_ms,
+        "rig_hashrate_hs": i.rig_hashrate_hs,
+        "credited_ms": i.credited_ms,
+        "filled_tih": i.filled_hashes.map(|h| h as f64 / HASHES_PER_TIH as f64),
+    })
+}
+
+/// One rejected share as the routes send it.
+pub(crate) fn rejected_json(r: &hashu_proxy::audit::RejectedShare) -> Value {
+    json!({
+        "seq": r.seq,
+        "header": (!r.header.is_empty()).then(|| hex::encode(&r.header)),
+        "target_bits": r.target_bits,
+        "ntime": r.ntime,
+        "at_ms": r.at_ms,
+        "reason": r.reason,
+    })
+}
+
+/// `GET /checkout/api/redemption/{id}/shares/rejected?from=n&limit=m`: the
+/// shares the pool refused for a redemption, in the order they came, with
+/// the pool's reason. They were never credited and are in no tree; the
+/// header is null when the proxy no longer knew the share's job.
+async fn rejected_shares(
+    State(s): State<Arc<CheckoutState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<SharesQuery>,
+) -> Response {
+    let Some(rid) = parse_id(&id) else {
+        return err(StatusCode::BAD_REQUEST, "bad redemption id");
+    };
+    let Some(audit) = s.audit.as_ref() else {
+        return err(StatusCode::NOT_FOUND, "this mine keeps no share record");
+    };
+    if s.ledger.get(&rid).is_none() {
+        return err(StatusCode::NOT_FOUND, "unknown redemption");
+    }
+    let limit = match q.limit {
+        0 => SHARES_PAGE_MAX,
+        n => n.min(SHARES_PAGE_MAX),
+    };
+    let page = audit.rejected_page(&rid, q.from, limit);
+    let next = q.from.saturating_add(page.shares.len() as u64);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": id,
+            "from": q.from,
+            "next": next,
+            "count": page.count,
+            "more": next < page.count,
+            "shares": page.shares.iter().map(rejected_json).collect::<Vec<_>>(),
+        })),
+    )
+        .into_response()
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -1917,7 +2307,7 @@ async fn change_state(s: &CheckoutState, o: &Order) -> anyhow::Result<Change> {
         let quote = cdk::mint::QuoteId::from_str(&o.quote_id)?;
         let mut state = cdk::nuts::MeltQuoteState::Unknown;
         for _ in 0..2 {
-            state = s.mint.check_melt_quote(&quote).await?.state;
+            state = s.mint.check_melt_quote(&quote).await?.state();
             if state == cdk::nuts::MeltQuoteState::Paid {
                 break;
             }
@@ -1932,6 +2322,11 @@ async fn change_state(s: &CheckoutState, o: &Order) -> anyhow::Result<Change> {
         tih if o.with_change => Change::Ready { tih },
         tih => Change::Unclaimable { tih },
     })
+}
+
+/// Summed hashrate of `rigs` (label, rate); `None` while none has a rate.
+fn rigs_hashrate(rigs: &[(String, Option<f64>)]) -> Option<f64> {
+    rigs.iter().filter_map(|(_, hs)| *hs).reduce(|a, b| a + b)
 }
 
 /// A redemption's progress for the page, or `None` if unknown.
@@ -1955,6 +2350,14 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
                 .remove(rid)
                 .unwrap_or_default()
         });
+    // The rigs' hashrate on it now (sum of their 5-minute rates, as the
+    // operator dashboard shows it); null without a router, while paused or
+    // finished, or before any rig on it has a rate.
+    let rigs_hashrate_hs = (!r.is_finished() && !r.is_paused())
+        .then(|| s.router.get())
+        .flatten()
+        .and_then(|router| router.rigs_by_redemption().remove(rid))
+        .and_then(|rigs| rigs_hashrate(&rigs));
     Some(json!({
             "id": id,
             "pool_url": r.pool_url,
@@ -1990,6 +2393,7 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
             "rigs": start.as_ref().map(|o| o.rigs),
             "waiting_for_rig": start.as_ref().is_some_and(|o| o.rigs == 0),
             "start_in_s": start.as_ref().and_then(|o| (o.rigs == 0).then_some(o.start_s).flatten()),
+            "rigs_hashrate_hs": rigs_hashrate_hs,
             // Why a stop now would be refused; null when it would go
             // through (or the redemption has ended).
             "stop_refusal": (!r.is_finished()).then(|| stop_refusal(&r, s.stop_waived(&r))).flatten(),
@@ -2002,7 +2406,7 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
     }))
 }
 
-fn parse_id(s: &str) -> Option<RedemptionId> {
+pub(crate) fn parse_id(s: &str) -> Option<RedemptionId> {
     let bytes = hex::decode(s).ok()?;
     let arr: [u8; 16] = bytes.try_into().ok()?;
     Some(RedemptionId::from_bytes(arr))
@@ -2011,6 +2415,20 @@ fn parse_id(s: &str) -> Option<RedemptionId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rigs_hashrate_sums_the_rigs_with_a_rate() {
+        assert_eq!(rigs_hashrate(&[]), None);
+        assert_eq!(rigs_hashrate(&[("a".into(), None)]), None);
+        assert_eq!(
+            rigs_hashrate(&[
+                ("a".into(), Some(9.95e12)),
+                ("b".into(), None),
+                ("c".into(), Some(5.17e12)),
+            ]),
+            Some(9.95e12 + 5.17e12)
+        );
+    }
 
     #[test]
     fn onchain_address_comes_from_the_bip21_request() {
@@ -2040,8 +2458,29 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "240.0.0.1",
+            "192.0.2.1",
+            "2001:db8::1",
+            "ff02::1",
+            "::",
+            // IPv4 inside IPv6 is judged as the IPv4 address.
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "2002:7f00:1::",
+            "2002:a00:1::1",
+            "fec0::1",
+            "100::1",
         ] {
             assert!(!is_public_ip(ip(a)), "{a}");
+        }
+        for a in ["::1.1.1.1", "64:ff9b::1.1.1.1", "2002:101:101::1"] {
+            assert!(is_public_ip(ip(a)), "{a}");
         }
     }
 
@@ -2054,6 +2493,18 @@ mod tests {
         assert!(public_pool_host("stratum+tcp://localhost:3334")
             .await
             .is_err());
+        // Stratum V2 without a port is checked on its default, 3336.
+        let e = public_pool_host(
+            "stratum2+tcp://127.0.0.1/9bXiEd8boQVhq7WddEcERUL5tyyJVFYdU8th3HfbNXK3Yw6GRXh",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "pool host is not a public address");
+        // A name that resolves nowhere is refused, not dialed.
+        let e = public_pool_host("stratum+tcp://no-such-pool.invalid:3333")
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("pool host does not resolve"), "{e}");
     }
 
     #[test]
@@ -2138,6 +2589,25 @@ mod tests {
             n += 1;
         }
         assert!(n >= 5, "only {n} pools parsed");
+    }
+
+    /// Rigly Block Party's worker prefix (Rigly's address) is kept in one
+    /// constant on the checkout page, and its guide gives the same one.
+    #[test]
+    fn rigly_prefix_matches_its_guide() {
+        let prefix = PAGE
+            .split("const RIGLY_PREFIX = '")
+            .nth(1)
+            .and_then(|r| r.split('\'').next())
+            .expect("RIGLY_PREFIX in checkout.html");
+        assert_eq!(prefix.len(), 34, "{prefix}");
+        assert!(PAGE.contains("prefix: RIGLY_PREFIX"));
+        let guide = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../docs/redeem/rigly-block-party.md"),
+        )
+        .expect("rigly-block-party.md");
+        assert!(guide.contains(&format!("`{prefix}.<your BTC payout address>`")));
     }
 
     /// Wallets on other origins can read the public checkout APIs.
@@ -2314,6 +2784,280 @@ mod tests {
             }
         }
 
+        async fn get_shares(
+            s: &Arc<CheckoutState>,
+            id: &str,
+            q: SharesQuery,
+        ) -> (StatusCode, Value) {
+            let r = shares(
+                State(s.clone()),
+                Path(id.to_string()),
+                axum::extract::Query(q),
+            )
+            .await;
+            let (parts, body) = r.into_parts();
+            let bytes = axum::body::to_bytes(body, 1 << 22).await.unwrap();
+            (parts.status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        #[tokio::test]
+        async fn shares_stream_over_a_websocket() {
+            use futures::{SinkExt, StreamExt};
+            use hashu_core::redemption::Redemption;
+            use tokio_tungstenite::tungstenite::Message as WsMsg;
+            let rid = RedemptionId::from_bytes([8; 16]);
+            let id = rid.to_string();
+            let serve = |s: Arc<CheckoutState>| async move {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = l.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(l, router(s)).await });
+                addr
+            };
+            let status = |addr: std::net::SocketAddr, id: &str| {
+                let url = format!("ws://{addr}/checkout/api/redemption/{id}/shares/ws");
+                async move {
+                    match tokio_tungstenite::connect_async(url).await {
+                        Ok(_) => 101,
+                        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => r.status().as_u16(),
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            };
+
+            // A mine that keeps no share record.
+            let bare = serve(start().await).await;
+            assert_eq!(status(bare, &id).await, 404);
+
+            let audit = Arc::new(ShareAudit::new());
+            let st = Arc::try_unwrap(start().await)
+                .ok()
+                .unwrap()
+                .with_audit(audit.clone());
+            let s = Arc::new(st);
+            let addr = serve(s.clone()).await;
+            assert_eq!(status(addr, "xyz").await, 400);
+            assert_eq!(status(addr, &id).await, 404, "not in the ledger");
+            s.ledger
+                .open(Redemption::new(
+                    rid,
+                    8,
+                    "stratum+tcp://p:3333".into(),
+                    "w".into(),
+                ))
+                .unwrap();
+            // A plain GET is not an upgrade.
+            let plain = reqwest::get(format!(
+                "http://{addr}/checkout/api/redemption/{id}/shares/ws"
+            ))
+            .await
+            .unwrap();
+            assert!(plain.status().is_client_error());
+
+            audit.append(rid, vec![1; 80], 0x1d00_ffff, 1);
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/checkout/api/redemption/{id}/shares/ws?from=0"
+            ))
+            .await
+            .unwrap();
+            async fn next<S>(ws: &mut S) -> Value
+            where
+                S: futures::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>>
+                    + Unpin,
+            {
+                loop {
+                    match ws.next().await.unwrap().unwrap() {
+                        WsMsg::Text(t) => return serde_json::from_str::<Value>(&t).unwrap(),
+                        WsMsg::Close(_) => return Value::Null,
+                        _ => {}
+                    }
+                }
+            }
+            let page = next(&mut ws).await;
+            assert_eq!(page["type"], "shares");
+            assert_eq!(page["leaf_count"], 1);
+            audit.append(rid, vec![2; 80], 0x1d00_ffff, 2);
+            let share = next(&mut ws).await;
+            assert_eq!(
+                (share["type"].as_str(), share["seq"].as_u64()),
+                (Some("share"), Some(1))
+            );
+
+            // Full: the next one is turned away until a stream closes.
+            let permits = s
+                .share_streams
+                .clone()
+                .acquire_many_owned(s.share_streams.available_permits() as u32)
+                .await
+                .unwrap();
+            assert_eq!(status(addr, &id).await, 503);
+            drop(permits);
+
+            // The wallet's messages are ignored; its close ends the stream.
+            ws.send(WsMsg::Text("hello".into())).await.unwrap();
+            audit.append(rid, vec![3; 80], 0x1d00_ffff, 3);
+            assert_eq!(next(&mut ws).await["seq"], 2);
+            let before = s.share_streams.available_permits();
+            ws.close(None).await.unwrap();
+            for _ in 0..100 {
+                if s.share_streams.available_permits() > before {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(s.share_streams.available_permits(), before + 1);
+        }
+
+        #[tokio::test]
+        async fn rejected_shares_and_credit_times_are_served() {
+            use hashu_core::redemption::Redemption;
+            let rid = RedemptionId::from_bytes([9; 16]);
+            let id = rid.to_string();
+            let call = |s: Arc<CheckoutState>, id: String, from: u64, limit: usize| async move {
+                let r = rejected_shares(
+                    State(s),
+                    Path(id),
+                    axum::extract::Query(SharesQuery { from, limit }),
+                )
+                .await;
+                let (parts, body) = r.into_parts();
+                let bytes = axum::body::to_bytes(body, 1 << 22).await.unwrap();
+                (
+                    parts.status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap(),
+                )
+            };
+            let bare = start().await;
+            assert_eq!(call(bare, id.clone(), 0, 0).await.0, StatusCode::NOT_FOUND);
+            let audit = Arc::new(ShareAudit::new());
+            let s = Arc::new(
+                Arc::try_unwrap(start().await)
+                    .ok()
+                    .unwrap()
+                    .with_audit(audit.clone()),
+            );
+            assert_eq!(
+                call(s.clone(), "x".into(), 0, 0).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(s.clone(), id.clone(), 0, 0).await.0,
+                StatusCode::NOT_FOUND
+            );
+            s.ledger
+                .open(Redemption::new(
+                    rid,
+                    8,
+                    "stratum+tcp://p:3333".into(),
+                    "w".into(),
+                ))
+                .unwrap();
+            audit.reject(rid, vec![5; 80], 0x1d00_ffff, 1, Some("stale".into()));
+            audit.reject(rid, vec![], 0x1d00_ffff, 2, None);
+            let (code, v) = call(s.clone(), id.clone(), 0, 0).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(v["count"], 2);
+            assert_eq!(v["more"], false);
+            assert_eq!(v["shares"][0]["reason"], "stale");
+            assert_eq!(v["shares"][0]["header"], hex::encode([5u8; 80]));
+            assert!(v["shares"][1]["header"].is_null());
+            assert!(v["shares"][1]["at_ms"].as_u64().unwrap() > 0);
+            let (_, v) = call(s.clone(), id.clone(), 1, 5000).await;
+            assert_eq!(
+                (v["next"].as_u64(), v["shares"].as_array().unwrap().len()),
+                (Some(2), 1)
+            );
+            let (_, v) = call(s.clone(), id.clone(), 0, 1).await;
+            assert_eq!(v["more"], true);
+
+            // Credited shares carry their time and the total after them.
+            audit.append_credited(rid, vec![1; 80], 0x1d00_ffff, 1, Some(HASHES_PER_TIH * 3));
+            audit.append(rid, vec![2; 80], 0x1d00_ffff, 2);
+            let (_, v) = get_shares(&s, &id, SharesQuery { from: 0, limit: 0 }).await;
+            assert_eq!(v["shares"][0]["filled_tih"], 3.0);
+            assert!(v["shares"][0]["credited_ms"].as_u64().unwrap() > 0);
+            // Journaled without a sent time: sent as null.
+            assert!(v["shares"][0]["sent_ms"].is_null());
+            assert!(v["shares"][0]["rig_hashrate_hs"].is_null());
+            assert!(v["shares"][1]["filled_tih"].is_null());
+        }
+
+        #[tokio::test]
+        async fn shares_page_through_the_redemptions_tree() {
+            use hashu_core::redemption::Redemption;
+            use hashu_core::share::{verify_inclusion, MerkleTree, ShareLeaf};
+            let rid = RedemptionId::from_bytes([7; 16]);
+            let id = rid.to_string();
+            let q = |from, limit| SharesQuery { from, limit };
+
+            // A mine that keeps no share record.
+            let bare = start().await;
+            let (code, v) = get_shares(&bare, &id, q(0, 0)).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "{v}");
+
+            let audit = Arc::new(ShareAudit::new());
+            let mut st = Arc::try_unwrap(start().await).ok().unwrap();
+            st = st.with_audit(audit.clone());
+            let s = Arc::new(st);
+            let (code, _) = get_shares(&s, "xyz", q(0, 0)).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            let (code, _) = get_shares(&s, &id, q(0, 0)).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "not in the ledger");
+
+            s.ledger
+                .open(Redemption::new(
+                    rid,
+                    8,
+                    "stratum+tcp://p:3333".into(),
+                    "w".into(),
+                ))
+                .unwrap();
+            let (code, v) = get_shares(&s, &id, q(0, 0)).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(v["leaf_count"], 0);
+            assert!(v["root"].is_null());
+            assert_eq!(v["more"], false);
+
+            for i in 0..(SHARES_PAGE_MAX as u32 + 5) {
+                audit.append(rid, vec![(i % 251) as u8; 80], 0x1d00_ffff, i);
+            }
+            // Paging: capped at the max, then the rest.
+            let (_, v) = get_shares(&s, &id, q(0, 5000)).await;
+            assert_eq!(v["shares"].as_array().unwrap().len(), SHARES_PAGE_MAX);
+            assert_eq!(v["more"], true);
+            assert_eq!(v["next"], SHARES_PAGE_MAX);
+            let (_, tail) = get_shares(&s, &id, q(SHARES_PAGE_MAX as u64, 0)).await;
+            assert_eq!(tail["shares"].as_array().unwrap().len(), 5);
+            assert_eq!(tail["more"], false);
+
+            // The wallet's rebuild of every leaf gives the served root.
+            let mut tree = MerkleTree::new();
+            for page in [&v, &tail] {
+                for sh in page["shares"].as_array().unwrap() {
+                    tree.push(&ShareLeaf {
+                        preimage: hex::decode(sh["header"].as_str().unwrap()).unwrap(),
+                        target_bits: sh["target_bits"].as_u64().unwrap() as u32,
+                        ntime: sh["ntime"].as_u64().unwrap() as u32,
+                        seq: sh["seq"].as_u64().unwrap(),
+                    });
+                }
+            }
+            let root = hex::encode(tree.root().unwrap());
+            assert_eq!(tail["root"], root);
+            assert_eq!(tail["leaf_count"], SHARES_PAGE_MAX + 5);
+            let p = audit.proof(&rid, 3).unwrap();
+            assert!(verify_inclusion(&p.leaf_hash, &p.proof, &p.root));
+
+            // A small explicit limit.
+            let (_, v) = get_shares(&s, &id, q(2, 3)).await;
+            let seqs: Vec<u64> = v["shares"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["seq"].as_u64().unwrap())
+                .collect();
+            assert_eq!(seqs, [2, 3, 4]);
+        }
+
         #[tokio::test]
         async fn delivery_estimate_uses_the_rigs_that_fill_orders() {
             let s = start().await;
@@ -2326,7 +3070,7 @@ mod tests {
             let Json(v) = info(State(s.clone())).await;
             assert_eq!(v["delivery"]["hashrate_source"], "operator_rigs");
             assert_eq!(v["delivery"]["hashrate_hs"], 1.5e12);
-            assert_eq!(v["delivery"]["window_s"], 120);
+            assert_eq!(v["delivery"]["window_s"], 300);
         }
 
         #[tokio::test]
@@ -2474,7 +3218,7 @@ mod tests {
             // Same proofs, other mint URL: not in `m`.
             let tok = Token::from_str(&t).unwrap();
             let w = fresh_wallet(&s.internal_url).await.unwrap();
-            let keysets = w.get_mint_keysets(KeysetFilter::All).await.unwrap();
+            let keysets = all_keysets(&w).await.unwrap();
             let moved = Token::new(
                 MintUrl::from_str("https://other.example").unwrap(),
                 tok.proofs(&keysets).unwrap(),
@@ -2487,6 +3231,67 @@ mod tests {
             assert_eq!(v["code"], "wrong_mint");
             assert_eq!(unspent(&s, &t).await, 2);
             assert!(s.ledger.all().is_empty());
+        }
+
+        /// The hash price endpoint lists the rate the mine bills, per epoch
+        /// it sells, and that rate is what a future-epoch quote is billed.
+        #[tokio::test]
+        async fn hashprice_lists_the_billed_rate_per_epoch() {
+            // Without epochs: one undated row at 10 sats/TiH = 10,240,000 msat/PiH.
+            let s = start().await;
+            let Json(v) = hashprice(State(s.clone())).await;
+            assert_eq!(v["unit"], "tih");
+            assert_eq!(v["tih_per_pih"], 1024);
+            assert_eq!(v["issuance_paused"], false);
+            let rates = v["rates"].as_array().unwrap();
+            assert_eq!(rates.len(), 1);
+            assert_eq!(rates[0]["epoch"], Value::Null);
+            assert_eq!(rates[0]["current"], true);
+            assert_eq!(rates[0]["msat_per_pih"], 10_240_000);
+            assert_eq!(rates[0]["usdt_per_pih"], Value::Null);
+            assert!(rates[0]["sats_per_th_day"].as_f64().unwrap() > 0.0);
+
+            // A future-epoch quote bills the same rate: 1 PiH = 10,240 sats.
+            let pricer = s.sats.clone().unwrap();
+            let billed = crate::epochs::FUTURE_EPOCH_QUOTE
+                .scope((), async { pricer.price(1024) })
+                .await
+                .unwrap();
+            assert_eq!(billed * 1000, 10_240_000);
+
+            // Epochs on, chain not read yet: nothing to price.
+            let epochs =
+                Arc::new(hashu_mint::epoch::Epochs::open(&[7u8; 32], vec![1, 2, 4], None).unwrap());
+            let s = Arc::new(
+                Arc::try_unwrap(start().await)
+                    .ok()
+                    .unwrap()
+                    .with_epochs(Some(epochs.clone())),
+            );
+            let Json(v) = hashprice(State(s.clone())).await;
+            assert_eq!(v["rates"], json!([]));
+
+            // Clock read: the current epoch, then each future one in the
+            // horizon (336 h default reaches two more), each with its dates.
+            epochs.set_clock(hashu_core::epoch::EpochClock::new(10 * 2016 + 1000));
+            let Json(v) = hashprice(State(s.clone())).await;
+            let rates = v["rates"].as_array().unwrap();
+            let listed: Vec<u64> = rates.iter().map(|r| r["epoch"].as_u64().unwrap()).collect();
+            assert_eq!(listed[0], 10);
+            assert!(listed.len() >= 2, "{v}");
+            assert_eq!(listed, (10..10 + listed.len() as u64).collect::<Vec<_>>());
+            assert_eq!(rates[0]["current"], true);
+            assert_eq!(rates[1]["current"], false);
+            for (r, next) in rates.iter().zip(rates.iter().skip(1)) {
+                assert_eq!(r["msat_per_pih"], 10_240_000);
+                assert_eq!(r["ends_at"], next["starts_at"]);
+                assert!(r["starts_at"].as_u64() < r["ends_at"].as_u64());
+            }
+
+            // Paused: the rates stay, flagged.
+            s.controls.set_issuance_paused(true);
+            let Json(v) = hashprice(State(s)).await;
+            assert_eq!(v["issuance_paused"], true);
         }
     }
 }

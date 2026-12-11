@@ -185,6 +185,14 @@ impl HashpriceOracle for LuxorOracle {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_client_needs_a_key() {
+        let _ = LuxorClient::new("k".into());
+        if std::env::var(ENV_LUXOR_API_KEY).is_err() {
+            assert!(LuxorClient::from_env().is_err());
+        }
+    }
     use super::*;
 
     #[test]

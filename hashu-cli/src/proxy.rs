@@ -41,6 +41,11 @@ pub struct RunArgs {
     /// `reconnect` closes the miner's connection so it reconnects.
     #[arg(long, env = "HASHU_SWITCH_MODE", default_value = "seamless")]
     pub switch_mode: SwitchMode,
+    /// Let redeemers' pools be on private addresses (loopback, LAN,
+    /// container networks). Only for local testing: buyers name the pool,
+    /// so with this on they can point the proxy into this host's network.
+    #[arg(long, env = "HASHU_ALLOW_PRIVATE_POOLS")]
+    pub allow_private_pools: bool,
     /// Periodic metrics log interval (seconds). 0 disables.
     #[arg(long, default_value_t = 30)]
     pub metrics_interval: u64,
@@ -184,6 +189,7 @@ async fn run_listener_cmd(args: RunArgs) -> Result<()> {
     let router = Arc::new(
         Router::new(upstream, ledger.clone())
             .with_switch_mode(args.switch_mode)
+            .with_private_pools(args.allow_private_pools)
             .with_home_pools(args.home.config()?)
             .with_suppliers(args.home.registry()),
     );

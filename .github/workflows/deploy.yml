@@ -1,0 +1,81 @@
+# Deploys to your server over SSH as soon as the `images` workflow has
+# published new images (every push to main, and the wallet_only runs a
+# hashu.me merge starts), using deploy/deploy.sh --force: it restarts only
+# what changed (caddy alone for a wallet release) and backs up the mint
+# data before a new mint image. It does not wait for open redemptions:
+# they can last days, and each one resumes from the ledger after the
+# restart while the relay holds its rigs (a few seconds of lost delivery).
+#
+# The systemd timer from `deploy/install.sh --auto-update` does the same
+# every 15 minutes; keep it as a fallback for a missed run.
+#
+# Does nothing until DEPLOY_HOST is set, so forks are unaffected.
+# Setup (deploy/README.md, "Deploy from GitHub"):
+#   1. On the server, make a key for GitHub and allow it to run only
+#      deploy/ssh-deploy.sh (a forced command that accepts deploy.sh's
+#      options and nothing else):
+#        ssh-keygen -t ed25519 -N '' -C github-deploy -f /root/github-deploy
+#        echo "restrict,command=\"$DIR/deploy/ssh-deploy.sh\" $(cat /root/github-deploy.pub)" >> /root/.ssh/authorized_keys
+#   2. Repository secrets (Settings > Secrets and variables > Actions):
+#        DEPLOY_HOST         server address (e.g. the reserved IP)
+#        DEPLOY_SSH_KEY      contents of /root/github-deploy (then delete that file)
+#        DEPLOY_KNOWN_HOSTS  output of: ssh-keyscan -t ed25519 <host>
+#        DEPLOY_USER         SSH user, if not root
+#        DEPLOY_DIR          the checkout on the server, if not /opt/hashu
+#   3. Actions > deploy > Run workflow once to check it.
+
+name: deploy
+
+on:
+  workflow_run:
+    workflows: [images]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    env:
+      HOST: ${{ secrets.DEPLOY_HOST }}
+    steps:
+      - name: Check that deploys are configured
+        id: cfg
+        run: |
+          if [ -z "$HOST" ]; then
+            echo "::notice::DEPLOY_HOST is not set: nothing to deploy to."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy
+        if: steps.cfg.outputs.skip != 'true'
+        env:
+          USER_: ${{ secrets.DEPLOY_USER }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DIR: ${{ secrets.DEPLOY_DIR }}
+        run: |
+          set -uo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            "${USER_:-root}@$HOST" \
+            "${DIR:-/opt/hashu}/deploy/deploy.sh --git --force"
+          code=$?
+          if [ "$code" -eq 75 ]; then
+            echo "::warning::Not deployed: another deploy was running on the server (its timer, or a manual run). It picks up these images too; rerun this to be sure."
+            exit 0
+          fi
+          exit "$code"

@@ -24,6 +24,10 @@
 //!   - `POST /v1/hashu/epochs/mint/{quote}` `{"outputs": [...]}`: issue a
 //!     paid future-epoch quote with that epoch's keyset. The standard
 //!     `POST /v1/mint/{method}` refuses such a quote.
+//!   - `GET /v1/hashu/epochs/claim/{quote}`: with a designated pool
+//!     (#228, [`crate::expired`]), what an `expired` melt's claim is owed;
+//!     `POST` hands it over as Cashu tokens of the pool's mint, one per
+//!     unit (safe to repeat).
 //!
 //! Converting: melt the vouchers with method `epoch` and request
 //! `{"epoch": "auto" | <n>, "amount_tih": <x>}` (`POST /v1/melt/quote/epoch`
@@ -150,7 +154,7 @@ pub async fn run(
     let mut first = true;
     loop {
         // Wake on a new reading, and at least every minute so a rotation
-        // that waited for open redemptions is retried.
+        // that failed is retried.
         if !first {
             let _ = tokio::time::timeout(TICK, clock.changed()).await;
         }
@@ -163,17 +167,8 @@ pub async fn run(
             continue;
         };
         on_tick(now);
-        let open_redemption = match mint.melt_quotes().await {
-            Ok(q) => q
-                .iter()
-                .any(|q| q.unit == tih_unit() && q.state == MeltQuoteState::Pending),
-            Err(e) => {
-                tracing::warn!(error = %e, "epochs: could not read melt quotes");
-                true
-            }
-        };
         prune_purchases(&epochs, &mint).await;
-        match epochs.sync(&mint, keys.as_ref(), !open_redemption).await {
+        match epochs.sync(&mint, keys.as_ref()).await {
             Ok(r) if !r.is_empty() => on_rotate(),
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "epochs: keyset sync failed"),
@@ -222,6 +217,10 @@ pub fn router(epochs: Arc<Epochs>, mint: Arc<Mint>) -> axum::Router {
         .route(
             "/v1/hashu/epochs/mint/{quote}",
             axum::routing::post(future_mint),
+        )
+        .route(
+            "/v1/hashu/epochs/claim/{quote}",
+            get(claim_status).post(claim_pay),
         )
         .layer(axum::middleware::from_fn(cors))
         .with_state(Ctx { epochs, mint })
@@ -314,6 +313,7 @@ async fn index(State(c): State<Ctx>) -> Response {
         "horizon_hours": c.epochs.horizon_hours(),
         "epochs": epochs,
         "keysets": keysets,
+        "expired_pool": crate::expired::operator().map(|p| p.summary()),
         "convert": {
             "method": METHOD,
             "request": { "epoch": "auto | <epoch>", "amount_tih": "<TiH>" },
@@ -378,6 +378,75 @@ async fn conversion(State(c): State<Ctx>, Path(quote): Path<String>) -> Response
     }
 }
 
+/// The claim an `expired` melt quote made (#228): its id and the pool.
+async fn claim_lookup(
+    c: &Ctx,
+    quote: &str,
+) -> Result<(String, Arc<crate::expired::ExpiredPool>), Response> {
+    let pool = crate::expired::operator()
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "this mine has no designated pool"))?;
+    let quotes = c
+        .mint
+        .melt_quotes()
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let q = quotes
+        .into_iter()
+        .find(|q| q.id.to_string() == quote)
+        .filter(|q| {
+            q.payment_method == PaymentMethod::Custom(hashu_mint::expired_pot::METHOD.into())
+        })
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no claim with that quote"))?;
+    if q.state != MeltQuoteState::Paid {
+        return Err(error(
+            StatusCode::CONFLICT,
+            format!("melt the quote first (state {})", q.state),
+        ));
+    }
+    Ok((conversion_id(&q.request.to_string()), pool))
+}
+
+fn claim_json(
+    quote: &str,
+    pool: &crate::expired::ExpiredPool,
+    c: &hashu_mint::expired_pot::Claim,
+) -> Value {
+    json!({
+        "quote": quote,
+        "mint": pool.config.mint_url,
+        "amount_tih": c.amount_tih,
+        "share": c.share,
+        "tokens": c.tokens,
+        "done": c.done(),
+    })
+}
+
+/// `GET /v1/hashu/epochs/claim/{quote}`: what a claim is owed and the
+/// tokens handed over so far.
+async fn claim_status(State(c): State<Ctx>, Path(quote): Path<String>) -> Response {
+    let (id, pool) = match claim_lookup(&c, &quote).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match pool.pots.find_claim(&id) {
+        Some((_, pot)) => Json(claim_json(&quote, &pool, &pot.claims[&id])).into_response(),
+        None => error(StatusCode::NOT_FOUND, "claim not recorded"),
+    }
+}
+
+/// `POST /v1/hashu/epochs/claim/{quote}`: hand the claim its ehash, as one
+/// Cashu token per pool unit. Safe to repeat.
+async fn claim_pay(State(c): State<Ctx>, Path(quote): Path<String>) -> Response {
+    let (id, pool) = match claim_lookup(&c, &quote).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match pool.pay_claim(&id).await {
+        Ok(claim) => Json(claim_json(&quote, &pool, &claim)).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
 #[derive(Deserialize)]
 struct SignBody {
     outputs: Vec<BlindedMessage>,
@@ -398,34 +467,22 @@ async fn sign(
     }
 }
 
-/// `POST /v1/hashu/epochs/{epoch}/mint/quote/{method}`.
-async fn future_quote(
-    State(c): State<Ctx>,
-    Path((epoch, method)): Path<(u64, String)>,
-    Json(payload): Json<Value>,
-) -> Response {
+/// Open a mint quote for a future epoch over rail `method` (`payload` as
+/// `POST /v1/mint/quote/{method}` takes it), skipping the live-stock check:
+/// the epoch's own capacity is checked by the caller. Its id, payment
+/// deadline (unix s) and the rail's answer.
+pub(crate) async fn new_future_quote(
+    mint: &Mint,
+    method: &str,
+    payload: Value,
+) -> Result<(String, u64, Value), String> {
     use cdk::nuts::{MintQuoteBolt11Request, MintQuoteBolt11Response, MintQuoteCustomRequest};
-    let amount = payload["amount"].as_u64().unwrap_or(0);
-    if amount == 0 {
-        return error(StatusCode::BAD_REQUEST, "amount (TiH) is required");
-    }
-    if !payload["pubkey"].is_null() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "future-epoch quotes can't be locked to a key (NUT-20)",
-        );
-    }
-    // Refuse before billing anyone; checked again when reserved.
-    if let Err(e) = c.epochs.reserve_check(epoch, amount) {
-        return error(StatusCode::CONFLICT, e);
-    }
-    let created = FUTURE_EPOCH_QUOTE
+    FUTURE_EPOCH_QUOTE
         .scope((), async {
             if method == "bolt11" {
-                let req: MintQuoteBolt11Request = serde_json::from_value(payload.clone())
+                let req: MintQuoteBolt11Request = serde_json::from_value(payload)
                     .map_err(|e| format!("bad bolt11 quote request: {e}"))?;
-                let q = c
-                    .mint
+                let q = mint
                     .get_mint_quote(req.into())
                     .await
                     .map_err(|e| e.to_string())?;
@@ -437,12 +494,11 @@ async fn future_quote(
                     serde_json::to_value(r).unwrap_or_default(),
                 ))
             } else {
-                let req: MintQuoteCustomRequest = serde_json::from_value(payload.clone())
+                let req: MintQuoteCustomRequest = serde_json::from_value(payload)
                     .map_err(|e| format!("bad {method} quote request: {e}"))?;
-                let q = c
-                    .mint
+                let q = mint
                     .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                        method: method.clone(),
+                        method: PaymentMethod::Custom(method.to_string()),
                         request: req,
                     })
                     .await
@@ -457,7 +513,30 @@ async fn future_quote(
                 }
             }
         })
-        .await;
+        .await
+}
+
+/// `POST /v1/hashu/epochs/{epoch}/mint/quote/{method}`.
+async fn future_quote(
+    State(c): State<Ctx>,
+    Path((epoch, method)): Path<(u64, String)>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let amount = payload["amount"].as_u64().unwrap_or(0);
+    if amount == 0 {
+        return error(StatusCode::BAD_REQUEST, "amount (TiH) is required");
+    }
+    if !payload["pubkey"].is_null() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "future-epoch quotes can't be locked to a key (NUT-20)",
+        );
+    }
+    // Refuse before billing anyone; checked again when reserved.
+    if let Err(e) = c.epochs.reserve_check(epoch, amount) {
+        return error(StatusCode::CONFLICT, e);
+    }
+    let created = new_future_quote(&c.mint, &method, payload).await;
     let (id, expiry, body) = match created {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
@@ -480,65 +559,71 @@ async fn future_mint(
     Path(quote): Path<String>,
     Json(body): Json<SignBody>,
 ) -> Response {
-    use cdk::nuts::MintQuoteState;
     let Some(p) = c.epochs.purchase(&quote) else {
         return error(
             StatusCode::NOT_FOUND,
             "no future-epoch purchase with that quote",
         );
     };
-    let Ok(qid) = quote.parse::<cdk::mint::QuoteId>() else {
-        return error(StatusCode::BAD_REQUEST, "bad quote id");
-    };
-    let total: u64 = body.outputs.iter().map(|o| u64::from(o.amount)).sum();
-    let db = c.mint.localstore();
-    let result: Result<Vec<cdk::nuts::BlindSignature>, (StatusCode, String)> = async {
-        let internal =
-            |e: cdk::cdk_database::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        let mut tx = db.begin_transaction().await.map_err(internal)?;
-        let mut q = tx
-            .get_mint_quote(&qid)
-            .await
-            .map_err(internal)?
-            .ok_or((StatusCode::NOT_FOUND, "unknown quote".to_string()))?;
-        match q.state() {
-            MintQuoteState::Unpaid => {
-                return Err((StatusCode::CONFLICT, "the quote is not paid yet".into()))
-            }
-            MintQuoteState::Issued => {
-                // A retry: the same outputs get their signatures back.
-                return c
-                    .epochs
-                    .sign_purchase(&quote, &body.outputs, true)
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e));
-            }
-            MintQuoteState::Paid => {}
-        }
-        let mintable = q.amount_mintable().value();
-        if total != mintable || total != p.dated.amount_tih {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("outputs add up to {total} TiH; the quote is for {mintable} TiH"),
-            ));
-        }
-        let sigs = c
-            .epochs
-            .sign_purchase(&quote, &body.outputs, false)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        q.add_issuance(cdk::Amount::new(total, tih_unit()))
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        tx.update_mint_quote(&mut q).await.map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
-        Ok(sigs)
-    }
-    .await;
-    match result {
+    match issue_purchase(&c.epochs, &c.mint, &quote, &p, &body.outputs).await {
         Ok(sigs) => {
-            tracing::info!(quote = %quote, epoch = p.dated.epoch, amount_tih = total, "future epoch issued");
+            tracing::info!(quote = %quote, epoch = p.dated.epoch, amount_tih = p.dated.amount_tih, "future epoch issued");
             Json(json!({ "signatures": sigs })).into_response()
         }
         Err((status, e)) => error(status, e),
     }
+}
+
+/// Issue paid future-epoch quote `quote` (purchase `p`): sign `outputs`
+/// with the epoch's key and mark the quote issued in cdk's database. A
+/// retry with the same outputs gets the same signatures.
+pub(crate) async fn issue_purchase(
+    epochs: &Epochs,
+    mint: &Mint,
+    quote: &str,
+    p: &hashu_mint::epoch::Purchase,
+    outputs: &[BlindedMessage],
+) -> Result<Vec<cdk::nuts::BlindSignature>, (StatusCode, String)> {
+    use cdk::nuts::MintQuoteState;
+    let qid = quote
+        .parse::<cdk::mint::QuoteId>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "bad quote id".to_string()))?;
+    let total: u64 = outputs.iter().map(|o| u64::from(o.amount)).sum();
+    let db = mint.localstore();
+    let internal = |e: cdk::cdk_database::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut tx = db.begin_transaction().await.map_err(internal)?;
+    let mut q = tx
+        .get_mint_quote(&qid)
+        .await
+        .map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "unknown quote".to_string()))?;
+    match q.state() {
+        MintQuoteState::Unpaid => {
+            return Err((StatusCode::CONFLICT, "the quote is not paid yet".into()))
+        }
+        MintQuoteState::Issued => {
+            // A retry: the same outputs get their signatures back.
+            return epochs
+                .sign_purchase(quote, outputs, true)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e));
+        }
+        MintQuoteState::Paid => {}
+    }
+    let mintable = q.amount_mintable().value();
+    if total != mintable || total != p.dated.amount_tih {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("outputs add up to {total} TiH; the quote is for {mintable} TiH"),
+        ));
+    }
+    let sigs = epochs
+        .sign_purchase(quote, outputs, false)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    q.add_issuance(cdk::Amount::new(total, tih_unit()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.update_mint_quote(&mut q).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(sigs)
 }
 
 /// NUT-00 error code for vouchers dated to an epoch that hasn't started.
@@ -548,6 +633,51 @@ async fn future_mint(
 /// message instead of the mint's. With this code the mint's words reach the
 /// user ("Error receiving tokens: These hashes are dated to epoch …").
 pub const FUTURE_EPOCH_CODE: u32 = 11099;
+
+/// Whether `/v1/melt/expired` body `v` spends only vouchers of the sealed
+/// epoch its quote names, exactly the quote's amount, with no change.
+async fn claim_inputs_ok(mint: &Mint, v: &Value) -> Result<(), String> {
+    let pool = crate::expired::operator().ok_or("this mine has no designated pool")?;
+    let quote = v["quote"].as_str().ok_or("no quote")?;
+    let q = mint
+        .melt_quotes()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|q| q.id.to_string() == quote)
+        .ok_or("unknown quote")?;
+    let req = hashu_mint::expired_pot::ClaimRequest::parse(&q.request.to_string())
+        .map_err(|e| e.to_string())?;
+    let keyset = pool
+        .pots
+        .keyset_of(req.epoch)
+        .ok_or_else(|| format!("epoch {} has not been mined into the pool", req.epoch))?;
+    let inputs = v["inputs"].as_array().ok_or("no inputs")?;
+    if inputs
+        .iter()
+        .any(|p| p["id"].as_str() != Some(keyset.as_str()))
+    {
+        return Err(format!(
+            "a claim on epoch {} spends only that epoch's vouchers (keyset {keyset})",
+            req.epoch
+        ));
+    }
+    let total: u64 = inputs.iter().filter_map(|p| p["amount"].as_u64()).sum();
+    if total != req.amount_tih {
+        return Err(format!(
+            "the inputs add up to {total} TiH; the claim is for {} TiH (no change is given)",
+            req.amount_tih
+        ));
+    }
+    if v["outputs"].as_array().is_some_and(|o| !o.is_empty()) {
+        return Err("a claim gives no change: send no outputs".into());
+    }
+    Ok(())
+}
+
+/// Melt path that claims a sealed epoch's share of the designated pool's
+/// pay (#228): the one way to spend a sealed epoch's vouchers.
+pub const CLAIM_PATH: &str = "/v1/melt/expired";
 
 /// Why inputs from keysets `ids` can't be spent yet, if any of them is
 /// dated to an epoch that hasn't started: the earliest such epoch and the
@@ -784,6 +914,30 @@ pub async fn guard(
                     return with_cors(res);
                 }
             }
+            // A sealed epoch's vouchers are the designated pool's work now
+            // (#228): only a claim spends them, all of one epoch, no change.
+            if parts.uri.path() == CLAIM_PATH {
+                if let Err(detail) = claim_inputs_ok(&g.mint, &v).await {
+                    return with_cors(
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "detail": detail, "code": crate::expired::EXPIRED_EPOCH_CODE })),
+                        )
+                            .into_response(),
+                    );
+                }
+            } else {
+                if let Some((epoch, detail)) = crate::expired::sealed_refusal(ids.iter().copied()) {
+                    tracing::debug!(epoch, path = %parts.uri.path(), "refused sealed-epoch inputs");
+                    return with_cors(
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "detail": detail, "code": crate::expired::EXPIRED_EPOCH_CODE })),
+                        )
+                            .into_response(),
+                    );
+                }
+            }
             if let Some((epoch, detail)) = future_inputs_refusal(epochs, ids) {
                 tracing::debug!(epoch, path = %parts.uri.path(), "refused future-epoch inputs");
                 return with_cors(
@@ -817,6 +971,12 @@ pub async fn list_future_keysets(
         return next.run(req).await;
     }
     let path = req.uri().path().to_string();
+    if path != "/v1/keysets" && !path.starts_with("/v1/keys/") {
+        // Every other GET passes straight through: this layer wraps the
+        // whole mine, and deriving the future keysets on each request made
+        // them the mine's main CPU cost (see loadtest/RESULTS.md).
+        return next.run(req).await;
+    }
     let future: Vec<_> = epochs
         .future_epochs()
         .filter_map(|e| epochs.keyset_for(e))
@@ -870,6 +1030,68 @@ pub async fn list_future_keysets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plan_sells_against_live_hashrate_and_running_rentals() {
+        let book = Arc::new(CapacityBook::new());
+        let inputs = plan_inputs(book.clone());
+        let empty = inputs();
+        assert!(empty.supply.is_empty());
+        assert_eq!(
+            empty.horizon_hours,
+            hashu_mint::capacity::EPOCH_DEFAULT_HORIZON_HOURS
+        );
+        book.set_live_source(Arc::new(|| 2.0));
+        book.set_owed(0.0, 0);
+        book.set_sold(0.0);
+        book.set_epoch(10, 100.0);
+        book.refresh_live(now_ms());
+        let end = now_ms() + 3_600_000;
+        book.set_manual(vec![
+            hashu_mint::capacity::Rental {
+                id: "r".into(),
+                label: String::new(),
+                ths: 5.0,
+                end_ms: end,
+            },
+            // Already over: left out.
+            hashu_mint::capacity::Rental {
+                id: "old".into(),
+                label: String::new(),
+                ths: 9.0,
+                end_ms: 1,
+            },
+        ]);
+        let p = inputs();
+        assert_eq!(p.supply.len(), 2, "live + one running rental");
+        assert_eq!(p.supply[0].hours_left, None);
+        assert_eq!(p.supply[1].ths, 5.0);
+    }
+
+    #[tokio::test]
+    async fn the_chain_clock_follows_the_tip_and_survives_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("20260"))
+            .mount(&server)
+            .await;
+        let mut feed = chain_clock(EsploraClient::with_base(server.uri()));
+        tokio::time::timeout(Duration::from_secs(5), feed.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(feed.borrow().unwrap().current(), 10);
+
+        // A failing Esplora is logged; the feed keeps its last reading.
+        let down = MockServer::start().await;
+        let feed = chain_clock(EsploraClient::with_base(down.uri()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(feed.borrow().is_none());
+        drop(feed);
+    }
 
     #[test]
     fn thousands_are_grouped() {

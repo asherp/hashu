@@ -601,6 +601,21 @@ pub struct RedemptionLedger {
     /// Not journaled.
     serving: Mutex<HashMap<RedemptionId, usize>>,
     journal: Option<Journal>,
+    /// Called once per redemption as it ends (see [`Self::on_finished`]).
+    finished_hooks: FinishedHooks,
+}
+
+/// A callback run with the id of a redemption that just ended.
+pub type FinishedHook = Box<dyn Fn(RedemptionId) + Send + Sync>;
+
+#[derive(Default)]
+struct FinishedHooks(Mutex<Vec<FinishedHook>>);
+
+impl std::fmt::Debug for FinishedHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0.lock().map_or(0, |h| h.len());
+        write!(f, "FinishedHooks({n})")
+    }
 }
 
 impl RedemptionLedger {
@@ -752,6 +767,31 @@ impl RedemptionLedger {
         Ok(ledger)
     }
 
+    /// Run `hook` with the id of every redemption that ends from now on:
+    /// once, when its last needed share is credited or when it is settled.
+    /// Hooks run after the ledger's lock is released, on the crediting or
+    /// settling thread, so they must be quick and must not block.
+    /// Redemptions replayed as already finished by [`Self::persistent`]
+    /// don't fire.
+    pub fn on_finished(&self, hook: FinishedHook) {
+        self.finished_hooks
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(hook);
+    }
+
+    fn finished(&self, id: RedemptionId) {
+        let hooks = self
+            .finished_hooks
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for hook in hooks.iter() {
+            hook(id);
+        }
+    }
+
     fn record(&self, record: &LedgerRecord) {
         if let Some(j) = &self.journal {
             if let Err(e) = j.append(record) {
@@ -783,7 +823,7 @@ impl RedemptionLedger {
         // disagree about which ids exist. Lock order: inner, then order.
         self.order
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(id);
         Ok(())
     }
@@ -792,7 +832,10 @@ impl RedemptionLedger {
     /// first. The pool router polls this to decide where to send hashrate.
     pub fn active(&self) -> Vec<Redemption> {
         let map = self.lock();
-        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         order
             .iter()
             .filter_map(|id| map.get(id))
@@ -805,7 +848,10 @@ impl RedemptionLedger {
     /// first. For status reporting; routing uses [`Self::active`].
     pub fn all(&self) -> Vec<Redemption> {
         let map = self.lock();
-        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         order.iter().filter_map(|id| map.get(id)).cloned().collect()
     }
 
@@ -852,12 +898,17 @@ impl RedemptionLedger {
                 pool,
             });
         }
-        Ok(CreditOutcome {
+        let outcome = CreditOutcome {
             state,
             newly_completed: !was_finished && state == RedemptionState::Completed,
             accumulated_hashes: redemption.accumulated_hashes,
             target_hashes: redemption.target_hashes,
-        })
+        };
+        drop(map);
+        if outcome.newly_completed {
+            self.finished(*id);
+        }
+        Ok(outcome)
     }
 
     /// Stop crediting `id` and charge it only for the work delivered so
@@ -876,12 +927,17 @@ impl RedemptionLedger {
                 "redemption settled"
             );
         }
-        Ok(SettleOutcome {
+        let outcome = SettleOutcome {
             state: redemption.state,
             newly_settled,
             spent_tih: redemption.spent_tih(),
             change_tih: redemption.change_tih(),
-        })
+        };
+        drop(map);
+        if newly_settled {
+            self.finished(*id);
+        }
+        Ok(outcome)
     }
 
     /// Pause delivery to `id`, as `by`. A paused redemption keeps its
@@ -954,7 +1010,10 @@ impl RedemptionLedger {
     /// [`Redemption::pools`]), replacing the previous report. Redemptions
     /// missing from `serving` have no rig right now.
     pub fn set_serving_pools(&self, serving: HashMap<RedemptionId, usize>) {
-        *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = serving;
+        *self
+            .serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = serving;
     }
 
     /// The pool (index into [`Redemption::pools`]) `id`'s hashrate is
@@ -962,7 +1021,7 @@ impl RedemptionLedger {
     pub fn serving_pool(&self, id: &RedemptionId) -> Option<usize> {
         self.serving
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .copied()
     }
@@ -975,7 +1034,9 @@ impl RedemptionLedger {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RedemptionId, Redemption>> {
         // A poisoned lock only means another thread panicked mid-update;
         // the map is still structurally valid, so keep serving it.
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -985,6 +1046,18 @@ mod tests {
 
     fn id(n: u8) -> RedemptionId {
         RedemptionId::from_bytes([n; 16])
+    }
+
+    #[test]
+    fn a_redemption_authorizes_with_its_password_or_x() {
+        let r = Redemption::new(id(1), 1, "p".into(), "w".into());
+        assert_eq!(r.authorize_password(), "x");
+        let mut r = r;
+        r.worker_password = Some("pw".into());
+        assert_eq!(r.authorize_password(), "pw");
+        // A share for a pool index it doesn't have counts for the primary.
+        r.credit_hashes_on(5, 9);
+        assert_eq!(r.accumulated_hashes, 5);
     }
 
     #[test]
@@ -1071,6 +1144,46 @@ mod tests {
         assert_eq!(
             ledger.credit_share(&id(9), 1.0),
             Err(LedgerError::Unknown(id(9)))
+        );
+    }
+
+    #[test]
+    fn finished_hooks_fire_once_per_redemption() {
+        let ledger = RedemptionLedger::new();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        ledger.on_finished(Box::new(move |id| s.lock().unwrap().push(id)));
+        assert!(format!("{ledger:?}").contains("FinishedHooks(1)"));
+        for n in 1..=3 {
+            ledger
+                .open(Redemption::new(id(n), 1, "p".into(), "w".into()))
+                .unwrap();
+        }
+        // Completed by a share: fires on the crossing credit only.
+        ledger.credit_share(&id(1), 1.0).unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        ledger.credit_share(&id(1), 1e9).unwrap();
+        ledger.credit_share(&id(1), 1e9).unwrap();
+        // Settled: fires once, and not again on a second settle.
+        ledger.settle(&id(2)).unwrap();
+        ledger.settle(&id(2)).unwrap();
+        // Settling a completed redemption ends nothing new.
+        ledger.settle(&id(1)).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![id(1), id(2)]);
+        // A hook may read the ledger: its lock is released first.
+        let ledger = std::sync::Arc::new(ledger);
+        let l = std::sync::Arc::downgrade(&ledger);
+        let states = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let st = states.clone();
+        ledger.on_finished(Box::new(move |id| {
+            if let Some(l) = l.upgrade() {
+                st.lock().unwrap().push(l.get(&id).map(|r| r.state));
+            }
+        }));
+        ledger.credit_share(&id(3), 1e9).unwrap();
+        assert_eq!(
+            *states.lock().unwrap(),
+            vec![Some(RedemptionState::Completed)]
         );
     }
 

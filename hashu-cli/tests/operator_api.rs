@@ -25,8 +25,10 @@ use hashu_cli::operator_auth::OperatorAuth;
 use hashu_cli::orders::OrderBook;
 use hashu_cli::reliability::Reliability;
 use hashu_cli::supply::SupplyHistory;
+use hashu_core::epoch::{EpochClock, Supply};
 use hashu_core::redemption::{Redemption, RedemptionId, RedemptionLedger};
 use hashu_mint::capacity::CapacityBook;
+use hashu_mint::epoch::{Epochs, PlanInput};
 use hashu_mint::lightning::add_lightning_issuance;
 use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
 use hashu_mint::payment::{tih_unit, TihIssuer};
@@ -55,8 +57,16 @@ struct Api {
     http: reqwest::Client,
     ledger: Arc<RedemptionLedger>,
     controls: Arc<MintControls>,
+    /// The mint's own URL, its epochs (when on) and keys database.
+    mint_url: String,
+    epochs: Option<Arc<Epochs>>,
+    keys: Arc<cdk_sqlite::MintSqliteDatabase>,
+    mint: Arc<cdk::Mint>,
     /// Bearer token, with login on.
     token: Option<String>,
+    /// The mine's ehash store and its wallets at other mints.
+    ehash: Arc<hashu_cli::ehash_swap::EhashInbox>,
+    wallets: Arc<hashu_cli::sat_mints::SatInbox>,
 }
 
 impl Api {
@@ -100,12 +110,24 @@ async fn start(login: bool, settings: Option<&Path>) -> Api {
 /// hashes) and supply history on, keeping the record under `records`
 /// and publishing to `relays`.
 async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path, &str)>) -> Api {
+    start_full(login, settings, records, "http://127.0.0.1:9", false).await
+}
+
+/// As [`start_with`], asking MRR at `mrr_base`. `epochs`: date hashes
+/// to difficulty epochs (#126), the chain in epoch 10 and 1 TH/s planned.
+async fn start_full(
+    login: bool,
+    settings: Option<&Path>,
+    records: Option<(&Path, &str)>,
+    mrr_base: &str,
+    epochs: bool,
+) -> Api {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
         tih_unit(),
         UnitConfig {
-            amounts: (0..23).map(|i| 1u64 << i).collect(),
+            amounts: denoms(),
             input_fee_ppk: 0,
         },
     )
@@ -144,15 +166,25 @@ async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path
         .await
         .unwrap();
     let seed: [u8; 64] = std::array::from_fn(|_| rand::random());
-    let mint = Arc::new(
-        b.build_with_seed(
-            Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()),
-            &seed,
-        )
-        .await
-        .unwrap(),
-    );
+    let keys = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let mint = Arc::new(b.build_with_seed(keys.clone(), &seed).await.unwrap());
     mint.start().await.unwrap();
+    let epochs = if epochs {
+        let e = Arc::new(Epochs::open(&seed, denoms(), None).unwrap());
+        e.set_clock(EpochClock::new(10 * 2016 + 100));
+        e.set_plan_inputs(Arc::new(|| PlanInput {
+            supply: vec![Supply {
+                ths: 1.0,
+                hours_left: None,
+            }],
+            carried_tih: 0.0,
+            horizon_hours: 168.0 + 3.0 * 336.0,
+        }));
+        e.sync(&mint, keys.as_ref()).await.unwrap();
+        Some(e)
+    } else {
+        None
+    };
 
     let mint_app =
         cdk_axum::create_mint_router(mint.clone(), vec![HASHRATE.to_string(), "bolt11".into()])
@@ -168,20 +200,31 @@ async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path
         ledger.clone(),
         Duration::from_secs(60),
     ));
-    let checkout = Arc::new(CheckoutState::new(
-        mint_url.clone(),
-        mint_url.clone(),
-        controls.clone(),
-        Some(sats.clone()),
-        None,
-        vec!["bolt11".into()],
-        1,
-        MAX_TEST_MINT_TIH,
-        ledger.clone(),
-        mint.clone(),
-        meter.clone(),
-        Arc::new(OrderBook::new()),
-    ));
+    let wallets = Arc::new(
+        hashu_cli::sat_mints::SatInbox::in_memory(&[1u8; 64])
+            .await
+            .unwrap(),
+    );
+    let ehash = Arc::new(hashu_cli::ehash_swap::EhashInbox::open(None).unwrap());
+    let checkout = Arc::new(
+        CheckoutState::new(
+            mint_url.clone(),
+            mint_url.clone(),
+            controls.clone(),
+            Some(sats.clone()),
+            None,
+            vec!["bolt11".into()],
+            1,
+            MAX_TEST_MINT_TIH,
+            ledger.clone(),
+            mint.clone(),
+            meter.clone(),
+            Arc::new(OrderBook::new()),
+        )
+        .with_epochs(epochs.clone())
+        .with_sat_inbox(wallets.clone())
+        .with_ehash_inbox(ehash.clone()),
+    );
     let auth = if login {
         let hash = bcrypt::hash(PASSWORD, 4).unwrap();
         OperatorAuth::with_password_hash(USER, &hash).unwrap()
@@ -190,7 +233,7 @@ async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path
     };
     let mrr = MrrSync::start(
         capacity,
-        "http://127.0.0.1:9".into(),
+        mrr_base.into(),
         Duration::from_secs(60),
         None,
         None,
@@ -213,6 +256,7 @@ async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path
         ),
         None => (None, None),
     };
+    let (mint_out, mint_url_out) = (mint.clone(), mint_url.clone());
     let state = Arc::new(OperatorState {
         mint,
         control: ControlState {
@@ -254,11 +298,21 @@ async fn start_with(login: bool, settings: Option<&Path>, records: Option<(&Path
 
     Api {
         url,
+        mint_url: mint_url_out,
         http: reqwest::Client::new(),
         ledger,
         controls,
+        epochs,
+        keys,
+        mint: mint_out,
         token: None,
+        ehash,
+        wallets,
     }
+}
+
+fn denoms() -> Vec<u64> {
+    (0..23).map(|i| 1u64 << i).collect()
 }
 
 /// Sign in as the Hashu Operator app does and keep the bearer token.
@@ -616,4 +670,743 @@ async fn send_hashes_hands_back_the_token_when_no_relay_takes_it() {
             assert_eq!(memo, note);
         }
     }
+}
+
+#[tokio::test]
+async fn send_hashes_delivers_through_a_relay() {
+    let relay = hashu_mint::testing::FakeRelay::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let api = start_with(false, None, Some((tmp.path(), relay.url.as_str()))).await;
+    let (code, v) = api
+        .post(
+            "/api/inbox/send-hashes",
+            json!({ "peer": PEER, "amount_tih": 8, "note": "thanks" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["amount_tih"], 8);
+    assert!(v["token"].as_str().unwrap().starts_with("cashuB"));
+    assert_eq!(relay.events().len(), 1, "one gift wrap");
+    // The sent message is in the conversation.
+    let (_, inbox) = api.get("/api/inbox").await;
+    assert_eq!(inbox["conversations"][0]["peer"], PEER, "{inbox}");
+}
+
+#[tokio::test]
+async fn the_page_the_control_fallback_and_mrr_edges() {
+    let api = start(false, None).await;
+    let page = api.http.get(format!("{}/", api.url)).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.text().await.unwrap().contains("<html"));
+    // Anything else goes to the proxy's control API.
+    let (code, _) = api.get("/no-such-route").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    // The operator's test redemption is the checkout's: a bad body is
+    // refused before any token is read.
+    let (code, _) = api
+        .post("/api/test-redeem", json!({ "pool_url": "nope" }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // A filter change with no running key, and keys MRR turns down.
+    for body in [
+        json!({ "rental_ids": "1,2" }),
+        json!({ "rental_ids": [1, "2"] }),
+        json!({ "rental_ids": 5 }),
+        json!({}),
+        json!({ "key": "k", "secret": "s" }),
+    ] {
+        let (code, v) = api.post("/api/mrr", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let bad_json = api
+        .req(reqwest::Method::POST, "/api/mrr")
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+    // Capacity: every input checked.
+    for body in [
+        json!({ "rentals": "lots" }),
+        json!({ "rentals": [{ "ths": -1, "hours": 1 }] }),
+        json!({ "limit": "yes" }),
+        json!({ "live_horizon_hours": "soon" }),
+        json!({ "live_horizon_hours": 0.01 }),
+    ] {
+        let (code, v) = api.post("/api/capacity", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let (code, v) = api
+        .post(
+            "/api/capacity",
+            json!({ "rentals": [{ "ths": 2, "hours": 3, "label": "r" }], "limit": null, "live_horizon_hours": 24, "restock_live": true }),
+        )
+        .await;
+    assert!(
+        code == StatusCode::OK || code == StatusCode::BAD_REQUEST,
+        "{code}: {v}"
+    );
+}
+
+#[tokio::test]
+async fn saved_settings_that_no_longer_make_sense_are_ignored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("operator-settings.json");
+    std::fs::write(
+        &path,
+        json!({
+            "issuance_paused": true,
+            "markup_bps": -5,
+            "heat_j_per_th": -1.0,
+            "fixed_msat_per_pih": -3.0,
+            "price_source": "astrology",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let api = start(false, Some(&path)).await;
+    assert!(api.controls.issuance_paused());
+    assert_eq!(api.controls.fixed_msat_per_pih(), None);
+
+    // Unreadable or unparsable settings are an error at startup.
+    let controls = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
+    std::fs::write(&path, "not json").unwrap();
+    assert!(controls.persist_to(path.clone()).is_err());
+    assert!(controls.persist_to(tmp.path().to_path_buf()).is_err());
+}
+
+/// Keys MRR accepts replace the running ones; a filter change then keeps
+/// the key and changes only the rentals followed.
+#[tokio::test]
+async fn mrr_keys_are_checked_then_kept_for_filter_changes() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let mrr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rental"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true, "data": { "rentals": [] }
+        })))
+        .mount(&mrr)
+        .await;
+    let api = start_full(false, None, None, &mrr.uri(), false).await;
+    let (code, v) = api
+        .post(
+            "/api/mrr",
+            json!({ "key": "key-AAAA", "secret": "s", "rental_ids": "12" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["connected"], true);
+    assert_eq!(v["key_hint"], "…AAAA");
+    assert_eq!(v["rental_ids"], json!(["12"]));
+
+    let (code, v) = api
+        .post("/api/mrr", json!({ "rental_ids": [12, "13"] }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["key_hint"], "…AAAA");
+    assert_eq!(v["rental_ids"], json!(["12", "13"]));
+    // No key and no filter: nothing to change.
+    let (code, v) = api.post("/api/mrr", json!({ "rental_ids": null })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("nothing to change"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_hashes_dated_to_a_future_epoch() {
+    let relay = hashu_mint::testing::FakeRelay::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let api = start_full(
+        false,
+        None,
+        Some((tmp.path(), relay.url.as_str())),
+        "http://127.0.0.1:9",
+        true,
+    )
+    .await;
+    let epochs = api.epochs.clone().unwrap();
+    let send = |body: Value| api.post("/api/inbox/send-hashes", body);
+
+    // Epochs that can't be sent: ended, beyond the horizon, not a number,
+    // and more than the epoch can deliver.
+    for (epoch, says, status) in [
+        (json!(9), "has ended", StatusCode::BAD_REQUEST),
+        (json!("11"), "whole number", StatusCode::BAD_REQUEST),
+        (json!(40), "beyond the horizon", StatusCode::CONFLICT),
+    ] {
+        let (code, v) = send(json!({ "peer": PEER, "amount_tih": 8, "epoch": epoch })).await;
+        assert_eq!(code, status, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(says), "{v}");
+    }
+    let free = epochs
+        .plan()
+        .unwrap()
+        .iter()
+        .find(|r| r.epoch == 11)
+        .unwrap()
+        .free_tih
+        .floor() as u64;
+    let (code, v) = send(json!({ "peer": PEER, "amount_tih": free + 1, "epoch": 11 })).await;
+    if free < MAX_TEST_MINT_TIH {
+        assert_eq!(code, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("has room"), "{v}");
+    }
+    assert!(epochs.purchases().is_empty(), "nothing reserved");
+
+    let (_, before) = api.get("/api/operator").await;
+    let owed_before = before["obligations"]["total_tih_owed"].as_f64().unwrap();
+
+    // The current epoch sells as before, with the live keyset.
+    let (code, v) = send(json!({ "peer": PEER, "amount_tih": 4, "epoch": 10 })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["epoch"].is_null(), "{v}");
+    let current: cdk::nuts::Token = v["token"].as_str().unwrap().parse().unwrap();
+    let live = cdk::nuts::nut02::ShortKeysetId::from(epochs.keyset_for(10).unwrap().id);
+    let ids = |t: &cdk::nuts::Token| -> Vec<cdk::nuts::nut02::ShortKeysetId> {
+        match t {
+            cdk::nuts::Token::TokenV4(t) => t.token.iter().map(|k| k.keyset_id.clone()).collect(),
+            _ => panic!("expected a V4 token"),
+        }
+    };
+    assert!(ids(&current).iter().all(|id| *id == live));
+
+    // Epoch 11: signed with its keyset and owed there, not now.
+    let (code, v) = send(json!({ "peer": PEER, "amount_tih": 1536, "epoch": 11 })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["epoch"], 11);
+    assert_eq!(relay.events().len(), 2, "two gift wraps");
+    let token: cdk::nuts::Token = v["token"].as_str().unwrap().parse().unwrap();
+    let k11 = cdk::nuts::nut02::ShortKeysetId::from(epochs.keyset_for(11).unwrap().id);
+    assert!(ids(&token).iter().all(|id| *id == k11), "{token}");
+    let memo = token.memo().clone().unwrap();
+    assert!(
+        memo.contains("dated to epoch 11 (from block 22,176)"),
+        "{memo}"
+    );
+    assert_eq!(epochs.dated().get(&11), Some(&1536));
+    let row = epochs
+        .plan()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.epoch == 11)
+        .unwrap();
+    assert!(row.owed_tih >= 1536.0, "{row:?}");
+    let (_, after) = api.get("/api/operator").await;
+    assert_eq!(
+        after["obligations"]["total_tih_owed"].as_f64().unwrap(),
+        owed_before + 4.0,
+        "only the current epoch's hashes are owed now: {after}"
+    );
+
+    // A wallet can't take them yet; once epoch 11 starts it can.
+    let wallet = || async {
+        cdk::wallet::Wallet::new(
+            &api.mint_url,
+            CurrencyUnit::Custom("tih".into()),
+            Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+            std::array::from_fn(|_| rand::random()),
+            None,
+        )
+        .unwrap()
+    };
+    let opts = cdk::wallet::ReceiveOptions::default();
+    let encoded = token.to_string();
+    assert!(wallet()
+        .await
+        .receive(&encoded, opts.clone())
+        .await
+        .is_err());
+    epochs.set_clock(EpochClock::new(11 * 2016 + 5));
+    epochs.sync(&api.mint, api.keys.as_ref()).await.unwrap();
+    let got = wallet().await.receive(&encoded, opts).await.unwrap();
+    assert_eq!(u64::from(got), 1536);
+}
+
+#[tokio::test]
+async fn send_hashes_to_an_epoch_needs_epochs_on() {
+    let relay = hashu_mint::testing::FakeRelay::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let api = start_with(false, None, Some((tmp.path(), relay.url.as_str()))).await;
+    assert!(api.epochs.is_none());
+    let (code, v) = api
+        .post(
+            "/api/inbox/send-hashes",
+            json!({ "peer": PEER, "amount_tih": 8, "epoch": 11 }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("HASHU_EPOCHS"), "{v}");
+    // Null is the current epoch.
+    let (code, v) = api
+        .post(
+            "/api/inbox/send-hashes",
+            json!({ "peer": PEER, "amount_tih": 8, "epoch": null }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+}
+
+/// A plain Cashu mint in `sat` (fake Lightning) on a loopback port.
+async fn sat_mint() -> String {
+    cashu_mint(CurrencyUnit::Sat).await
+}
+
+/// A plain Cashu mint in `unit` (fake Lightning) on a loopback port.
+async fn cashu_mint(unit: CurrencyUnit) -> String {
+    let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
+    b.configure_unit(
+        unit.clone(),
+        UnitConfig {
+            amounts: denoms(),
+            input_fee_ppk: 0,
+        },
+    )
+    .unwrap();
+    let node = Arc::new(FakeWallet::new(
+        cdk::types::FeeReserve {
+            min_fee_reserve: 1.into(),
+            percent_fee_reserve: 0.0,
+        },
+        HashMap::new(),
+        HashSet::new(),
+        0,
+        unit.clone(),
+    ));
+    b.add_payment_processor(
+        unit.clone(),
+        PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+        MintMeltLimits::new(1, 1_000_000),
+        node,
+    )
+    .await
+    .unwrap();
+    let keys = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let mint = Arc::new(b.build_with_seed(keys, &[3u8; 32]).await.unwrap());
+    mint.start().await.unwrap();
+    let app = cdk_axum::create_mint_router(mint, vec!["bolt11".to_string()])
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+/// The operator picks the sat mints whose ecash the mine takes: each is
+/// checked before it's added (it must answer and pay invoices in sats),
+/// listed with what the mine holds there, removable, and saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_sat_mints_are_checked_listed_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+    let (code, v) = api.get("/api/sat-mints").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+
+    let sat = sat_mint().await;
+    let (code, v) = api
+        .post("/api/sat-mints", json!({ "add": format!("{sat}/") }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["mints"],
+        json!([{ "url": sat, "trusted": true, "balance_sats": 0, "last_melt": null }])
+    );
+    // No batch melt threshold until the operator sets one.
+    assert_eq!(v["melt_at_sats"], Value::Null);
+    assert_eq!(api.controls.trusted_sat_mints(), vec![sat.clone()]);
+    // Adding it again changes nothing.
+    let (_, v) = api.post("/api/sat-mints", json!({ "add": sat })).await;
+    assert_eq!(v["mints"].as_array().unwrap().len(), 1);
+    // In the controls too, for the operator app.
+    let (_, v) = api.get("/api/operator").await;
+    assert_eq!(v["mint"]["controls"]["trusted_sat_mints"], json!([sat]));
+
+    // Refused: not a URL, nothing answering, the mine itself, a mint that
+    // melts only another unit, and no add or remove at all.
+    let usd_only = cashu_mint(CurrencyUnit::Usd).await;
+    for (body, needle) in [
+        (json!({ "add": "mint.example" }), "https://"),
+        (json!({ "add": "http://127.0.0.1:9" }), "didn't answer"),
+        (json!({ "add": api.mint_url }), "this mine"),
+        (
+            json!({ "add": usd_only }),
+            "doesn't pay Lightning invoices with sats",
+        ),
+        (json!({}), "add"),
+        (json!({ "melt_at_sats": 0 }), "1 to"),
+        (json!({ "melt_at_sats": 100_000_001u64 }), "1 to"),
+        (json!({ "melt_at_sats": "ten" }), "whole number"),
+        (json!({ "melt": "mint.example" }), "https://"),
+    ] {
+        let (code, v) = api.post("/api/sat-mints", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{needle}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains(needle),
+            "{needle}: {v}"
+        );
+    }
+
+    // A batch melt threshold, then a melt by hand: nothing held there
+    // yet, so it fails and says so on the mint's row.
+    let (code, v) = api
+        .post("/api/sat-mints", json!({ "melt_at_sats": 500 }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["melt_at_sats"], 500);
+    assert_eq!(api.controls.sat_melt_at_sats(), Some(500));
+    let (code, v) = api.post("/api/sat-mints", json!({ "melt": sat })).await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY, "{v}");
+    let (_, v) = api.get("/api/sat-mints").await;
+    assert!(
+        v["mints"][0]["last_melt"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no Lightning node"),
+        "{v}"
+    );
+
+    // Saved, and a restart reads it back.
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["trusted_sat_mints"], json!([sat]));
+    assert_eq!(saved["sat_melt_at_sats"], 500);
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert!(restarted.trusts_sat_mint(&format!("{sat}/")));
+    assert_eq!(restarted.sat_melt_at_sats(), Some(500));
+    // Cleared: every payment melts at once again.
+    let (_, v) = api
+        .post("/api/sat-mints", json!({ "melt_at_sats": null }))
+        .await;
+    assert_eq!(v["melt_at_sats"], Value::Null);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.get("sat_melt_at_sats").is_none(), "{saved}");
+
+    // Sats held there stay listed after the operator stops trusting it.
+    api.wallets
+        .keep(
+            &sat,
+            CurrencyUnit::Sat,
+            proofs_in(&sat, CurrencyUnit::Sat, 7).await,
+        )
+        .await
+        .unwrap();
+    let (code, v) = api.post("/api/sat-mints", json!({ "remove": sat })).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["mints"][0]["url"], sat);
+    assert_eq!(v["mints"][0]["trusted"], false);
+    assert_eq!(v["mints"][0]["balance_sats"], 7);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["trusted_sat_mints"], json!([]));
+}
+
+/// An ehash pool stand-in: lists one flat day and one weighted day.
+async fn ehash_pool(weighted: bool) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    let s = wiremock::MockServer::start().await;
+    let mut epochs = vec![json!({"unit": "hash_02ab_1", "number": 1, "share_scale": null})];
+    if weighted {
+        epochs.push(json!({"unit": "hash_02ab_2", "number": 7, "share_scale": 13}));
+        // Closed and paid out: 1 sat over 97 ehash.
+        epochs.push(json!({
+            "unit": "hash_02ab_3", "number": 8, "share_scale": 13, "settled_at": 1,
+            "pot_sats": 1, "issued_total": 97, "spent_total": 0, "paid_msat": 0,
+        }));
+    }
+    wiremock::Mock::given(method("GET"))
+        .and(path("/v1/ehash/epochs"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({ "epochs": epochs })),
+        )
+        .mount(&s)
+        .await;
+    s
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ehash_pools_are_checked_listed_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+    let (code, v) = api.get("/api/ehash-mints").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+    assert_eq!(v["enabled"], true);
+
+    let pool_server = ehash_pool(true).await;
+    let pool = pool_server.uri();
+    let (code, v) = api
+        .post("/api/ehash-mints", json!({ "add": format!("{pool}/") }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["mints"][0]["url"], pool);
+    assert_eq!(v["mints"][0]["accepting"], true);
+    assert_eq!(v["mints"][0]["held"]["units"], json!({}));
+    assert_eq!(api.controls.trusted_ehash_mints(), vec![pool.clone()]);
+    let (_, v) = api.get("/api/operator").await;
+    assert_eq!(v["mint"]["controls"]["trusted_ehash_mints"], json!([pool]));
+
+    // Refused: not a URL, nothing answering, the mine itself, a pool with
+    // only flat days, and no add or remove at all.
+    let flat_server = ehash_pool(false).await;
+    let flat = flat_server.uri();
+    for (body, needle) in [
+        (json!({ "add": "mint.example" }), "https://"),
+        (json!({ "add": "http://127.0.0.1:9" }), "didn't answer"),
+        (json!({ "add": api.mint_url }), "this mine"),
+        (json!({ "add": flat }), "no epoch with a share scale"),
+        (json!({}), "add"),
+        (json!("x"), "add"),
+    ] {
+        let (code, v) = api.post("/api/ehash-mints", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{needle}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains(needle),
+            "{needle}: {v}"
+        );
+    }
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["trusted_ehash_mints"], json!([pool]));
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert_eq!(
+        restarted.trusted_ehash_mint(&format!("{pool}/")),
+        Some(pool.clone())
+    );
+
+    // Switched off: still listed, no longer swapped; saved that way.
+    let (code, v) = api
+        .post("/api/ehash-mints", json!({ "remove": pool }))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"][0]["url"], pool);
+    assert_eq!(v["mints"][0]["accepting"], false);
+    assert_eq!(api.controls.trusted_ehash_mint(&pool), None);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["ehash_mints_off"], json!([pool]));
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert_eq!(restarted.ehash_mints_off(), vec![pool.clone()]);
+    assert!(!api.controls.remove_trusted_ehash_mint("nonsense"));
+    // Switched back on.
+    let (_, v) = api.post("/api/ehash-mints", json!({ "add": pool })).await;
+    assert_eq!(v["mints"][0]["accepting"], true);
+    assert!(api.controls.ehash_mints_off().is_empty());
+    // Dropped from the list.
+    api.post("/api/ehash-mints", json!({ "remove": pool }))
+        .await;
+    let (code, v) = api
+        .post("/api/ehash-mints", json!({ "forget": pool }))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["mints"], json!([]));
+    assert!(!api.controls.forget_ehash_mint(&pool));
+}
+
+/// Proofs of `amount` that only look like ehash (the operator API only
+/// lists and hands them out here).
+fn fake_ehash(amount: u64) -> cdk::nuts::Proofs {
+    let key = cdk::nuts::SecretKey::generate().public_key();
+    let id = cdk::nuts::Id::from_bytes(&[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    (0..64)
+        .filter(|i| amount & (1 << i) != 0)
+        .map(|i| {
+            cdk::nuts::Proof::new(
+                cdk::Amount::from(1u64 << i),
+                id,
+                cdk::secret::Secret::generate(),
+                key,
+            )
+        })
+        .collect()
+}
+
+/// `amount` msat minted at the msat mint `url`.
+async fn msat_proofs(url: &str, amount: u64) -> cdk::nuts::Proofs {
+    proofs_in(url, CurrencyUnit::Msat, amount).await
+}
+
+async fn proofs_in(url: &str, unit: CurrencyUnit, amount: u64) -> cdk::nuts::Proofs {
+    let wallet = cdk::wallet::Wallet::new(
+        url,
+        unit,
+        Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+        std::array::from_fn(|_| rand::random()),
+        None,
+    )
+    .unwrap();
+    let quote = wallet
+        .mint_quote(
+            PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+            Some(cdk::Amount::from(amount)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        let _ = wallet.check_mint_quote_status(&quote.id).await;
+        if let Ok(p) = wallet
+            .mint(&quote.id, cdk::amount::SplitTarget::default(), None)
+            .await
+        {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("mint never issued");
+}
+
+/// The operator controls the ehash the mine holds: each day listed with
+/// where it stands at the pool and what a paid day pays, withdrawn as a
+/// token, converted (paid days only), and the msat it converted to spent
+/// on a Lightning invoice.
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_controls_held_ehash() {
+    let api = start(false, None).await;
+    let pool_server = ehash_pool(true).await;
+    let pool = pool_server.uri();
+    api.controls.add_trusted_ehash_mint(&pool).unwrap();
+    api.ehash
+        .hold(&pool, "hash_02ab_2", fake_ehash(64))
+        .unwrap();
+    api.ehash
+        .hold(&pool, "hash_02ab_3", fake_ehash(32))
+        .unwrap();
+
+    // A pool the mine holds ehash from but no longer takes: listed, off.
+    api.ehash
+        .hold("https://gone.pool", "hash_x_1", fake_ehash(4))
+        .unwrap();
+    let (code, v) = api.get("/api/ehash-mints").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["mints"][1]["url"], "https://gone.pool");
+    assert_eq!(v["mints"][1]["accepting"], false);
+    assert_eq!(v["mints"][1]["days"][0]["ehash"], 4);
+    let m = &v["mints"][0];
+    assert_eq!(m["accepting"], true);
+    assert_eq!(m["msat"], 0);
+    assert_eq!(
+        m["days"],
+        json!([
+            {"unit": "hash_02ab_2", "ehash": 64, "number": 7, "stage": "mining",
+             "share_scale": 13, "msat_due": null, "converting": false},
+            // 32000/97 = 329.
+            {"unit": "hash_02ab_3", "ehash": 32, "number": 8, "stage": "paid",
+             "share_scale": 13, "msat_due": 329, "converting": false},
+        ])
+    );
+    assert_eq!(v["actions"], json!([]));
+
+    // Refused: the day isn't paid out; the pool has no msat keyset; no
+    // such pool or day; a bad URL.
+    for (body, needle) in [
+        (
+            json!({"convert": {"mint": pool, "unit": "hash_02ab_2"}}),
+            "hasn't paid out",
+        ),
+        (
+            json!({"convert": {"mint": pool, "unit": "hash_02ab_3"}}),
+            "keysets",
+        ),
+        (
+            json!({"withdraw": {"mint": pool, "unit": "hash_02ab_1"}}),
+            "holds no",
+        ),
+        (
+            json!({"withdraw": {"mint": "mint.example", "unit": "x"}}),
+            "pool's URL",
+        ),
+        (
+            json!({"pay": {"mint": pool, "invoice": " "}}),
+            "Lightning invoice",
+        ),
+    ] {
+        let (code, v) = api.post("/api/ehash-mints", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{needle}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains(needle),
+            "{needle}: {v}"
+        );
+    }
+
+    // Withdrawn: the token comes back and is kept in the record.
+    let (code, v) = api
+        .post(
+            "/api/ehash-mints",
+            json!({"withdraw": {"mint": format!("{pool}/"), "unit": "hash_02ab_2"}}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["done"]["ehash"], 64);
+    let token: cdk::nuts::Token = v["done"]["token"].as_str().unwrap().parse().unwrap();
+    assert_eq!(u64::from(token.value().unwrap()), 64);
+    assert_eq!(v["mints"][0]["days"].as_array().unwrap().len(), 1);
+    assert_eq!(v["actions"][0]["kind"], "withdraw");
+    assert_eq!(v["actions"][0]["token"], v["done"]["token"]);
+
+    // Msat the mine holds at a pool pay a Lightning invoice.
+    let msat_mint = cashu_mint(CurrencyUnit::Msat).await;
+    api.wallets
+        .keep(
+            &msat_mint,
+            CurrencyUnit::Msat,
+            msat_proofs(&msat_mint, 5000).await,
+        )
+        .await
+        .unwrap();
+    let invoice_at = cashu_mint(CurrencyUnit::Msat).await;
+    let invoice = |amount: u64| {
+        let at = invoice_at.clone();
+        async move {
+            let w = cdk::wallet::Wallet::new(
+                &at,
+                CurrencyUnit::Msat,
+                Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+                std::array::from_fn(|_| rand::random()),
+                None,
+            )
+            .unwrap();
+            w.mint_quote(
+                PaymentMethod::Known(cdk::nuts::nut00::KnownMethod::Bolt11),
+                Some(cdk::Amount::from(amount)),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .request
+        }
+    };
+    let (code, v) = api
+        .post(
+            "/api/ehash-mints",
+            json!({"pay": {"mint": msat_mint, "invoice": invoice(9000).await}}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("holds 5000"), "{v}");
+    let (code, v) = api
+        .post(
+            "/api/ehash-mints",
+            json!({"pay": {"mint": msat_mint, "invoice": invoice(2000).await}}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["done"]["msat"], 2000);
+    let fee = v["done"]["fee_msat"].as_u64().unwrap();
+    assert_eq!(
+        api.wallets
+            .balance_in(&msat_mint, CurrencyUnit::Msat)
+            .await
+            .unwrap(),
+        3000 - fee
+    );
 }

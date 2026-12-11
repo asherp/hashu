@@ -164,7 +164,7 @@ impl Reliability {
     pub fn set_keysets(&self, mint: &str, ids: Vec<String>) {
         self.keysets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(mint.to_string(), ids);
     }
 
@@ -173,14 +173,17 @@ impl Reliability {
     pub fn set_announcement(&self, mint: &str, a: Announcement) {
         self.announcements
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(mint.to_string(), a);
     }
 
     /// `mint`'s profile `about`, exactly as written. `None`: built from
     /// its description, record link and tip note.
     pub fn set_profile_about(&self, mint: &str, about: Option<String>) {
-        let mut a = self.abouts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = self
+            .abouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match about.filter(|s| !s.trim().is_empty()) {
             Some(s) => a.insert(mint.to_string(), s),
             None => a.remove(mint),
@@ -190,7 +193,10 @@ impl Reliability {
     /// Where `mint`'s Nostr profile takes tips: the operator's tip jar, or a
     /// supplier's own LNURL. `None` = no tips.
     pub fn set_tip(&self, mint: &str, tip: Option<Tip>) {
-        let mut t = self.tips.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = self
+            .tips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match tip {
             Some(tip) => t.insert(mint.to_string(), tip),
             None => t.remove(mint),
@@ -202,7 +208,7 @@ impl Reliability {
     pub fn set_message_target(&self, mint: &str, npub: Option<String>) {
         self.message_targets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(mint.to_string(), npub);
     }
 
@@ -214,7 +220,7 @@ impl Reliability {
         }
         self.message_targets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(mint)
             .cloned()
             .flatten()
@@ -233,7 +239,7 @@ impl Reliability {
         let mut stores = self
             .supplier_stores
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(st) = stores.get(mint) {
             return Some(st.clone());
         }
@@ -299,7 +305,7 @@ impl Reliability {
         let keysets = self
             .keysets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         for (m, ids) in keysets {
             if let Some(st) = self.store(&m) {
@@ -319,7 +325,7 @@ impl Reliability {
         let all = self
             .announcements
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let operator_announces = all.contains_key(OPERATOR_MINT);
         for (m, a) in all {
@@ -330,13 +336,13 @@ impl Reliability {
             let tip = self
                 .tips
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&m)
                 .cloned();
             let about = self
                 .abouts
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&m)
                 .cloned();
             if let Err(e) = st
@@ -363,7 +369,10 @@ impl Reliability {
     /// Follow the ledger and count uptime.
     fn scan(&self, now: u64, up_s: u64) {
         let all = self.ledger.all();
-        let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hour = hour_start(now);
         // Uptime: the minute just ended, split across an hour boundary.
         let slot = t.uptime.entry(hour).or_insert(0);
@@ -425,7 +434,10 @@ impl Reliability {
     }
 
     fn stats(&self, mint: &str, hour: u64) -> RedemptionStats {
-        let t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let t = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let end = hour + HOUR_S;
         let mut s = RedemptionStats::default();
         let mut minutes = Vec::new();
@@ -470,7 +482,10 @@ impl Reliability {
             .map(|(m, h, b)| ((m, h), b))
             .collect();
         let hours: Vec<(u64, u64)> = {
-            let t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let t = self
+                .tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             t.uptime
                 .iter()
                 .filter(|(h, up)| **h < current && **up > 0)
@@ -513,7 +528,10 @@ impl Reliability {
             }
         }
         // Keep the uptime map short.
-        let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let keep_from = current.saturating_sub(48 * HOUR_S);
         t.uptime.retain(|h, _| *h >= keep_from);
     }
@@ -739,6 +757,110 @@ mod tests {
     }
 
     const H: u64 = 1_800_000_000; // an hour boundary
+
+    #[tokio::test]
+    async fn serves_hours_proofs_and_the_key_document() {
+        use axum::body::Body;
+        use axum::http::Request;
+        let dir = tempfile::tempdir().unwrap();
+        let r = rel(dir.path(), Arc::new(RedemptionLedger::new()));
+        let app = router(r.clone(), "");
+        let get = |uri: &str| {
+            let app = app.clone();
+            let uri = uri.to_string();
+            async move {
+                let res = app
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let ct = res
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .map(|v| v.to_str().unwrap().to_string());
+                (status, ct)
+            }
+        };
+        assert_eq!(
+            get("/v1/hashu/reliability/key").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/v1/hashu/reliability/key.ots").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/v1/hashu/reliability/abc").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/v1/hashu/reliability/5.json").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/v1/hashu/reliability/5.ots").await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        r.step(H + 60, true).await;
+        r.recorder().record("", H + 130, 256.0, &[0; 80]);
+        r.step(H + 3600 + 5, false).await;
+        r.operator
+            .ensure_key_document(vec!["00aa".into()], H)
+            .await
+            .unwrap();
+        let (st, ct) = get(&format!("/v1/hashu/reliability/{H}.json")).await;
+        assert_eq!(
+            (st, ct.as_deref()),
+            (StatusCode::OK, Some("application/json"))
+        );
+        assert_eq!(
+            get(&format!("/v1/hashu/reliability/{H}")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(get("/v1/hashu/reliability/key").await.0, StatusCode::OK);
+        // Proofs, once a calendar has answered.
+        let dirr = r.operator.dir().to_path_buf();
+        std::fs::write(dirr.join("hours").join(format!("{H}.ots")), b"proof").unwrap();
+        std::fs::write(dirr.join("key.ots"), b"proof").unwrap();
+        for uri in [
+            format!("/v1/hashu/reliability/{H}.ots"),
+            "/v1/hashu/reliability/key.ots".into(),
+        ] {
+            let (st, ct) = get(&uri).await;
+            assert_eq!(
+                (st, ct.as_deref()),
+                (StatusCode::OK, Some("application/vnd.opentimestamps.v1"))
+            );
+        }
+        // A mint this daemon doesn't run.
+        let other = router(r.clone(), "nobody");
+        for uri in [
+            "/v1/hashu/reliability/1",
+            "/v1/hashu/reliability/key",
+            "/v1/hashu/reliability/key.ots",
+        ] {
+            let res = other
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runs_every_minute_and_maintains_now_and_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = rel(dir.path(), Arc::new(RedemptionLedger::new()));
+        let run = tokio::spawn(r.clone().run());
+        for _ in 0..3 {
+            tokio::time::advance(TICK).await;
+            tokio::task::yield_now().await;
+        }
+        run.abort();
+        assert!(dir.path().join("reliability/buckets.json").exists());
+    }
 
     #[tokio::test]
     async fn publishes_each_hour_it_ran_with_work_and_stats() {

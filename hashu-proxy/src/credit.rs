@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use hashu_core::redemption::{CreditOutcome, LedgerError, RedemptionId, RedemptionLedger};
 use tokio::sync::broadcast;
 
-use crate::audit::ShareAudit;
+use crate::audit::{ShareAudit, ShareTiming};
 use crate::reliability::ReliabilityRecorder;
 use crate::ProxyMetrics;
 
@@ -66,6 +66,13 @@ pub trait RedemptionBinding: Send + Sync {
         _bound_to: Option<RedemptionId>,
     ) {
     }
+
+    /// The rig's estimated hashrate (hashes per second), once known. Sent
+    /// with each credited share so the wallet can time it: the expected
+    /// time for this rig to find a share of its difficulty.
+    fn hashrate_of(&self, _conn: ConnectionId) -> Option<f64> {
+        None
+    }
 }
 
 /// The simplest binding: every connection serves the same redemption (or
@@ -79,13 +86,19 @@ impl StaticBinding {
     }
 
     pub fn set(&self, id: Option<RedemptionId>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = id;
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
     }
 }
 
 impl RedemptionBinding for StaticBinding {
     fn current(&self, _conn: ConnectionId) -> Option<RedemptionId> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -104,6 +117,10 @@ pub struct ShareCrediter {
     audit: Arc<ShareAudit>,
     reliability: Option<Arc<ReliabilityRecorder>>,
     completions: broadcast::Sender<RedemptionId>,
+    /// Held while a share is credited and journaled, so the journal (and
+    /// the stream) sees shares in the order they were credited: seq,
+    /// delivered totals and credit times always agree.
+    order: Mutex<()>,
 }
 
 /// PoW evidence for one accepted share, as it enters the commitment tree.
@@ -113,6 +130,10 @@ pub struct ShareEvidence {
     pub preimage: Vec<u8>,
     pub target_bits: u32,
     pub ntime: u32,
+    /// When the share was sent on to the pool, ms since the Unix epoch.
+    pub sent_ms: Option<u64>,
+    /// The rig's estimated hashrate when it was credited, hashes/s.
+    pub rig_hashrate_hs: Option<u64>,
 }
 
 impl ShareCrediter {
@@ -128,6 +149,7 @@ impl ShareCrediter {
             audit,
             reliability: None,
             completions,
+            order: Mutex::new(()),
         }
     }
 
@@ -169,6 +191,10 @@ impl ShareCrediter {
         difficulty: f64,
         evidence: ShareEvidence,
     ) -> Result<CreditOutcome, LedgerError> {
+        let _order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcome = self.credit_on(id, pool, difficulty)?;
         let ignored = outcome.state.is_finished() && !outcome.newly_completed;
         if !ignored {
@@ -184,8 +210,17 @@ impl ShareCrediter {
                     .unwrap_or_default();
                 r.record(&mint, now, difficulty, &evidence.preimage);
             }
-            self.audit
-                .append(*id, evidence.preimage, evidence.target_bits, evidence.ntime);
+            self.audit.append_credited_with(
+                *id,
+                evidence.preimage,
+                evidence.target_bits,
+                evidence.ntime,
+                Some(outcome.accumulated_hashes),
+                ShareTiming {
+                    sent_ms: evidence.sent_ms,
+                    rig_hashrate_hs: evidence.rig_hashrate_hs,
+                },
+            );
             if outcome.newly_completed {
                 // No more leaves will come: free its tree (it stays in the
                 // journal).
@@ -276,6 +311,12 @@ impl CreditContext {
     ) {
         let difficulty = difficulty.unwrap_or(DEFAULT_SHARE_DIFFICULTY);
         self.binding.observe_share(conn, difficulty, bound_to);
+        let mut evidence = evidence;
+        evidence.rig_hashrate_hs = self
+            .binding
+            .hashrate_of(conn)
+            .filter(|h| h.is_finite() && *h >= 1.0)
+            .map(|h| h.round() as u64);
         let Some(id) = bound_to else {
             return;
         };
@@ -315,6 +356,8 @@ mod tests {
             preimage: vec![0xab; 80],
             target_bits: 0x1d00_ffff,
             ntime: 0,
+            sent_ms: Some(1),
+            rig_hashrate_hs: None,
         }
     }
 
@@ -326,6 +369,55 @@ mod tests {
         let binding = Arc::new(StaticBinding::default());
         let ctx = CreditContext::new(Arc::new(ShareCrediter::new(ledger)), binding.clone());
         (ctx, binding)
+    }
+
+    #[test]
+    fn credited_shares_reach_the_reliability_record_of_their_mint() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        ledger
+            .open(Redemption::new(id(1), 1, "p".into(), "w".into()))
+            .unwrap();
+        ledger
+            .open(
+                Redemption::new(id(2), 1, "p".into(), "w".into())
+                    .with_supplier(Some("acme".into())),
+            )
+            .unwrap();
+        let recorder = Arc::new(ReliabilityRecorder::new());
+        let c = ShareCrediter::new(ledger).with_reliability(recorder.clone());
+        c.credit_with_evidence(&id(1), 8.0, ev()).unwrap();
+        c.credit_with_evidence(&id(2), 2.0, ev()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let hour = now - now % 3600;
+        let peek = |mint: &str| {
+            recorder
+                .peek(mint, hour)
+                .or_else(|| recorder.peek(mint, hour + 3600))
+                .unwrap()
+        };
+        assert_eq!((peek("").shares, peek("").difficulty), (1, 8.0));
+        assert_eq!((peek("acme").shares, peek("acme").difficulty), (1, 2.0));
+        assert_eq!(c.audit().head(&id(1)).leaf_count, 1);
+    }
+
+    #[test]
+    fn a_static_binding_serves_its_redemption() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        ledger
+            .open(Redemption::new(id(3), 1, "p".into(), "w".into()))
+            .unwrap();
+        let b = StaticBinding::new(Some(id(3)));
+        let c = ShareCrediter::new(ledger);
+        let out = c.credit(&id(3), 4.0).unwrap();
+        assert!(!out.newly_completed);
+        assert_eq!(
+            c.ledger().get(&id(3)).unwrap().accumulated_hashes,
+            4 * HASHES_PER_DIFF_ONE
+        );
+        assert_eq!(b.current(ConnectionId(1)), Some(id(3)));
     }
 
     #[test]
@@ -390,6 +482,62 @@ mod tests {
                 ("p", 2 * HASHES_PER_DIFF_ONE)
             ]
         );
+    }
+
+    /// A binding that knows each rig's hashrate.
+    struct RatedBinding(Option<f64>);
+    impl RedemptionBinding for RatedBinding {
+        fn current(&self, _conn: ConnectionId) -> Option<RedemptionId> {
+            Some(id(1))
+        }
+        fn hashrate_of(&self, _conn: ConnectionId) -> Option<f64> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn each_credited_share_carries_its_rigs_hashrate() {
+        for (rate, want) in [
+            (Some(14.4e12), Some(14_400_000_000_000)),
+            (Some(f64::NAN), None),
+            (Some(0.2), None),
+            (None, None),
+        ] {
+            let (ctx, _) = ctx_with(id(1), 1);
+            let ctx = CreditContext::new(ctx.crediter, Arc::new(RatedBinding(rate)));
+            let m = ProxyMetrics::default();
+            ctx.credit_accepted(ConnectionId(1), Some(id(1)), Some(1.0), ev(), &m);
+            let page = ctx.crediter.audit().page(&id(1), 0, 1);
+            assert_eq!(page.info[0].rig_hashrate_hs, want, "{rate:?}");
+        }
+        // The default binding knows no rates.
+        assert_eq!(StaticBinding::default().hashrate_of(ConnectionId(1)), None);
+    }
+
+    #[test]
+    fn shares_credited_at_once_are_journaled_in_credit_order() {
+        let (ctx, _) = ctx_with(id(1), 1_000_000);
+        let c = ctx.crediter.clone();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        c.credit_with_evidence(&id(1), 1.0, ev()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let page = c.audit().page(&id(1), 0, 400);
+        let filled: Vec<u128> = page.info.iter().map(|i| i.filled_hashes.unwrap()).collect();
+        assert_eq!(filled.len(), 400);
+        // Each share's delivered total is one share more than the last.
+        for (n, f) in filled.iter().enumerate() {
+            assert_eq!(*f, (n as u128 + 1) * HASHES_PER_DIFF_ONE);
+        }
     }
 
     #[test]

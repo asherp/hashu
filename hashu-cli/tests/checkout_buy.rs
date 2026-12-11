@@ -22,6 +22,9 @@ use hashu_core::redemption::RedemptionLedger;
 use hashu_mint::capacity::{CapacityBook, MIN_PURCHASE_TIH};
 use hashu_mint::lightning::add_lightning_issuance;
 use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
+use hashu_mint::onchain::{
+    EsploraSource, OnchainConfig, OnchainPayments, XpubAccount, METHOD as ONCHAIN,
+};
 use hashu_mint::payment::{tih_unit, TihIssuer};
 use hashu_mint::pricing::{PricingError, TihPricer};
 use hashu_mint::tether::{
@@ -33,6 +36,7 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 
 const MAX_TIH: u64 = 1 << 20;
+const ZPUB: &str = "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs";
 const DEPOSIT: &str = "0x00000000000000000000000000000000000000aa";
 const TOKEN_CONTRACT: &str = "0x7169D38820dfd117C3FA1f22a697dBA58d90BA06";
 
@@ -73,6 +77,8 @@ struct Shop {
     capacity: Arc<CapacityBook>,
     transfers: Arc<Transfers>,
     orders: Arc<OrderBook>,
+    /// The on-chain rail's Esplora, kept running for the shop's life.
+    _esplora: wiremock::MockServer,
 }
 
 impl Shop {
@@ -104,6 +110,11 @@ impl Shop {
 }
 
 async fn start() -> Shop {
+    start_with(false).await
+}
+
+/// As [`start`], taking only encrypted pools when `encrypted_only`.
+async fn start_with(encrypted_only: bool) -> Shop {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
@@ -159,6 +170,34 @@ async fn start() -> Shop {
     )
     .await
     .unwrap();
+    // On-chain to an xpub, watched through an Esplora that knows the tip
+    // and no transactions: orders open and wait.
+    let esplora = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/blocks/tip/height"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("900000"))
+        .mount(&esplora)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::path_regex("^/address/.*/txs$"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("[]"))
+        .mount(&esplora)
+        .await;
+    let onchain = OnchainPayments::new(
+        XpubAccount::parse(ZPUB, None, None).unwrap(),
+        sats.clone(),
+        Arc::new(EsploraSource::new(esplora.uri())),
+        OnchainConfig {
+            min_sats: 1,
+            ..OnchainConfig::default()
+        },
+    );
+    b.add_payment_processor(
+        tih_unit(),
+        PaymentMethod::Custom(ONCHAIN.into()),
+        MintMeltLimits::new(1, MAX_TIH),
+        Arc::new(onchain.clone()),
+    )
+    .await
+    .unwrap();
     let issuer = TihIssuer::new(sats.clone(), Arc::new(node), CurrencyUnit::Sat);
     let b = add_lightning_issuance(b, issuer, MintMeltLimits::new(1, MAX_TIH))
         .await
@@ -175,7 +214,12 @@ async fn start() -> Shop {
     mint.start().await.unwrap();
     let mint_app = cdk_axum::create_mint_router(
         mint.clone(),
-        vec![HASHRATE.to_string(), "bolt11".into(), USDT.into()],
+        vec![
+            HASHRATE.to_string(),
+            "bolt11".into(),
+            USDT.into(),
+            ONCHAIN.into(),
+        ],
     )
     .await
     .unwrap();
@@ -189,20 +233,24 @@ async fn start() -> Shop {
         ledger.clone(),
         Duration::from_secs(60),
     ));
-    let state = Arc::new(CheckoutState::new(
-        mint_url.clone(),
-        mint_url,
-        controls.clone(),
-        Some(sats),
-        Some(usdt),
-        vec!["bolt11".into(), USDT.into()],
-        1,
-        MAX_TIH,
-        ledger,
-        mint,
-        meter,
-        orders.clone(),
-    ));
+    let state = Arc::new(
+        CheckoutState::new(
+            mint_url.clone(),
+            mint_url,
+            controls.clone(),
+            Some(sats),
+            Some(usdt),
+            vec!["bolt11".into(), USDT.into(), ONCHAIN.into()],
+            1,
+            MAX_TIH,
+            ledger,
+            mint,
+            meter,
+            orders.clone(),
+        )
+        .with_encrypted_pools_only(encrypted_only)
+        .with_onchain(Some(onchain)),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = hashu_cli::checkout::router(state);
@@ -217,6 +265,7 @@ async fn start() -> Shop {
         capacity,
         transfers,
         orders,
+        _esplora: esplora,
     }
 }
 
@@ -554,4 +603,165 @@ async fn pool_check_refuses_before_dialing() {
     )
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+}
+
+/// A token with one made-up proof, in `unit`, from a keyset this mint
+/// doesn't have (a v2 id, so the token carries only its short form).
+fn fake_token(unit: &str) -> String {
+    use cdk::nuts::{Id, Proof, PublicKey, Token};
+    use std::str::FromStr;
+    let proof = Proof::new(
+        cdk::Amount::from(8),
+        Id::from_str(&format!("01{}", "ab".repeat(32))).unwrap(),
+        cdk::secret::Secret::generate(),
+        PublicKey::from_hex("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .unwrap(),
+    );
+    let unit = match unit {
+        "sat" => CurrencyUnit::Sat,
+        u => CurrencyUnit::Custom(u.into()),
+    };
+    Token::new(
+        cdk::mint_url::MintUrl::from_str("https://elsewhere.example").unwrap(),
+        vec![proof],
+        None,
+        unit,
+    )
+    .to_string()
+}
+
+#[tokio::test]
+async fn tokens_and_redemptions_that_cant_be_used() {
+    let shop = start().await;
+    let check = |t: String| {
+        let shop = &shop;
+        async move {
+            shop.post("/checkout/api/token", &json!({ "token": t }).to_string())
+                .await
+        }
+    };
+    for (token, issue) in [
+        ("  ".to_string(), "empty"),
+        (fake_token("sat"), "not_tih"),
+        (fake_token("tih"), "wrong_mint"),
+    ] {
+        let (code, v) = check(token).await;
+        assert!(code.is_client_error(), "{issue}: {code} {v}");
+        assert!(v.to_string().contains(issue), "{issue}: {v}");
+    }
+
+    // Redemption routes: bad ids, unknown ids, missing keys.
+    let unknown = "00".repeat(16);
+    for path in [
+        "/checkout/api/redemption/xyz".to_string(),
+        format!("/checkout/api/redemption/{unknown}"),
+    ] {
+        let (code, _) = shop.get(&path).await;
+        assert!(code.is_client_error(), "{path}: {code}");
+    }
+    for (path, want) in [
+        (
+            "/checkout/api/redemption/xyz/stop".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("/checkout/api/redemption/{unknown}/fly"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/checkout/api/redemption/{unknown}/stop"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/checkout/api/order/xyz/stop".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (code, v) = shop.post(&path, "{}").await;
+        assert_eq!(code, want, "{path}: {v}");
+    }
+
+    // Redeem: backup pools must be a list of usable pools, a worker is needed.
+    let target = json!({ "pool_url": "stratum+tcp://pool.example:3333", "worker_name": "alice.rig", "token": fake_token("tih") });
+    let with = |k: &str, x: Value| {
+        let mut v = target.clone();
+        v[k] = x;
+        v.to_string()
+    };
+    for (body, says) in [
+        (with("fallback_pools", json!("x")), "fallback_pools"),
+        (
+            with("fallback_pools", json!([{ "pool_url": "http://x", "worker_name": "w" }])),
+            "backup pool 1",
+        ),
+        (
+            with(
+                "fallback_pools",
+                json!((0..20)
+                    .map(|i| json!({ "pool_url": format!("stratum+tcp://p{i}.example:3333"), "worker_name": "w" }))
+                    .collect::<Vec<_>>()),
+            ),
+            "at most",
+        ),
+        (with("worker_name", json!("  ")), "worker"),
+    ] {
+        let (code, v) = shop.post("/checkout/api/redeem", &body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{says}: {v}");
+        assert!(v.to_string().contains(says), "{says}: {v}");
+    }
+}
+
+/// A mine that takes only encrypted pools refuses a redemption request to
+/// a plain Stratum pool, or with a plain fallback, and takes a TLS one.
+#[tokio::test]
+async fn encrypted_only_mines_refuse_plain_pools_in_requests() {
+    let shop = start_with(true).await;
+    let req = |v: Value| {
+        let shop = &shop;
+        async move {
+            shop.post("/checkout/api/redeem-request", &v.to_string())
+                .await
+        }
+    };
+    let (code, v) = req(json!({
+        "pool_url": "stratum+tcp://pool.example:3333", "worker_name": "w", "amount_tih": 2048
+    }))
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    let (code, v) = req(json!({
+        "pool_url": "stratum+ssl://pool.example:443", "worker_name": "w", "amount_tih": 2048,
+        "fallback_pools": [{ "pool_url": "stratum+tcp://other.example:3333", "worker_name": "w" }]
+    }))
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("other.example"), "{v}");
+    let (code, v) = req(json!({
+        "pool_url": "stratum+ssl://pool.example:443", "worker_name": "w", "amount_tih": 2048
+    }))
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+}
+
+/// Buying on-chain: the order gets a fresh address of the mine's xpub and
+/// its status shows what that address has received so far.
+#[tokio::test]
+async fn buy_on_chain_shows_the_address_progress() {
+    let shop = start().await;
+    let (code, v) = shop
+        .buy(json!({ "amount_tih": 1024, "method": "btc" }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let request = v["request"].as_str().unwrap();
+    assert!(request.starts_with("bitcoin:bc1q"), "{request}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let (code, v) = shop.get(&format!("/checkout/api/buy/{id}")).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "unpaid", "{v}");
+    let progress = &v["onchain"];
+    assert!(
+        progress["address"].as_str().unwrap().starts_with("bc1q"),
+        "{v}"
+    );
+    assert_eq!(progress["received_sats"], 0, "{v}");
+    assert_eq!(progress["amount_sats"], 10_240, "{v}");
 }

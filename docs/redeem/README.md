@@ -18,6 +18,7 @@ the exact values to type in.
 | [Foundry USA](foundry.md) | Yes, institutional | `account.worker` | Ask Foundry |
 | [solo.ckpool.org](ckpool-solo.md) | No | BTC address (+ `.worker`) | No |
 | [public-pool.io](public-pool.md) | No | BTC address (+ `.worker`) | No published TLS endpoint |
+| [Rigly Block Party](rigly-block-party.md) | No | Rigly's address `.` your BTC address | No |
 
 ## What you supply
 

@@ -18,6 +18,8 @@
 #                           https://$HASHU_MDK_DOMAIN/ (optional, profile "mdk")
 #   $HASHU_STRATUM_PORT (3335)  Stratum, raw TCP, to the relay container,
 #                        which forwards to the hashu container's proxy
+#   http://<key>.onion   the same site over Tor (optional, profile "tor"):
+#                        tor -> caddy:8080 (no port opened on the host)
 # Private (compose network only, never published on the host):
 #   hashu:3334  control API + operator GUI (POST api/controls changes pricing)
 #   phoenixd:9740  phoenixd HTTP API (mainnet wallet)
@@ -158,6 +160,10 @@ services:
       # Epoch-dated vouchers (#126); off unless set to true.
       HASHU_EPOCHS: ${HASHU_EPOCHS:-false}
       HASHU_EPOCH_ESPLORA: ${HASHU_EPOCH_ESPLORA:-https://blockstream.info/api}
+      # Designated pool for expired epochs (#228); unset: 1:1 conversion.
+      HASHU_EXPIRED_POOL_MINT: ${HASHU_EXPIRED_POOL_MINT:-}
+      HASHU_EXPIRED_POOL_STRATUM: ${HASHU_EXPIRED_POOL_STRATUM:-}
+      HASHU_EXPIRED_POOL_WORKER: ${HASHU_EXPIRED_POOL_WORKER:-hashu}
       # Operator login for /operator/ (the mint checks it, rate limited).
       HASHU_OPERATOR_USER: ${OPERATOR_USER:-operator}
       HASHU_OPERATOR_PASSWORD_HASH: ${OPERATOR_PASSWORD_HASH:?set OPERATOR_PASSWORD_HASH in .env (caddy hash-password)}
@@ -222,6 +228,9 @@ services:
       HASHU_TERMS_ARBITRATION_RULES: ${HASHU_TERMS_ARBITRATION_RULES:-}
       HASHU_TERMS_ARBITRATION_VENUE: ${HASHU_TERMS_ARBITRATION_VENUE:-}
       HASHU_TERMS_CONTACT: ${HASHU_TERMS_CONTACT:-}
+      # The mine's .onion address, written by the `tor` service (profile
+      # "tor") and listed in the mine's info (NUT-06 urls). No file: none.
+      HASHU_ONION_HOSTNAME_FILE: /onion/hostname
     command:
       - mint
       - run
@@ -238,6 +247,7 @@ services:
       - hashu_data:/data
       # Terms of sale (HASHU_TERMS_FILE), read-only from the checkout.
       - ./terms:/etc/hashu/terms:ro
+      - onion:/onion:ro
     # No `ports:` for Stratum: miners reach it through `relay` below, which
     # keeps their connections open while this container is redeployed.
     networks: [backend, edge]
@@ -306,6 +316,24 @@ services:
     networks: [mdk]
     restart: unless-stopped
 
+  # Tor onion service (optional, COMPOSE_PROFILES=tor): serves the mine's
+  # site (landing, checkout, Cashu API; not /operator/) at http://<key>.onion
+  # through caddy:8080. Outbound connections only, no published port. The
+  # key in tor_keys IS the address: back it up. No depends_on, so a
+  # caddy redeploy never restarts it (it reconnects per request).
+  tor:
+    profiles: [tor]
+    build:
+      context: ./tor
+    image: ${HASHU_REGISTRY:-ghcr.io/asherp}/hashu-tor:${HASHU_IMAGE_TAG:-latest}
+    environment:
+      HASHU_ONION_TARGET: caddy:8080
+    volumes:
+      - tor_keys:/var/lib/tor
+      - onion:/onion
+    networks: [edge]
+    restart: unless-stopped
+
   caddy:
     # caddy:2 plus deploy/Caddyfile and the Slidev deck (slides/) built at
     # /srv/slides. The Caddyfile is baked in (not bind-mounted), so routes
@@ -355,3 +383,5 @@ volumes:
   ops_data: {}
   caddy_data: {}
   caddy_config: {}
+  tor_keys: {}
+  onion: {}

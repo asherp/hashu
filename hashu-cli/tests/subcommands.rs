@@ -325,3 +325,51 @@ async fn oracle_ping_luxor_needs_its_key() {
     std::env::set_var(luxor::ENV_LUXOR_API_KEY, "test-key");
     ping(ping_args(Source::Luxor, Some(base))).await.unwrap();
 }
+
+fn manifest_args(dir: &Path, keyset: &str) -> hashu_cli::manifest::ActionArgs {
+    hashu_cli::manifest::ActionArgs {
+        keyset_id: keyset.into(),
+        data_dir: Some(dir.to_path_buf()),
+    }
+}
+
+async fn manifest(action: hashu_cli::manifest::ManifestAction) -> anyhow::Result<()> {
+    hashu_cli::manifest::run(hashu_cli::manifest::ManifestCmd { action }).await
+}
+
+#[tokio::test]
+async fn manifest_dry_run_writes_nothing_and_publish_records_the_keyset() {
+    use hashu_cli::manifest::ManifestAction::{DryRun, Publish};
+    let dir = tempfile::tempdir().unwrap();
+    // Not initialized: no state to load.
+    assert!(manifest(DryRun(manifest_args(dir.path(), "00aa")))
+        .await
+        .is_err());
+    init_in(dir.path()).await.unwrap();
+    let before = std::fs::read(state_path(dir.path())).unwrap();
+    manifest(DryRun(manifest_args(dir.path(), "00aa")))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(state_path(dir.path())).unwrap(), before);
+
+    // Publishing to a relay nobody runs: the relay fails, the state still
+    // records the keyset and the publish time.
+    let mut args = set_args(dir.path());
+    args.relays = Some("ws://127.0.0.1:1".into());
+    set(args).await.unwrap();
+    let published = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        manifest(Publish(manifest_args(dir.path(), "00aa"))),
+    )
+    .await
+    .expect("publish gives up on a dead relay");
+    published.unwrap();
+    assert!(load(dir.path()).last_published_at.is_some());
+    // The same keyset again is a no-op transition; a new one rotates.
+    manifest(DryRun(manifest_args(dir.path(), "00aa")))
+        .await
+        .unwrap();
+    manifest(DryRun(manifest_args(dir.path(), "00bb")))
+        .await
+        .unwrap();
+}

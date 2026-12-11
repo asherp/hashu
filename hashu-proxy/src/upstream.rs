@@ -82,16 +82,43 @@ pub fn is_tls(upstream: &str) -> bool {
     upstream.starts_with(TLS_PREFIX)
 }
 
+/// Which addresses a dial may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reach {
+    /// Any address: pools the operator configured.
+    Any,
+    /// Only public addresses: pools a buyer or a visitor named, so they
+    /// can't make the mine connect into its own network. The host is
+    /// resolved once and the checked address is the one dialed, so a DNS
+    /// answer that changes between check and connect can't slip past.
+    #[default]
+    PublicOnly,
+}
+
 /// Connect to `upstream`, doing the TLS handshake for a `tls://` one.
 /// Fails after [`DIAL_TIMEOUT`].
 pub async fn dial(upstream: &str) -> io::Result<PoolStream> {
     dial_with(upstream, default_tls_config()).await
 }
 
+/// [`dial`] limited to what `reach` allows.
+pub async fn dial_reach(upstream: &str, reach: Reach) -> io::Result<PoolStream> {
+    dial_with_reach(upstream, default_tls_config(), reach).await
+}
+
 /// Like [`dial`], with an explicit TLS client config (tests trust a local
 /// CA this way).
 pub async fn dial_with(upstream: &str, tls: Arc<ClientConfig>) -> io::Result<PoolStream> {
-    tokio::time::timeout(DIAL_TIMEOUT, dial_inner(upstream, tls))
+    dial_with_reach(upstream, tls, Reach::Any).await
+}
+
+/// [`dial_with`] limited to what `reach` allows.
+pub async fn dial_with_reach(
+    upstream: &str,
+    tls: Arc<ClientConfig>,
+    reach: Reach,
+) -> io::Result<PoolStream> {
+    tokio::time::timeout(DIAL_TIMEOUT, dial_inner(upstream, tls, reach))
         .await
         .map_err(|_| {
             io::Error::new(
@@ -101,12 +128,16 @@ pub async fn dial_with(upstream: &str, tls: Arc<ClientConfig>) -> io::Result<Poo
         })?
 }
 
-async fn dial_inner(upstream: &str, tls: Arc<ClientConfig>) -> io::Result<PoolStream> {
+async fn dial_inner(
+    upstream: &str,
+    tls: Arc<ClientConfig>,
+    reach: Reach,
+) -> io::Result<PoolStream> {
     if crate::sv2::is_sv2(upstream) {
-        return crate::sv2::dial(upstream).await;
+        return crate::sv2::dial_reach(upstream, reach).await;
     }
     let Some(addr) = upstream.strip_prefix(TLS_PREFIX) else {
-        let tcp = TcpStream::connect(upstream).await?;
+        let tcp = connect_tcp(upstream, reach).await?;
         tcp.set_nodelay(true).ok();
         return Ok(Box::new(tcp));
     };
@@ -117,10 +148,91 @@ async fn dial_inner(upstream: &str, tls: Arc<ClientConfig>) -> io::Result<PoolSt
             format!("bad TLS server name {host:?}: {e}"),
         )
     })?;
-    let tcp = TcpStream::connect(addr).await?;
+    let tcp = connect_tcp(addr, reach).await?;
     tcp.set_nodelay(true).ok();
     let stream = TlsConnector::from(tls).connect(name, tcp).await?;
     Ok(Box::new(stream))
+}
+
+/// TCP connect to `host:port`. With [`Reach::PublicOnly`], every address
+/// the host resolves to must be public, and only those resolved addresses
+/// are dialed.
+pub(crate) async fn connect_tcp(addr: &str, reach: Reach) -> io::Result<TcpStream> {
+    if reach == Reach::Any {
+        return TcpStream::connect(addr).await;
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{addr} does not resolve"),
+        ));
+    }
+    if let Some(a) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{addr} resolves to {}, which is not a public address",
+                a.ip()
+            ),
+        ));
+    }
+    TcpStream::connect(&addrs[..]).await
+}
+
+/// Not loopback, private, link-local, shared (CGNAT), multicast,
+/// documentation, benchmarking, reserved or unspecified. An IPv4 address
+/// carried inside IPv6 (mapped, IPv4-compatible, NAT64, 6to4) is judged as
+/// that IPv4 address.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            let v4_in = |hi: u16, lo: u16| {
+                is_public_ip(IpAddr::V4(Ipv4Addr::from(
+                    (u32::from(hi) << 16) | u32::from(lo),
+                )))
+            };
+            if s[..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified() {
+                return v4_in(s[6], s[7]);
+            }
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return v4_in(s[6], s[7]);
+            }
+            if s[0] == 0x2002 {
+                return v4_in(s[1], s[2]);
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                // Deprecated site-local, and NAT64 local-use 64:ff9b:1::/48.
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+                // Discard-only 100::/64.
+                || (s[0] == 0x100 && s[1..4] == [0; 3])
+                || (s[0] == 0x2001 && s[1] == 0x0db8))
+        }
+    }
 }
 
 /// Host part of `host:port`, without brackets for an IPv6 literal.
@@ -146,6 +258,9 @@ pub fn default_tls_config() -> Arc<ClientConfig> {
 /// TLS 1.2 or 1.3 client config with the `ring` provider and `roots`.
 /// Pinning the provider avoids depending on a process-wide default, which
 /// rustls refuses to guess when more than one is compiled in.
+// rustls 0.23.48 deprecates ring's provider for lacking post-quantum key
+// exchange; upstream pools speak classical TLS, so ring stays for now.
+#[allow(deprecated)]
 pub fn client_config(roots: rustls::RootCertStore) -> ClientConfig {
     ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
@@ -166,6 +281,52 @@ mod tests {
     const CA: &[u8] = include_bytes!("../tests/fixtures/test-ca.pem");
     const CERT: &[u8] = include_bytes!("../tests/fixtures/pool-cert.pem");
     const KEY: &[u8] = include_bytes!("../tests/fixtures/pool-key.pem");
+
+    /// A buyer-named pool is dialed only on a public address, over every
+    /// transport; the operator's own pools may be anywhere.
+    #[tokio::test]
+    async fn public_only_dials_refuse_the_mines_own_network() {
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = local.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let _ = local.accept().await;
+            }
+        });
+        let plain = addr.to_string();
+        assert!(dial_reach(&plain, Reach::Any).await.is_ok());
+        assert_eq!(Reach::default(), Reach::PublicOnly);
+        let sv2 = format!("sv2://{plain}/9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72");
+        for up in [
+            plain.clone(),
+            format!("localhost:{}", addr.port()),
+            format!("tls://{plain}"),
+            sv2,
+            format!("[::ffff:127.0.0.1]:{}", addr.port()),
+        ] {
+            let e = dial_reach(&up, Reach::PublicOnly)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{up} was dialed"));
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{up}: {e}");
+            assert!(e.to_string().contains("not a public address"), "{e}");
+        }
+        // A name that resolves nowhere isn't dialed either.
+        assert!(dial_reach("no-such-pool.invalid:3333", Reach::PublicOnly)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn ipv4_inside_ipv6_is_judged_as_ipv4() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        for a in ["::10.0.0.1", "64:ff9b::7f00:1", "2002:a00:1::", "fec0::1"] {
+            assert!(!is_public_ip(ip(a)), "{a}");
+        }
+        for a in ["1.1.1.1", "::1.1.1.1", "2606:4700::1111"] {
+            assert!(is_public_ip(ip(a)), "{a}");
+        }
+    }
 
     #[test]
     fn normalizes_pool_urls() {
@@ -218,6 +379,7 @@ mod tests {
             .map(|c| c.unwrap())
             .collect();
         let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
+        #[allow(deprecated)]
         let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

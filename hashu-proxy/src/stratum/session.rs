@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use super::compact::{target_bits_from_difficulty, target_from_compact};
 use super::header::{parse_be_u32_hex, parse_branch_entry_hex, parse_prev_hash_hex, JobTemplate};
 use super::observe::Direction;
 
@@ -35,6 +36,11 @@ pub struct SessionState {
     pub extranonce2_size: Option<usize>,
     pub current_difficulty: Option<f64>,
     pub jobs: HashMap<String, JobTemplate>,
+    /// Difficulty in force when each job in `jobs` arrived. Stratum V1
+    /// applies `mining.set_difficulty` to the jobs that follow it, so a
+    /// share on an older job may be held (and accepted) at that job's
+    /// difficulty rather than the latest one.
+    job_difficulty: HashMap<String, f64>,
     /// Insertion order of `jobs`, used to evict the oldest when over cap.
     job_order: Vec<String>,
     /// `id → method` map for in-flight submits, so we can credit the
@@ -56,6 +62,38 @@ pub struct PendingSubmit {
     /// Difficulty in force at the moment of submit, captured to avoid
     /// races if `mining.set_difficulty` lands between submit and ack.
     pub difficulty_at_submit: Option<f64>,
+    /// Difficulty in force when the share's job arrived (`None` if the job
+    /// is unknown or came before any `mining.set_difficulty`). Differs from
+    /// `difficulty_at_submit` when the pool moved difficulty in between.
+    pub job_difficulty: Option<f64>,
+    /// When the rig's submit reached the proxy on its way to the pool, ms
+    /// since the Unix epoch (`None` for tests that build one by hand).
+    pub submitted_ms: Option<u64>,
+}
+
+impl PendingSubmit {
+    /// The difficulty this share is worth: of the candidates (the one at
+    /// submit and the one its job was issued under), the highest whose
+    /// target `header` meets. `None` when it meets neither (or there is
+    /// no candidate); see [`Self::fallback_difficulty`].
+    pub fn proven_difficulty(&self, header: &[u8]) -> Option<f64> {
+        let mut be = hashu_core::reliability::header_hash(header);
+        be.reverse();
+        [self.difficulty_at_submit, self.job_difficulty]
+            .into_iter()
+            .flatten()
+            .filter(|d| be <= target_from_compact(target_bits_from_difficulty(*d)))
+            .reduce(f64::max)
+    }
+
+    /// The lower candidate difficulty: what a share is credited at when
+    /// its rebuilt header proves neither (never more than either claim).
+    pub fn fallback_difficulty(&self) -> Option<f64> {
+        [self.difficulty_at_submit, self.job_difficulty]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)
+    }
 }
 
 /// What `ingest` decided to do with a line. Carries enough info for the
@@ -76,9 +114,30 @@ pub enum SessionEvent {
         job: Box<JobTemplate>,
         extranonce1: Vec<u8>,
     },
+    /// The pool refused a submit. `job` and `extranonce1` are there when
+    /// the proxy still knows them (then the header can be rebuilt);
+    /// `reason` is the pool's error message.
     SubmitRejected {
         id: i64,
+        submit: PendingSubmit,
+        job: Option<Box<JobTemplate>>,
+        extranonce1: Option<Vec<u8>>,
+        reason: Option<String>,
     },
+}
+
+/// A pool's error as text: `[code, "message", ...]` (stratum v1), a string,
+/// or anything else as JSON. `None` for a missing or null error.
+pub fn reject_reason(e: Option<&Value>) -> Option<String> {
+    match e? {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => match a.get(1) {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => Some(Value::Array(a.clone()).to_string()),
+        },
+        other => Some(other.to_string()),
+    }
 }
 
 impl SessionState {
@@ -120,10 +179,11 @@ impl SessionState {
             Some(p) => p,
             None => return SessionEvent::Nothing,
         };
-        let pending = match parse_submit_params(params, self.current_difficulty) {
+        let mut pending = match parse_submit_params(params, self.current_difficulty) {
             Some(p) => p,
             None => return SessionEvent::Nothing,
         };
+        pending.job_difficulty = self.job_difficulty.get(&pending.job_id).copied();
         self.pending_submits.insert(id, pending);
         SessionEvent::SubmitOpened(id)
     }
@@ -148,7 +208,13 @@ impl SessionState {
         };
         let accepted = matches!(v.get("result").and_then(|r| r.as_bool()), Some(true));
         if !accepted {
-            return SessionEvent::SubmitRejected { id };
+            return SessionEvent::SubmitRejected {
+                id,
+                job: self.jobs.get(&pending.job_id).cloned().map(Box::new),
+                extranonce1: self.extranonce1.clone(),
+                submit: pending,
+                reason: reject_reason(v.get("error")),
+            };
         }
 
         let job = match self.jobs.get(&pending.job_id) {
@@ -196,6 +262,7 @@ impl SessionState {
                         .unwrap_or(false);
                     if clean_jobs {
                         self.jobs.clear();
+                        self.job_difficulty.clear();
                         self.job_order.clear();
                     }
                     self.insert_job(id.clone(), job);
@@ -213,8 +280,13 @@ impl SessionState {
             while self.job_order.len() > MAX_JOBS {
                 let evict = self.job_order.remove(0);
                 self.jobs.remove(&evict);
+                self.job_difficulty.remove(&evict);
             }
         }
+        match self.current_difficulty {
+            Some(d) => self.job_difficulty.insert(id.clone(), d),
+            None => self.job_difficulty.remove(&id),
+        };
         self.jobs.insert(id, job);
     }
 
@@ -293,7 +365,16 @@ fn parse_submit_params(params: &[Value], current_difficulty: Option<f64>) -> Opt
         nonce,
         version_mask,
         difficulty_at_submit: current_difficulty,
+        job_difficulty: None,
+        submitted_ms: Some(now_ms()),
     })
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 fn parse_notify_params(params: &[Value]) -> Option<JobTemplate> {
@@ -345,6 +426,70 @@ mod tests {
     fn subscribe_response_line() -> String {
         r#"{"id":1,"result":[[["mining.set_difficulty","sub1"],["mining.notify","sub2"]],"abcdef01",4],"error":null}"#
             .to_string()
+    }
+
+    #[test]
+    fn lines_it_cannot_use_change_nothing() {
+        let mut s = SessionState::new();
+        let nothing = |e: SessionEvent| matches!(e, SessionEvent::Nothing);
+        for l in [
+            "   ",
+            "not json",
+            r#"{"id":7,"method":"mining.submit"}"#,
+            r#"{"method":"mining.submit","params":[]}"#,
+            r#"{"id":7,"method":"mining.submit","params":["w","j","zz","00000000","00000000"]}"#,
+            r#"{"id":7,"method":"mining.submit","params":["w","j","00","00000000","00000000","xyz"]}"#,
+        ] {
+            assert!(nothing(s.ingest(l, Direction::M2P)), "{l}");
+        }
+        for l in [
+            r#"{"result":true}"#,
+            r#"{"id":99,"result":true}"#,
+            r#"{"id":null,"method":"mining.set_difficulty","params":["x"]}"#,
+            r#"{"id":null,"method":"mining.set_extranonce"}"#,
+            r#"{"id":null,"method":"mining.notify","params":["j"]}"#,
+            r#"{"id":null,"method":"client.show_message","params":["hi"]}"#,
+        ] {
+            assert!(nothing(s.ingest(l, Direction::P2M)), "{l}");
+        }
+        // A bad merkle branch entry spoils the job.
+        let bad = notify_line("j").replace("[]", r#"["zz"]"#);
+        assert!(nothing(s.ingest(&bad, Direction::P2M)));
+        for l in [
+            "",
+            "nope",
+            r#"{"method":"x","result":[1,"00",4]}"#,
+            r#"{"id":1}"#,
+            r#"{"id":1,"result":[1,2]}"#,
+            r#"{"id":1,"result":[1,2,4]}"#,
+            r#"{"id":1,"result":[1,"00","x"]}"#,
+            r#"{"id":1,"result":[1,"zz",4]}"#,
+        ] {
+            assert!(!s.try_absorb_subscribe_response(l), "{l}");
+        }
+        // An accepted submit for a job it never saw, or before the
+        // extranonce is known, credits nothing.
+        let submit =
+            r#"{"id":5,"method":"mining.submit","params":["w","gone","00","00000000","00000000"]}"#;
+        assert!(matches!(
+            s.ingest(submit, Direction::M2P),
+            SessionEvent::SubmitOpened(5)
+        ));
+        assert!(nothing(
+            s.ingest(r#"{"id":5,"result":true}"#, Direction::P2M)
+        ));
+        assert!(matches!(
+            s.ingest(&notify_line("j1"), Direction::P2M),
+            SessionEvent::NotifyJob(_)
+        ));
+        let submit = submit.replace("gone", "j1");
+        assert!(matches!(
+            s.ingest(&submit, Direction::M2P),
+            SessionEvent::SubmitOpened(5)
+        ));
+        assert!(nothing(
+            s.ingest(r#"{"id":5,"result":true}"#, Direction::P2M)
+        ));
     }
 
     #[test]
@@ -448,6 +593,107 @@ mod tests {
         }
     }
 
+    /// The bdiff difficulty whose target equals `header`'s hash.
+    fn exact_difficulty(header: &[u8]) -> f64 {
+        let mut be = hashu_core::reliability::header_hash(header);
+        be.reverse();
+        let hash = be.iter().fold(0.0f64, |acc, b| acc * 256.0 + *b as f64);
+        65535.0 * 2f64.powi(208) / hash
+    }
+
+    fn set_difficulty(s: &mut SessionState, d: f64) {
+        s.ingest(
+            &format!(r#"{{"id":null,"method":"mining.set_difficulty","params":[{d}]}}"#),
+            Direction::P2M,
+        );
+    }
+
+    #[test]
+    fn a_share_on_an_older_job_keeps_that_jobs_difficulty() {
+        let mut s = SessionState::new();
+        s.try_absorb_subscribe_response(&subscribe_response_line());
+        set_difficulty(&mut s, 8.0);
+        s.ingest(&notify_line("J1"), Direction::P2M);
+        // Vardiff moves up; J2 comes after it, J1 keeps its difficulty.
+        set_difficulty(&mut s, 64.0);
+        s.ingest(&notify_line("J2"), Direction::P2M);
+        let open = |s: &mut SessionState, id: i64, job: &str| {
+            let line = format!(
+                r#"{{"id":{id},"method":"mining.submit","params":["w","{job}","11223344","60000000","deadbeef"]}}"#
+            );
+            s.ingest(&line, Direction::M2P);
+            match s.ingest(
+                &format!(r#"{{"id":{id},"result":true,"error":null}}"#),
+                Direction::P2M,
+            ) {
+                SessionEvent::SubmitAccepted { submit, .. } => submit,
+                other => panic!("expected SubmitAccepted, got {other:?}"),
+            }
+        };
+        let old = open(&mut s, 1, "J1");
+        assert_eq!(
+            (old.difficulty_at_submit, old.job_difficulty),
+            (Some(64.0), Some(8.0))
+        );
+        let new = open(&mut s, 2, "J2");
+        assert_eq!(
+            (new.difficulty_at_submit, new.job_difficulty),
+            (Some(64.0), Some(64.0))
+        );
+        // Jobs evicted or cleared take their difficulty with them.
+        s.ingest(
+            &notify_line("J3").replace("false]", "true]"),
+            Direction::P2M,
+        );
+        assert!(s.job_difficulty.keys().eq(["J3"].iter()));
+        s.ingest(
+            r#"{"id":3,"method":"mining.submit","params":["w","J1","11223344","60000000","deadbeef"]}"#,
+            Direction::M2P,
+        );
+        assert_eq!(s.pending_submits[&3].job_difficulty, None);
+    }
+
+    #[test]
+    fn a_job_before_any_difficulty_has_none() {
+        let mut s = SessionState::new();
+        s.ingest(&notify_line("J1"), Direction::P2M);
+        assert!(s.job_difficulty.is_empty());
+    }
+
+    #[test]
+    fn proven_difficulty_is_the_highest_the_header_meets() {
+        let header = [7u8; 80];
+        let exact = exact_difficulty(&header);
+        let sub = |at_submit: Option<f64>, at_job: Option<f64>| PendingSubmit {
+            job_id: "J".into(),
+            extranonce2: vec![],
+            ntime: 0,
+            nonce: 0,
+            version_mask: None,
+            difficulty_at_submit: at_submit,
+            job_difficulty: at_job,
+            submitted_ms: None,
+        };
+        let (low, high) = (exact / 4.0, exact * 4.0);
+        // Raised after the job: the job's (lower) difficulty is the proof.
+        let s = sub(Some(high), Some(low));
+        assert_eq!(s.proven_difficulty(&header), Some(low));
+        assert_eq!(s.fallback_difficulty(), Some(low));
+        // Both met: the higher counts.
+        let s = sub(Some(low / 2.0), Some(low));
+        assert_eq!(s.proven_difficulty(&header), Some(low));
+        // Neither met: no proof; the fallback is the lower claim.
+        let s = sub(Some(high), Some(high * 2.0));
+        assert_eq!(s.proven_difficulty(&header), None);
+        assert_eq!(s.fallback_difficulty(), Some(high));
+        // Only one known.
+        let s = sub(Some(low), None);
+        assert_eq!(s.proven_difficulty(&header), Some(low));
+        let s = sub(None, None);
+        assert_eq!(s.proven_difficulty(&header), None);
+        assert_eq!(s.fallback_difficulty(), None);
+    }
+
     #[test]
     fn submit_then_rejected_emits_rejected_event() {
         let mut s = SessionState::new();
@@ -456,10 +702,48 @@ mod tests {
         let submit = r#"{"id":7,"method":"mining.submit","params":["w","J1","11223344","60000000","deadbeef"]}"#;
         s.ingest(submit, Direction::M2P);
         let resp = r#"{"id":7,"result":false,"error":[23,"Invalid","trace"]}"#;
-        assert!(matches!(
-            s.ingest(resp, Direction::P2M),
-            SessionEvent::SubmitRejected { id: 7 }
-        ));
+        match s.ingest(resp, Direction::P2M) {
+            SessionEvent::SubmitRejected {
+                id,
+                submit,
+                job,
+                extranonce1,
+                reason,
+            } => {
+                assert_eq!(id, 7);
+                assert_eq!(submit.nonce, 0xdead_beef);
+                assert_eq!(job.unwrap().job_id, "J1");
+                assert!(extranonce1.is_some());
+                assert_eq!(reason.as_deref(), Some("Invalid"));
+            }
+            other => panic!("expected SubmitRejected, got {other:?}"),
+        }
+        // A rejected submit for a job the proxy never saw.
+        let submit = r#"{"id":8,"method":"mining.submit","params":["w","JX","11223344","60000000","deadbeef"]}"#;
+        s.ingest(submit, Direction::M2P);
+        match s.ingest(r#"{"id":8,"result":null,"error":"stale"}"#, Direction::P2M) {
+            SessionEvent::SubmitRejected { job, reason, .. } => {
+                assert!(job.is_none());
+                assert_eq!(reason.as_deref(), Some("stale"));
+            }
+            other => panic!("expected SubmitRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reject_reasons_read_as_text() {
+        use serde_json::json;
+        assert_eq!(reject_reason(None), None);
+        assert_eq!(reject_reason(Some(&json!(null))), None);
+        assert_eq!(
+            reject_reason(Some(&json!([21, "Job not found"]))).as_deref(),
+            Some("Job not found")
+        );
+        assert_eq!(reject_reason(Some(&json!([21]))).as_deref(), Some("[21]"));
+        assert_eq!(
+            reject_reason(Some(&json!({"code": 1}))).as_deref(),
+            Some(r#"{"code":1}"#)
+        );
     }
 
     #[test]

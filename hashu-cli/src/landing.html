@@ -130,7 +130,7 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
       <div class="stat" data-rail="bolt11" hidden><div class="k">Pay with Lightning</div><div class="v" id="s-price">—</div></div>
       <div class="stat" data-rail="usdt" hidden><div class="k">Pay with USDT</div><div class="v" data-usd-price>—</div></div>
       <div class="stat" data-rail="usdc" hidden><div class="k">Pay with USDC</div><div class="v" data-usd-price>—</div></div>
-      <div class="stat" data-rail="onchain" hidden><div class="k">Pay on-chain</div><div class="v" id="s-onchain">—</div></div>
+      <div class="stat" data-rail="btc" hidden><div class="k">Pay on-chain</div><div class="v" id="s-onchain">—</div></div>
       <div class="stat"><div class="k">Sales</div><div class="v" id="s-sales">—</div></div>
     </div>
   </header>
@@ -269,7 +269,7 @@ function showRate(i) {
   const d = i.delivery || {};
   if (d.hashrate_hs == null) { $('s-rate').innerHTML = '<small>not reported</small>'; return; }
   const r = fmtRate(d.hashrate_hs);
-  const avg = d.hashrate_source === 'operator_rigs' ? `live, ${Math.round((d.window_s || 120) / 60)} min average` : `accepted work, last ${Math.round((d.window_s || 300) / 60)} min`;
+  const avg = d.hashrate_source === 'operator_rigs' ? `live, ${Math.round((d.window_s || 300) / 60)} min average` : `accepted work, last ${Math.round((d.window_s || 300) / 60)} min`;
   const rented = i.rented_ths > 0 ? `<div class="sub">${fmt(i.rented_ths, 1)} TH/s of it rented</div>` : '';
   const n = d.open_redemptions || 0;
   const queue = d.hashrate_hs > 0
@@ -296,7 +296,7 @@ async function load() {
     const methods = i.methods || [];
     document.querySelectorAll('.stats [data-rail]').forEach((el) => {
       const rail = el.dataset.rail;
-      if (rail === 'onchain') {
+      if (rail === 'btc') {
         el.hidden = !methods.includes(rail) || !i.onchain;
         // Same sats price as Lightning, with the on-chain minimum.
         if (i.onchain && i.msat_per_pih != null) $('s-onchain').innerHTML = fmt(i.msat_per_pih) + ' <small>msat / PiH</small>' + `<div class="sub">Min order ${fmt(i.onchain.min_sats)} sats</div><div class="sub">${i.onchain.confirmations} confirmation${i.onchain.confirmations === 1 ? '' : 's'}</div>`;

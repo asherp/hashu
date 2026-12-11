@@ -38,6 +38,9 @@ struct PoolCfg {
     coinb2: &'static str,
     /// Version-rolling mask granted on `mining.configure`, if any.
     mask: Option<&'static str>,
+    /// Refuse this handshake step: "subscribe", "authorize", or "noid"
+    /// (every request answered with an error and no id, like Braiins).
+    refuse: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +92,22 @@ async fn fake_pool(cfg: PoolCfg, seen: mpsc::UnboundedSender<Seen>) -> String {
                     // is treated as no id, and the request is refused.
                     if id.as_u64().is_some_and(|i| i > u64::from(u32::MAX)) {
                         let l = json!({"id": null, "result": null, "error": [19, "RequestWithNoId", null]});
+                        w.write_all(format!("{l}\n").as_bytes()).await.unwrap();
+                        continue;
+                    }
+                    let refusal = match (cfg.refuse, method) {
+                        (Some("noid"), _) => Some(
+                            json!({"id": null, "result": null, "error": [19, "RequestWithNoId", null]}),
+                        ),
+                        (Some("subscribe"), "mining.subscribe") => {
+                            Some(json!({"id": id, "result": null, "error": [20, "no", null]}))
+                        }
+                        (Some("authorize"), "mining.authorize") => Some(
+                            json!({"id": id, "result": false, "error": [24, "unauthorized", null]}),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(l) = refusal {
                         w.write_all(format!("{l}\n").as_bytes()).await.unwrap();
                         continue;
                     }
@@ -335,6 +354,7 @@ fn default_cfg() -> PoolCfg {
         coinb1: "01aa",
         coinb2: "02bb",
         mask: Some("1fffe000"),
+        refuse: None,
     }
 }
 
@@ -350,6 +370,7 @@ fn redeemer_cfg() -> PoolCfg {
         coinb1: "03cc",
         coinb2: "04dd",
         mask: Some("1fffe000"),
+        refuse: None,
     }
 }
 
@@ -366,7 +387,11 @@ async fn setup(redeemer: PoolCfg) -> Setup {
     let default_pool = fake_pool(default_cfg(), tx.clone()).await;
     let redeemer = fake_pool(redeemer, tx).await;
     let ledger = Arc::new(RedemptionLedger::new());
-    let router = Arc::new(Router::new(default_pool, ledger.clone()));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true),
+    );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let (proxy, metrics) = spawn_proxy(router, Some(credit)).await;
     Setup {
@@ -599,12 +624,15 @@ async fn home_pool_miner_idles_at_home_and_is_borrowed_for_redemptions() {
     let redeemer = fake_pool(redeemer_cfg(), tx).await;
     let ledger = Arc::new(RedemptionLedger::new());
     let router = Arc::new(
-        Router::new(default_pool, ledger.clone()).with_home_pools(HomeConfig {
-            solo_upstream: None,
-            allowed_hosts: vec!["127.0.0.1".into()],
-            operator_secret_sha256: None,
-            operator_worker: None,
-        }),
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_home_pools(HomeConfig {
+                solo_upstream: None,
+                allowed_hosts: vec!["127.0.0.1".into()],
+                operator_secret_sha256: None,
+                operator_worker: None,
+            }),
     );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let (proxy, _metrics) = spawn_proxy(router.clone(), Some(credit)).await;
@@ -654,6 +682,21 @@ async fn home_pool_miner_idles_at_home_and_is_borrowed_for_redemptions() {
     assert_eq!(sup[0].home_upstream.as_deref(), Some(home_pool.as_str()));
     // Two redeemer shares at 2^19 difficulty; home shares don't count.
     assert_eq!(sup[0].delivered_hashes, 2.0 * (1u64 << 51) as f64);
+    // The control API shows the same, in TH/s and TiH.
+    let control = hashu_proxy::control::ControlState {
+        ledger: ledger.clone(),
+        metrics: Arc::new(ProxyMetrics::default()),
+        default_upstream: String::new(),
+        audit: Arc::new(hashu_proxy::audit::ShareAudit::new()),
+        allow_open: false,
+        router: Some(router.clone()),
+    };
+    let (code, v) = hashu_proxy::control::route("GET", "/suppliers", b"", &control);
+    assert_eq!(code, 200);
+    let row = &v["suppliers"][0];
+    assert_eq!(row["supplier"], ADDR, "{v}");
+    assert_eq!(row["delivered_tih"], 2.0 * 2048.0, "{v}");
+    assert_eq!(row["home_upstream"], home_pool.as_str(), "{v}");
 }
 
 /// A miner that isn't a home miner (an account name, no `pool=`) still
@@ -664,8 +707,12 @@ async fn account_miner_still_uses_the_default_pool_with_home_pools_on() {
     let (tx, mut seen) = mpsc::unbounded_channel();
     let default_pool = fake_pool(default_cfg(), tx).await;
     let ledger = Arc::new(RedemptionLedger::new());
-    let router =
-        Arc::new(Router::new(default_pool, ledger.clone()).with_home_pools(HomeConfig::default()));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_home_pools(HomeConfig::default()),
+    );
     let (proxy, _metrics) = spawn_proxy(router, None).await;
     let mut m = Miner::connect(&proxy, None, false).await;
     assert_eq!(recv(&mut seen).await, auth("default", "miner.1"));
@@ -739,10 +786,13 @@ async fn account_miner_without_home_idles_on_the_default_pool() {
     let default_pool = fake_pool(default_cfg(), tx).await;
     let ledger = Arc::new(RedemptionLedger::new());
     let router = Arc::new(
-        Router::new(default_pool, ledger).with_home_pools(HomeConfig {
-            operator_secret_sha256: Some(secret_hash("op-secret")),
-            ..HomeConfig::default()
-        }),
+        Router::new(default_pool, ledger)
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_home_pools(HomeConfig {
+                operator_secret_sha256: Some(secret_hash("op-secret")),
+                ..HomeConfig::default()
+            }),
     );
     let (proxy, _metrics) = spawn_proxy(router, None).await;
 
@@ -781,6 +831,8 @@ async fn supplier_order_is_filled_by_that_suppliers_rig_only() {
     let ledger = Arc::new(RedemptionLedger::new());
     let router = Arc::new(
         Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
             .with_home_pools(HomeConfig {
                 solo_upstream: None,
                 allowed_hosts: vec!["127.0.0.1".into()],
@@ -855,4 +907,36 @@ async fn supplier_order_is_filled_by_that_suppliers_rig_only() {
     let a = sup.iter().find(|s| s.supplier == "alice").unwrap();
     assert!(a.verified);
     assert_eq!(a.delivered_hashes, 2.0 * (1u64 << 51) as f64);
+}
+
+/// A redeemer pool that refuses the handshake (subscribe, authorize, or
+/// every request with no id) never gets the miner, which keeps working
+/// on the default pool.
+#[tokio::test]
+async fn a_pool_that_refuses_the_handshake_keeps_the_miner_on_default() {
+    for refuse in ["subscribe", "authorize", "noid"] {
+        let mut cfg = redeemer_cfg();
+        cfg.refuse = Some(refuse);
+        let mut s = setup(cfg).await;
+        let mut m = Miner::connect(&s.proxy, Some("1fffe000"), false).await;
+        assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
+        let id = open_redemption(&s, &s.redeemer.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cb = m.submit_on(None).await;
+        // The refusing pool may still record an authorize it answered.
+        loop {
+            match recv(&mut s.seen).await {
+                Seen::Auth {
+                    pool: "redeemer", ..
+                } => continue,
+                Seen::Submit { pool, coinbase, .. } => {
+                    assert_eq!((pool, hex::encode(coinbase)), ("default", hex::encode(&cb)));
+                    break;
+                }
+                other => panic!("{refuse}: expected a submit, got {other:?}"),
+            }
+        }
+        assert_eq!(m.submit_result().await, true, "{refuse}");
+        assert_eq!(s.ledger.get(&id).unwrap().accumulated_hashes, 0, "{refuse}");
+    }
 }

@@ -12,7 +12,9 @@
 
 pub mod checkout;
 pub mod config;
+pub mod ehash_swap;
 pub mod epochs;
+pub mod expired;
 pub mod inbox;
 pub mod init;
 pub mod landing;
@@ -29,7 +31,11 @@ pub mod paid;
 pub mod planner;
 pub mod proxy;
 pub mod redeem_request;
+pub mod refusals;
 pub mod reliability;
+pub mod sat_buy;
+pub mod sat_mints;
+pub mod share_stream;
 pub mod stratum_addr;
 pub mod supplier;
 pub mod supply;

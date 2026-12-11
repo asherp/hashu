@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use bip157::chain::{BlockHeaderChanges, ChainState, IndexedHeader};
-use bip157::{Builder, Client, Event, HashCheckpoint, Requester, TrustedPeer};
+use bip157::{Builder, Client, Event, HashCheckpoint, Requester, SyncUpdate, TrustedPeer};
 use bitcoin::consensus::encode;
 use bitcoin::{Address, Block, BlockHash, Network, ScriptBuf};
 use cdk::cdk_payment::Error;
@@ -240,7 +240,10 @@ impl CbfSource {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn save(&self, state: &State) {
@@ -361,28 +364,34 @@ impl CbfSource {
                 Event::ChainUpdate(BlockHeaderChanges::Reorganized {
                     reorganized,
                     accepted: _,
-                }) => {
-                    let removed: HashSet<String> = reorganized
-                        .iter()
-                        .map(|h| h.block_hash().to_string())
-                        .collect();
-                    let lowest = reorganized.iter().map(|h| h.height).min().unwrap_or(0);
-                    tracing::warn!(blocks = removed.len(), lowest, "light client saw a reorg");
-                    let mut st = self.lock();
-                    st.unwind(&removed, lowest);
-                    self.save(&st);
-                }
+                }) => self.on_reorg(&reorganized),
                 Event::ChainUpdate(_) => {}
-                Event::FiltersSynced(u) => {
-                    let mut st = self.lock();
-                    st.synced = Some(u.tip().height);
-                    st.headers = u.recent_history().clone();
-                    self.save(&st);
-                    tracing::debug!(height = u.tip().height, "light client synced");
-                }
+                Event::FiltersSynced(u) => self.on_synced(&u),
             }
         }
         tracing::warn!(network = %self.inner.network, "light client event stream ended");
+    }
+
+    /// Blocks left the best chain: forget payments found in them.
+    fn on_reorg(&self, reorganized: &[IndexedHeader]) {
+        let removed: HashSet<String> = reorganized
+            .iter()
+            .map(|h| h.block_hash().to_string())
+            .collect();
+        let lowest = reorganized.iter().map(|h| h.height).min().unwrap_or(0);
+        tracing::warn!(blocks = removed.len(), lowest, "light client saw a reorg");
+        let mut st = self.lock();
+        st.unwind(&removed, lowest);
+        self.save(&st);
+    }
+
+    /// Every filter up to the tip has been checked: payments now count.
+    fn on_synced(&self, u: &SyncUpdate) {
+        let mut st = self.lock();
+        st.synced = Some(u.tip().height);
+        st.headers = u.recent_history().clone();
+        self.save(&st);
+        tracing::debug!(height = u.tip().height, "light client synced");
     }
 }
 
@@ -589,5 +598,117 @@ mod tests {
     async fn not_synced_is_an_error_not_zero() {
         let src = CbfSource::new(Network::Regtest, None).unwrap();
         assert!(src.received(&addr(), 1, 0).await.is_err());
+    }
+
+    #[test]
+    fn a_bad_saved_file_is_an_error_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CbfSource::state_path(dir.path(), Network::Signet);
+        assert!(path.ends_with("onchain-cbf-signet.json"));
+        let fresh = CbfSource::new(Network::Signet, Some(path.clone())).unwrap();
+        assert_eq!(fresh.network(), Network::Signet);
+        assert!(!fresh.has_saved_tip());
+        assert_eq!(fresh.synced_height(), None);
+
+        std::fs::write(&path, b"not json").unwrap();
+        let e = CbfSource::new(Network::Signet, Some(path.clone())).unwrap_err();
+        assert!(e.starts_with("read "), "{e}");
+        std::fs::write(&path, br#"{"headers":[[5,"zz"]]}"#).unwrap();
+        let e = CbfSource::new(Network::Signet, Some(path)).unwrap_err();
+        assert!(e.contains("header 5"), "{e}");
+        // A directory where the file should be: a read error, not "missing".
+        assert!(CbfSource::new(Network::Signet, Some(dir.path().to_path_buf())).is_err());
+    }
+
+    #[test]
+    fn saving_into_a_missing_directory_is_logged_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone").join("state.json");
+        let src = CbfSource::new(Network::Regtest, Some(path.clone())).unwrap();
+        src.save(&src.lock());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn payments_count_once_synced_and_reorgs_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CbfSource::state_path(dir.path(), Network::Regtest);
+        let src = CbfSource::new(Network::Regtest, Some(path.clone())).unwrap();
+        let s = script_for(&addr(), Network::Regtest).unwrap();
+        src.watch(&s, &addr(), false);
+        // Watching it again, or as an older order's address before any
+        // scan has started, changes nothing.
+        src.watch(&s, &addr(), true);
+        assert!(src.tip_height().await.is_err());
+
+        let b1 = block(1, vec![(s.clone(), 600)]);
+        let b2 = block(2, vec![(s.clone(), 400)]);
+        {
+            let mut st = src.lock();
+            st.apply_block(10, &b1);
+            st.apply_block(11, &b2);
+        }
+        let history = BTreeMap::from([(10, b1.header), (11, b2.header)]);
+        src.on_synced(&SyncUpdate {
+            tip: HashCheckpoint::new(11, b2.block_hash()),
+            recent_history: history,
+        });
+        assert_eq!(src.synced_height(), Some(11));
+        assert_eq!(src.tip_height().await.unwrap(), 11);
+        let (r, _) = src.received(&addr(), 1, 0).await.unwrap();
+        assert_eq!(r.confirmed, 1_000);
+
+        src.on_reorg(&[IndexedHeader {
+            height: 11,
+            header: b2.header,
+        }]);
+        assert_eq!(src.synced_height(), Some(10));
+        assert_eq!(src.received(&addr(), 1, 0).await.unwrap().0.confirmed, 600);
+
+        // What was saved survives a restart: the tip and the 600 sats.
+        let again = CbfSource::new(Network::Regtest, Some(path)).unwrap();
+        assert!(again.has_saved_tip());
+        assert_eq!(again.lock().hits[&addr()].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn starting_needs_a_place_to_begin() {
+        let main = CbfSource::new(Network::Bitcoin, None).unwrap();
+        let e = main.start(&CbfConfig::default()).unwrap_err();
+        assert!(e.contains("HASHU_ONCHAIN_CHECKPOINT"), "{e}");
+
+        // A checkpoint, pinned peers and a proxy: the client starts (it
+        // can't reach anyone here, which is fine).
+        let (h, hash) = parse_checkpoint(
+            "200000:000000000000000000010538edbfd2d5b809a33dd83f284aeea41c6d0d96968a",
+        )
+        .unwrap();
+        let signet = CbfSource::new(Network::Signet, None).unwrap();
+        signet
+            .start(&CbfConfig {
+                peers: parse_peers("127.0.0.1:1").unwrap(),
+                socks5: Some("127.0.0.1:2".parse().unwrap()),
+                checkpoint: Some((h, hash)),
+            })
+            .unwrap();
+        assert_eq!(signet.inner.run_from.get(), Some(&200_000));
+        // An older order's address added now asks for a rescan.
+        let s = script_for(&addr(), Network::Regtest).unwrap();
+        signet.watch(&s, &addr(), true);
+
+        // Regtest starts from genesis; a saved tip resumes from there.
+        let regtest = CbfSource::new(Network::Regtest, None).unwrap();
+        regtest.start(&CbfConfig::default()).unwrap();
+        assert_eq!(regtest.inner.run_from.get(), Some(&0));
+        let resumed = CbfSource::new(Network::Regtest, None).unwrap();
+        resumed.lock().headers.insert(42, block(9, vec![]).header);
+        resumed.start(&CbfConfig::default()).unwrap();
+        assert_eq!(resumed.inner.run_from.get(), Some(&42));
+    }
+
+    #[test]
+    fn an_address_for_another_network_is_refused() {
+        assert!(script_for(&addr(), Network::Bitcoin).is_err());
+        assert!(script_for("not an address", Network::Regtest).is_err());
     }
 }

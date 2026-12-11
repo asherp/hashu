@@ -38,10 +38,104 @@ mint and phoenixd state): see [DIGITALOCEAN.md](DIGITALOCEAN.md).
 | 3334 | compose network only | control API + operator GUI (behind Caddy) |
 | 9740 | compose network only | phoenixd HTTP API |
 | `mdk:3030` | behind Caddy at `https://$HASHU_MDK_DOMAIN/` | optional MDK dashboard demo (`COMPOSE_PROFILES=mdk`; `/mdk` on the mint redirects there) |
+| `caddy:8080` | compose network only | the same site over plain HTTP for the optional `tor` service, which serves it at `http://<key>.onion` ([Tor](#tor-onion-address)) |
 
 phoenixd never gets a host port. Hashu talks to it with phoenixd's
 **limited-access** password, which can create invoices and read payments
 but cannot send, so even a compromised mint cannot spend the wallet.
+
+## Quick start
+
+On a fresh Ubuntu or Debian server (2 GB RAM is enough) whose ports 22,
+80, 443 and 3335 are open, with an A record for your mine's domain
+pointing at it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/asherp/hashu/main/deploy/install.sh | sudo bash -s -- --auto-update
+```
+
+[`install.sh`](install.sh) installs Docker if needed, clones the code to
+`/opt/hashu`, asks for the two settings only you can choose (the mine's
+domain and the pool your rigs mine to when idle), generates the phoenixd,
+database and operator passwords into `deploy/.env` (mode 600), pulls the
+published images and starts the stack. It prints the operator password
+once: store it. Then back up the two seeds (step 4 below). An existing
+`.env` is kept, so running it again only updates and restarts.
+
+Without a terminal (cloud-init, scripts) it takes the answers from the
+environment and stops naming any that is missing: `HASHU_DOMAIN`,
+`HASHU_UPSTREAM`, optionally `OPERATOR_PASSWORD`, `HASHU_MINT_NAME`,
+`HASHU_MINT_CONTACT`. [`cloud-init.yaml`](cloud-init.yaml) is a template
+to paste as a new server's user data, so it comes up running.
+
+Everything optional (payment rails, pricing, your rigs' secret,
+suppliers, terms) is a line in `deploy/.env`, listed below; after an
+edit, `docker compose up -d` applies it.
+
+### Updates
+
+[`deploy.sh`](deploy.sh) deploys new images safely:
+
+```bash
+/opt/hashu/deploy/deploy.sh --git      # --dry-run shows what would change
+```
+
+It pulls the code and images and restarts only the services whose image or
+compose definition changed. When the mint image changed, it stops `hashu`
+and archives its data volume (mint seed, cdk database, redemption journal)
+to `deploy/backups/` before the new version can migrate the database,
+keeping the newest 10.
+
+Deploys restart the mint over open orders. Redemptions can last days, so
+the timer and the GitHub workflow run `deploy.sh --force`: each open
+redemption resumes from the ledger (`redemptions.jsonl`) while the relay
+holds its rigs and resumes them within 5 to 15 seconds, so an order loses
+only those seconds of delivery. `deploy.sh` logs how many it restarted
+over, and once the new mint answers it checks that the mint reports the
+same number open, failing loudly if not. Run by hand without `--force`, it
+waits for open redemptions to finish instead (`--wait`, default an hour,
+then exits 75 and changes nothing).
+
+`install.sh --auto-update` runs `deploy.sh --git --force` every 15 minutes
+from a systemd timer (`systemctl list-timers hashu-deploy.timer`, logs in
+`journalctl -u hashu-deploy`). Running `install.sh` on a server that
+already has a `.env` updates the running mine through `deploy.sh --force`
+too, so it never restarts the mint without a backup. The timer's command
+is written only by `install.sh`: after upgrading from a version whose
+timer waited for redemptions, run `install.sh --auto-update` once more.
+
+#### Deploy from GitHub
+
+To have each release land as soon as its images are published (every
+push to main, and the `wallet_only` runs a wallet merge starts), let
+[`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) run
+`deploy.sh --git --force` over SSH. Keep the timer too, as a fallback for
+a missed run.
+
+1. On the server, make a key for GitHub that may only run
+   [`ssh-deploy.sh`](ssh-deploy.sh), a forced command that accepts
+   `deploy.sh`'s options and nothing else (use your checkout's path):
+
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C github-deploy -f /root/github-deploy
+   echo "restrict,command=\"/opt/hashu/deploy/ssh-deploy.sh\" $(cat /root/github-deploy.pub)" >> /root/.ssh/authorized_keys
+   cat /root/github-deploy            # -> DEPLOY_SSH_KEY, then: shred -u /root/github-deploy
+   ssh-keyscan -t ed25519 localhost | sed "s/^localhost/<your server address>/"   # -> DEPLOY_KNOWN_HOSTS
+   ```
+
+2. In your repository, Settings > Secrets and variables > Actions, add
+   `DEPLOY_HOST` (the server's address), `DEPLOY_SSH_KEY`,
+   `DEPLOY_KNOWN_HOSTS`, and `DEPLOY_DIR` if the checkout isn't
+   `/opt/hashu` (`DEPLOY_USER` if not root).
+3. Actions > deploy > Run workflow. The log shows what changed, or
+   "already up to date".
+
+To pin a build, set `HASHU_IMAGE_TAG=sha-<commit>` in `.env`. To restore a
+backup: `docker compose stop hashu`, then
+`docker run --rm -v hashu_hashu_data:/data -v /opt/hashu/deploy/backups:/b alpine:3 sh -c 'find /data -mindepth 1 -delete && tar xzf /b/<archive> -C /data'`,
+then `docker compose up -d hashu`.
+
+The sections from "Configuration" on cover the same steps by hand.
 
 ## Configuration
 
@@ -69,6 +163,7 @@ again at startup, so running them without compose fails the same way.
 | `HASHU_SUPPLIERS_FILE` | no | Registered suppliers (JSON in the data volume, e.g. `/data/suppliers.json`; see [docs/mine/bitaxe.md](../docs/mine/bitaxe.md)). Each gets its own mint at `<name>.$HASHU_SUPPLIER_DOMAIN` (or `<name>.$HASHU_DOMAIN` when that is unset); add a wildcard A record for it. Unset: none. |
 | `HASHU_SUPPLIER_DOMAIN` | no | Domain supplier mints are named under, e.g. `example.com` for `alice.example.com` (hashu.io uses `hashu.io`). Needs a wildcard A record `*.$HASHU_SUPPLIER_DOMAIN`; certificates are issued per registered name on demand. Sign-up refuses reserved names (`app`, `www`, `mint`, `api`, `pool`, `wallet`, ...). `<name>.$HASHU_DOMAIN` keeps answering for mints made before. Unset: `<name>.$HASHU_DOMAIN`. |
 | `HASHU_ENCRYPTED_POOLS_ONLY` | no | `true`: redeem only to pools the proxy reaches encrypted, `stratum+ssl://` (TLS, certificate checked) or `stratum2+tcp://` (Stratum V2). Quotes and pool changes naming a plain `stratum+tcp://` main or backup pool are refused. Default `false`: plain pools are accepted, and the wallet's pool check warns about them. Plain Stratum V1 can be hijacked in transit ([Braiins, 2026-11-25](https://braiins.com/blog/bitcoin-hashrate-hijacking-unencrypted-stratum-v1)). |
+| `HASHU_ALLOW_PRIVATE_POOLS` | no | `true` lets redeemers' pools (and the wallet's pool check) be on private addresses: loopback, LAN, container networks. Only for local testing. Default `false`: the proxy resolves a redeemer's pool once and dials it only if every address is public, so a buyer can't point the mine into its own network. Pools the operator sets (`HASHU_UPSTREAM`, home pools) may be anywhere. |
 | `HASHU_HOME_SOLO_UPSTREAM`, `HASHU_HOME_POOLS`, `HASHU_HOME_POOLS_OFF` | no | Home pools for Bitaxes ([docs/mine/bitaxe.md](../docs/mine/bitaxe.md)): default solo pool `solo.ckpool.org:3333`, allowed `pool=` hosts (public pools), or `true` to turn home pools off. |
 | `HASHU_WAITLIST` | no | `true` serves the hosted-mint waitlist for miners at `/waitlist/` (email, Nostr npub or other contact, plus optional mint name, hashrate in TH/s, PH/s or EH/s, commitment horizon, payout preferences (any of several) and note; no IPs stored; rate limited). Sign-ups go to `waitlist.jsonl` in the data volume and are listed, exported as CSV and deleted at `/operator/waitlist`. Default `false`. |
 | `HASHU_NOSTR_RELAYS` | no | Nostr relays each hourly reliability record is posted to (comma separated). Default: damus, nos.lol, primal. Empty: records are only served by the mint. |
@@ -76,6 +171,7 @@ again at startup, so running them without compose fails the same way.
 | `HASHU_NOSTR_ABOUT` | no | The `about` of the main mint's Nostr profile, exactly as written. Default: "Hashu mints hash vouchers redeemable for hashrate directed at your pool." Supplier mints keep their own. |
 | `HASHU_OTS_CALENDARS` | no | OpenTimestamps calendars that timestamp each hour (comma separated). Default: the two opentimestamps.org pools and eternitywall. Empty: no timestamps. |
 | `HASHU_EPOCHS`, `HASHU_EPOCH_ESPLORA` | no | `true` dates vouchers to Bitcoin difficulty epochs (#126): one TiH keyset per 2,016-block epoch, live sales only for the current epoch (the stock covers what is left of it), and melt method `epoch` converts expired vouchers to the current epoch or the next one with room. State in `epochs.json` in the data volume; see `/v1/hashu/epochs`. Vouchers sold before it was turned on stay perpetual. The chain tip comes from `HASHU_EPOCH_ESPLORA` (default Blockstream mainnet). Default `false`. |
+| `HASHU_EXPIRED_POOL_MINT`, `HASHU_EXPIRED_POOL_STRATUM`, `HASHU_EXPIRED_POOL_WORKER` | no | Designated pool for expired epochs (#228), with `HASHU_EPOCHS=true`: the pool's mint (a Hashpool mint) and its Stratum endpoint, both or neither. When an epoch ends its keyset is sealed (no swaps, conversions or hashrate redemptions), the mine opens its own redemption for the epoch's unspent TiH into that pool as `<key>.<worker>` (key derived from the mint seed; worker default `hashu`), ramps under three times the rate the pool has seen it hold, and keeps the ehash the pool pays per epoch in `expired-ehash.json` (back it up with the seed). Holders claim a pro-rata share with melt method `expired` and fetch it at `/v1/hashu/epochs/claim/{quote}`. Epochs that ended before the pool was set keep 1:1 conversion. Unset: expired vouchers convert 1:1. |
 | `HASHU_STRATUM_PORT` | no | Host port for miners, default `3335`. |
 | `HASHU_RELAY_HOLD_SECS` | no | How long the Stratum relay holds a miner while `hashu` is down (deploy, crash) before closing its connection, default `300`. |
 | `HASHU_STRATUM_URL` | no | The Stratum address miners are told to use: `/checkout/api/info` (`stratum`), the operator dashboard's Stratum tile, the waitlist page and supplier sign-up. Default `stratum+tcp://$HASHU_DOMAIN:$HASHU_STRATUM_PORT`; set it only if miners reach the proxy under another host or port (a load balancer, a different DNS name). |
@@ -85,6 +181,7 @@ again at startup, so running them without compose fails the same way.
 | `HASHU_ONCHAIN_XPUB` | no | On-chain bitcoin rail, on when set: the operator's account xpub (zpub/xpub, vpub/tpub for Testnet4, or a single-key descriptor). Each order gets a fresh address from it; the mint holds no key and never pays out. `HASHU_ONCHAIN_ADDRESS_TYPE` (plain xpub/tpub: `p2wpkh` default, `p2tr`, `p2sh-p2wpkh`, `p2pkh`), `HASHU_ONCHAIN_NETWORK` (test keys: `testnet4` default), `HASHU_ONCHAIN_ESPLORA` (default: public API for the network), `HASHU_ONCHAIN_CONFIRMATIONS` (1), `HASHU_ONCHAIN_MIN_SATS` (10000), `HASHU_ONCHAIN_MAX_OPEN` (20 unpaid orders at once; addresses are never reused, so if abandoned orders leave 20+ unused in a row the mine warns you to raise your wallet's gap limit), `HASHU_ONCHAIN_EPOCH_BRANCHES` (`false`; `true` derives `<xpub>/N/i` for orders opened in difficulty epoch N, so each branch's birthday is height N×2016, but the wallet must import `wpkh(<xpub>/N/*)` per epoch to see the coins). Payments are found by a BIP-157/158 light client (`HASHU_ONCHAIN_BACKEND=cbf`, default) that matches compact filters locally, at 1+ confirmations, never the mempool; `HASHU_ONCHAIN_PEERS` pins peers (`ip:port`, e.g. your own Core with `peerblockfilters=1`), `HASHU_ONCHAIN_PROXY` a SOCKS5/Tor proxy, `HASHU_ONCHAIN_CHECKPOINT` (`height:hash`) the first-run start (default: the start of the current difficulty epoch, since no order predates it; only that block's hash is asked from Esplora). `esplora` looks up each address on the Esplora server instead. Suppliers set their own xpub at sign-up or on their dashboard. |
 | `MRR_API_KEY`, `MRR_API_SECRET`, `HASHU_MRR_RENTAL_IDS` | no | Capacity from your MiningRigRentals rentals (or set them in the operator GUI). |
 | `HASHU_HEAT_J_PER_TH` | no | Heat estimate default, 30 J/TH. |
+| `COMPOSE_PROFILES=tor` | no | Also serve the mine as a Tor onion service, see [Tor](#tor-onion-address). Combine profiles with commas: `COMPOSE_PROFILES=tor,mdk`. |
 | `COMPOSE_PROFILES=mdk` + `HASHU_MDK_DOMAIN`, `MDK_DEMO_USER`, `MDK_DEMO_PASSWORD` | no | The mock MDK dashboard demo. Off by default; when on, all three are required. |
 | `HASHU_APP_DOMAIN` | no | Serves the [hashu.me wallet](https://github.com/asherp/hashu.me) (built into the caddy image) on this host, e.g. `app.hashu.io`. Needs an A record pointing here. The mint's landing and checkout pages then link to it ("Open wallet", "Open in wallet" for tokens). Unset: no wallet. |
 | `HASHU_SELLER_NAME` | no | Legal name of the seller of this mint's vouchers, e.g. `Example Mining, LLC`, named on the checkout page. Unset: no seller line. |
@@ -540,6 +637,30 @@ sold: the mint refuses quotes and the checkout and landing page show
 "Sold out" with the buy button off. Set `{"limit": false}` (Capacity
 card → Off) only to sell without a cap, for example in local testing.
 
+## Tor (onion address)
+
+With `COMPOSE_PROFILES=tor` in `.env`, `docker compose up -d` also starts
+`tor`, an onion service for the mine. Buyers and wallets can then reach
+the landing page, checkout and Cashu API at `http://<key>.onion` without
+showing the mine their IP address. Tor encrypts the connection end to end
+and the address is the key, so it needs no certificate.
+
+- Outbound only: no port opens on the host. tor forwards to `caddy:8080`
+  on the compose network.
+- `/operator/` answers 404 over Tor. Every onion visitor reaches the mine
+  from the same address, so one wrong password would lock them all out.
+  Sign in on the clearnet host or the operator app.
+- The mine lists `http://<key>.onion` in its info (NUT-06 `urls`) after
+  `https://$HASHU_DOMAIN`. Tokens still name `https://$HASHU_DOMAIN`, so
+  vouchers stay the same mine whichever way a wallet reaches it.
+- Find the address: `docker compose logs tor | grep onion`, or
+  `curl -s https://$HASHU_DOMAIN/v1/info | jq .urls`.
+- **Back up the `tor_keys` volume.** The key is the address: lose it and
+  the mine gets a new .onion.
+- Turning Tor off: remove the profile, then `docker compose up -d
+  --remove-orphans` and `docker volume rm hashu_onion` so the mine stops
+  listing the old address at its next restart.
+
 ## Operations
 
 ```bash
@@ -548,8 +669,9 @@ docker compose logs -f hashu            # mint + proxy
 docker compose logs -f relay            # miners' connections (resumes across deploys)
 docker compose logs -f phoenixd
 docker compose restart hashu            # open redemptions resume after the restart
-# deploy a new version: CI-published images (after the `images` workflow is green)
-git pull && docker compose pull && docker compose up -d
+# deploy a new version: CI-published images (after the `images` workflow is green),
+# backing up the mint first; open redemptions resume (see "Updates")
+./deploy.sh --git --force
 # or build from this checkout
 git pull && docker compose up -d --build
 ```

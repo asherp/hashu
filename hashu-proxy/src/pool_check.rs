@@ -93,6 +93,17 @@ pub fn transport_of(pool_url: &str) -> Option<Transport> {
 /// Dial `pool_url`, subscribe and authorize `worker`. Never errors: a
 /// failure is a [`PoolCheck`] with `ok: false`.
 pub async fn check_pool(pool_url: &str, worker: &str, password: Option<&str>) -> PoolCheck {
+    check_pool_reach(pool_url, worker, password, upstream::Reach::Any).await
+}
+
+/// [`check_pool`] dialing only what `reach` allows: a check anyone can
+/// ask for uses [`upstream::Reach::PublicOnly`].
+pub async fn check_pool_reach(
+    pool_url: &str,
+    worker: &str,
+    password: Option<&str>,
+    reach: upstream::Reach,
+) -> PoolCheck {
     let start = Instant::now();
     let Some(transport) = transport_of(pool_url) else {
         return PoolCheck {
@@ -105,7 +116,7 @@ pub async fn check_pool(pool_url: &str, worker: &str, password: Option<&str>) ->
             elapsed_ms: 0,
         };
     };
-    let outcome = tokio::time::timeout(CHECK_TIMEOUT, handshake(pool_url, worker, password))
+    let outcome = tokio::time::timeout(CHECK_TIMEOUT, handshake(pool_url, worker, password, reach))
         .await
         .unwrap_or_else(|_| {
             Err((
@@ -132,9 +143,10 @@ async fn handshake(
     pool_url: &str,
     worker: &str,
     password: Option<&str>,
+    reach: upstream::Reach,
 ) -> Result<(), (Stage, String)> {
     let up = normalize_upstream(pool_url).ok_or((Stage::Url, "bad pool URL".to_string()))?;
-    let stream = upstream::dial(&up)
+    let stream = upstream::dial_reach(&up, reach)
         .await
         .map_err(|e| (Stage::Connect, format!("could not connect: {e}")))?;
     let (r, mut w) = tokio::io::split(stream);
@@ -251,6 +263,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_public_only_check_never_dials_a_private_pool() {
+        let c = check_pool_reach(
+            "stratum+tcp://127.0.0.1:3333",
+            "w",
+            None,
+            upstream::Reach::PublicOnly,
+        )
+        .await;
+        assert!(!c.ok);
+        assert_eq!(c.stage, Some(Stage::Connect));
+        assert!(
+            c.error.as_deref().unwrap().contains("not a public address"),
+            "{c:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn accepted_worker_on_plain_pool_passes_with_a_warning() {
         let url = mock_pool().await;
         let c = check_pool(&url, "good", None).await;
@@ -281,6 +310,67 @@ mod tests {
         let c = check_pool(&format!("stratum+tcp://127.0.0.1:{port}"), "good", None).await;
         assert!(!c.ok);
         assert_eq!(c.stage, Some(Stage::Connect));
+    }
+
+    /// A pool that answers each request with the next canned line, then
+    /// closes.
+    async fn scripted_pool(replies: Vec<String>) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            for reply in replies {
+                if lines.next_line().await.ok().flatten().is_none() {
+                    return;
+                }
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        format!("stratum+tcp://{addr}")
+    }
+
+    #[tokio::test]
+    async fn every_way_a_pool_can_say_no() {
+        let c = check_pool("http://pool.example", "w", None).await;
+        assert_eq!((c.ok, c.stage), (false, Some(Stage::Url)));
+
+        let url = scripted_pool(vec![
+            json!({"id": 1, "error": {"message": "go away"}}).to_string()
+        ])
+        .await;
+        let c = check_pool(&url, "w", None).await;
+        assert_eq!(c.stage, Some(Stage::Subscribe));
+        assert!(c.error.unwrap().contains("go away"));
+
+        let ok_sub = json!({"id": 1, "result": [[], "00", 4], "error": null}).to_string();
+        let url = scripted_pool(vec!["not json".into(), ok_sub.clone()]).await;
+        let c = check_pool(&url, "w", Some("x")).await;
+        assert_eq!(c.stage, Some(Stage::Authorize));
+        assert!(c.error.unwrap().contains("closed"));
+
+        let url = scripted_pool(vec![
+            ok_sub.clone(),
+            json!({"id": 2, "result": false, "error": null}).to_string(),
+        ])
+        .await;
+        let c = check_pool(&url, "w", None).await;
+        assert_eq!(c.stage, Some(Stage::Authorize));
+
+        for (err, says) in [
+            (json!("plain"), "plain"),
+            (json!([21]), "[21]"),
+            (json!({"code": 1}), "code"),
+        ] {
+            let url = scripted_pool(vec![
+                ok_sub.clone(),
+                json!({"id": 2, "result": null, "error": err}).to_string(),
+            ])
+            .await;
+            let c = check_pool(&url, "w", None).await;
+            assert!(c.error.unwrap().contains(says));
+        }
     }
 
     #[test]

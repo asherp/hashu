@@ -137,8 +137,9 @@ Three volumes hold state. Copy all three:
 | `hashu_hashu_data` | `seed.hex` (mint signing key), `mint.sqlite` (keysets, quotes, spent proofs), `redemptions.jsonl`, `share-audit.jsonl`, `capacity.json`, `operator-settings.json` | Outstanding TiH vouchers can no longer be verified, spent proofs could be double-spent. **Must be copied** |
 | `hashu_caddy_data` | Let's Encrypt certificates and account | Nothing serious: Caddy re-issues once DNS points at the droplet. Copying it gives HTTPS immediately |
 
-Best time: no open redemption (`curl -s https://mint.hashu.io/control/status`).
-If one is open it resumes on the droplet, it just pauses for the downtime.
+Open redemptions don't need to finish first: each resumes on the droplet
+from the copied ledger (`redemptions.jsonl`), and loses only the downtime's
+delivery (`curl -s https://mint.hashu.io/control/status` shows them).
 
 **On the devbox**, stop the stack (no `-v`!) and archive the volumes:
 
@@ -230,11 +231,13 @@ part of this stack.
   `docker compose -f ~/hashu/deploy/docker-compose.yml rm -f` on the devbox
   (removes containers, keeps volumes as a cold backup). Delete the devbox
   volumes and the `.tgz` files only after a few days of the droplet running.
-- Deploys: merge to main, wait for the `images` workflow to go green, then
-  on the droplet:
-  `cd ~/hashu && git pull && docker compose -f deploy/docker-compose.yml pull && docker compose -f deploy/docker-compose.yml up -d`.
-  (`git pull` keeps the compose file and `.env.example` in step with the
-  images.) Caddy routes, slide and site edits go live the same way, since the
+- Deploys: `deploy/install.sh --auto-update` on the droplet (keeps `.env`)
+  installs a timer that deploys new images every 15 minutes, and the GitHub
+  `deploy` workflow deploys right after each `images` run (README,
+  "Updates"). Both restart the mint over open orders, which resume from the
+  ledger with a few seconds of lost delivery. By hand:
+  `~/hashu/deploy/deploy.sh --git --force` (`--git` keeps the compose file
+  and `.env.example` in step with the images). Caddy routes, slide and site edits go live the same way, since the
   Caddyfile, deck and site are all baked into `hashu-caddy`.
 - Backups: droplet backups are weekly snapshots. The seeds are what matter,
   and they don't change, so keep the offline copies from README §4. For

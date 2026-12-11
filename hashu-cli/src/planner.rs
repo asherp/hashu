@@ -357,4 +357,36 @@ mod tests {
         assert!(parse_changes(json!({"x": 1}).as_object().unwrap()).is_err());
         assert!(parse_changes(json!({"12": "5"}).as_object().unwrap()).is_err());
     }
+
+    #[tokio::test]
+    async fn the_routes_answer_errors_and_wait_for_the_chain() {
+        let d = tmp("routes");
+        let p = Arc::new(planner(&d, 0.0));
+        let body = |r: Response| async move {
+            let status = r.status();
+            let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&b).unwrap())
+        };
+        let (s, _) = body(post_plan(State(p.clone()), "{".into()).await).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, v) = body(post_plan(State(p.clone()), r#"{"nope":1}"#.into()).await).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        let (s, v) = body(post_plan(State(p.clone()), r#"{"epochs":{"11":3}}"#.into()).await).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["upcoming"][1]["planned_ths"], 3.0);
+        let (s, v) = body(get_plan(State(p.clone())).await).await;
+        assert_eq!((s, v["epoch"].clone()), (StatusCode::OK, json!(10)));
+
+        // Before the clock has read the chain: unavailable.
+        let unread = Planner {
+            plan: p.plan.clone(),
+            epochs: Arc::new(Epochs::open(&[7u8; 32], vec![1, 2, 4], None).unwrap()),
+            measured: Arc::new(|| None),
+            record: None,
+        };
+        let (s, v) = body(get_plan(State(Arc::new(unread))).await).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["detail"].as_str().unwrap().contains("not read the chain"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

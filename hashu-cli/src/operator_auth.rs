@@ -134,7 +134,7 @@ impl OperatorAuth {
         if let Some(l) = &self.login {
             l.app_tokens
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .load(path, now_ms());
         }
         self
@@ -166,7 +166,7 @@ impl OperatorAuth {
             (Some(l), Some(token)) => l
                 .app_tokens
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .check(token, now_ms()),
             _ => false,
         }
@@ -207,12 +207,12 @@ impl OperatorAuth {
             if app {
                 l.app_tokens
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(&token, now_ms());
             } else {
                 l.sessions
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(token.clone(), Instant::now() + SESSION_TTL);
             }
             LoginResult::Ok(token)
@@ -226,7 +226,7 @@ impl OperatorAuth {
         if let (Some(l), Some(token)) = (&self.login, cookie(headers, COOKIE)) {
             l.sessions
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(token);
         }
     }
@@ -236,7 +236,7 @@ impl OperatorAuth {
         if let (Some(l), Some(token)) = (&self.login, bearer(headers)) {
             l.app_tokens
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(token);
         }
     }
@@ -377,7 +377,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Whether `token` is in `map` and not expired (dropping expired ones).
 fn live(map: &Mutex<HashMap<String, Instant>>, token: &str) -> bool {
     let now = Instant::now();
-    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     m.retain(|_, exp| *exp > now);
     m.contains_key(token)
 }
@@ -392,7 +394,10 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 impl Login {
     fn recent_failures(&self, client: &str) -> usize {
-        let mut f = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = self
+            .failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cutoff = Instant::now().checked_sub(FAILURE_WINDOW);
         f.retain(|_, q| {
             while q.front().is_some_and(|t| cutoff.is_some_and(|c| *t < c)) {
@@ -406,7 +411,7 @@ impl Login {
     fn fail(&self, client: &str) {
         self.failures
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(client.to_string())
             .or_default()
             .push_back(Instant::now());
@@ -450,15 +455,30 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
     host.is_some_and(|h| h.eq_ignore_ascii_case(origin_host))
 }
 
-/// The client as Caddy reports it (it overwrites `X-Forwarded-For`).
-fn client_of(headers: &HeaderMap) -> String {
+/// Who is logging in, for the lockout. Behind Caddy (a peer on loopback
+/// or a private network) that is the first `X-Forwarded-For` value, which
+/// Caddy sets from the real client. A peer on a public address reached the
+/// mine directly: its own address counts and the header is ignored, so it
+/// can't claim a fresh "client" for every guess.
+pub(crate) fn client_of(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> String {
+    if let Some(ip) = peer.filter(|ip| hashu_proxy::upstream::is_public_ip(*ip)) {
+        return ip.to_string();
+    }
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(',').next())
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+        .or_else(|| peer.map(|ip| ip.to_string()))
         .unwrap_or_else(|| "unknown".into())
+}
+
+/// The TCP peer, when the server was started with connect info.
+fn peer_of(req: &Request) -> Option<std::net::IpAddr> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip())
 }
 
 #[derive(serde::Deserialize)]
@@ -510,13 +530,14 @@ fn session_cookie(headers: &HeaderMap, value: &str, max_age: u64) -> String {
 
 async fn handle_login(auth: &OperatorAuth, req: Request) -> Response {
     let headers = req.headers().clone();
+    let peer = peer_of(&req);
     let Ok(Form(f)) = Form::<LoginForm>::from_request(req, &()).await else {
         return login_page(StatusCode::BAD_REQUEST, "Enter the user and password.");
     };
     if f.user.len() > MAX_FIELD || f.password.len() > MAX_FIELD {
         return login_page(StatusCode::BAD_REQUEST, "Wrong user or password.");
     }
-    let client = client_of(&headers);
+    let client = client_of(&headers, peer);
     match auth.login(&client, &f.user, &f.password).await {
         LoginResult::Ok(token) => {
             tracing::info!(%client, "operator logged in");
@@ -561,13 +582,14 @@ fn json_error(status: StatusCode, msg: &str) -> Response {
 /// `POST /api/session` `{ user, password }`: an app token.
 async fn handle_app_login(auth: &OperatorAuth, req: Request) -> Response {
     let headers = req.headers().clone();
+    let peer = peer_of(&req);
     let Ok(axum::Json(f)) = axum::Json::<AppLogin>::from_request(req, &()).await else {
         return json_error(StatusCode::BAD_REQUEST, "send JSON { user, password }");
     };
     if f.user.len() > MAX_FIELD || f.password.len() > MAX_FIELD {
         return json_error(StatusCode::UNAUTHORIZED, "Wrong user or password.");
     }
-    let client = client_of(&headers);
+    let client = client_of(&headers, peer);
     match auth.login_app(&client, &f.user, &f.password).await {
         LoginResult::Ok(token) => {
             tracing::info!(%client, "operator signed in from the app");
@@ -1134,5 +1156,276 @@ mod tests {
         let auth = OperatorAuth::open();
         assert!(auth.authed(&HeaderMap::new()));
         assert!(!auth.login_enabled());
+    }
+
+    /// The login form and the app sign-in through the guard: the page, bad
+    /// and oversized input, wrong passwords until the lockout, and logout.
+    #[tokio::test]
+    async fn login_routes_refuse_bad_input_and_lock_out() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let app = app(OperatorAuth::with_password_hash("operator", &hash).unwrap());
+        let page = Request::builder()
+            .uri("/login")
+            .body(Body::empty())
+            .unwrap();
+        let (st, _, body) = send(&app, page).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains("password"));
+
+        let form = |body: String| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/login")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let json = |body: String| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/session")
+                .header("sec-fetch-site", "cross-site")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let long = "x".repeat(MAX_FIELD + 1);
+        // Not a form at all.
+        let not_form = Request::builder()
+            .method(Method::POST)
+            .uri("/login")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(send(&app, not_form).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            send(&app, form(format!("user={long}&password=p"))).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, json("{".into())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, json(format!(r#"{{"user":"{long}"}}"#))).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        for _ in 0..MAX_FAILURES {
+            let (st, _, _) = send(&app, form("user=operator&password=nope".into())).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        let (st, _, body) = send(&app, form("user=operator&password=hunter22".into())).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        let (st, _, _) = send(
+            &app,
+            json(r#"{"user":"operator","password":"hunter22"}"#.into()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+        let out = Request::builder()
+            .method(Method::POST)
+            .uri("/logout")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        let (st, h, _) = send(&app, out).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert!(h[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
+    }
+
+    /// A client that reaches the mine directly (not through Caddy) can't
+    /// dodge the lockout by sending a new `X-Forwarded-For` with each guess:
+    /// its own address is what counts.
+    #[tokio::test]
+    async fn a_direct_client_cant_rename_itself_past_the_lockout() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = Arc::new(OperatorAuth::with_password_hash("operator", &hash).unwrap());
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "gui" }))
+            .layer(axum::middleware::from_fn_with_state(auth.clone(), guard));
+        let guess = |peer: &str, fwd: String, pw: &str| {
+            let mut r = Request::builder()
+                .method(Method::POST)
+                .uri("/login")
+                .header("sec-fetch-site", "same-origin")
+                .header("x-forwarded-for", fwd)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("user=operator&password={pw}")))
+                .unwrap();
+            r.extensions_mut().insert(axum::extract::ConnectInfo(
+                peer.parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            r
+        };
+        for i in 0..MAX_FAILURES {
+            let r = guess("8.8.4.4:40000", format!("10.0.0.{i}"), "nope");
+            assert_eq!(send(&app, r).await.0, StatusCode::UNAUTHORIZED);
+        }
+        let r = guess("8.8.4.4:40001", "10.9.9.9".into(), "hunter22");
+        assert_eq!(send(&app, r).await.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            auth.login.as_ref().unwrap().recent_failures("8.8.4.4"),
+            MAX_FAILURES
+        );
+        // Behind Caddy (a private peer), each forwarded client is its own.
+        let r = guess("172.18.0.5:5000", "9.9.9.9".into(), "hunter22");
+        assert_eq!(send(&app, r).await.0, StatusCode::SEE_OTHER);
+    }
+
+    /// With login off there is no password to guess: sign-in always fails
+    /// and the login routes are not served.
+    #[tokio::test]
+    async fn login_off_takes_no_password() {
+        let auth = OperatorAuth::open();
+        assert_eq!(auth.login("c", "", "").await, LoginResult::Wrong);
+        assert_eq!(auth.login_app("c", "", "").await, LoginResult::Wrong);
+        // Nothing to sign out of either.
+        auth.logout(&hdrs(&[("cookie", "hashu_operator=x")]));
+        auth.logout_app(&hdrs(&[("authorization", "Bearer x")]));
+        assert!(!auth.authed_bearer(&hdrs(&[("authorization", "Bearer x")])));
+    }
+
+    /// While a password check is running, others wait their turn; one that
+    /// waits too long is told the server is busy, on both sign-in routes,
+    /// and no session is made.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_password_queue_answers_busy() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = Arc::new(OperatorAuth::with_password_hash("operator", &hash).unwrap());
+        let held = auth.login.as_ref().unwrap().checking.try_acquire().unwrap();
+        assert_eq!(
+            auth.login("c", "operator", "hunter22").await,
+            LoginResult::Busy
+        );
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "gui" }))
+            .layer(axum::middleware::from_fn_with_state(auth.clone(), guard));
+        let form = Request::builder()
+            .method(Method::POST)
+            .uri("/login")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("user=operator&password=hunter22"))
+            .unwrap();
+        let (st, h, _) = send(&app, form).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(h.get(header::SET_COOKIE).is_none());
+        let json = Request::builder()
+            .method(Method::POST)
+            .uri("/api/session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"user":"operator","password":"hunter22"}"#))
+            .unwrap();
+        let (st, _, body) = send(&app, json).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!body.contains("token"), "{body}");
+        drop(held);
+        // A busy answer is not a wrong password: no lockout.
+        assert!(auth.login.as_ref().unwrap().recent_failures("c") == 0);
+    }
+
+    /// Wrong passwords count for the window only: once it has passed the
+    /// client may try again, while recent ones still count.
+    #[tokio::test]
+    async fn the_lockout_ends_after_its_window() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = OperatorAuth::with_password_hash("operator", &hash).unwrap();
+        let l = auth.login.as_ref().unwrap();
+        let long_ago = Instant::now() - FAILURE_WINDOW - Duration::from_secs(1);
+        l.failures.lock().unwrap().insert(
+            "old".into(),
+            std::iter::repeat_n(long_ago, MAX_FAILURES).collect(),
+        );
+        assert!(matches!(
+            auth.login("old", "operator", "hunter22").await,
+            LoginResult::Ok(_)
+        ));
+        assert!(l.failures.lock().unwrap().get("old").is_none());
+        // Mixed: the old ones drop, the recent ones stay.
+        let mut q: VecDeque<Instant> = std::iter::repeat_n(long_ago, 3).collect();
+        q.extend(std::iter::repeat_n(Instant::now(), MAX_FAILURES));
+        l.failures.lock().unwrap().insert("new".into(), q);
+        assert_eq!(
+            auth.login("new", "operator", "hunter22").await,
+            LoginResult::Limited
+        );
+        assert_eq!(l.recent_failures("new"), MAX_FAILURES);
+    }
+
+    /// An expired session cookie or a signed-out app token opens nothing.
+    #[tokio::test]
+    async fn expired_and_ended_sessions_are_refused() {
+        let hash = bcrypt::hash("hunter22", 4).unwrap();
+        let auth = OperatorAuth::with_password_hash("operator", &hash).unwrap();
+        let l = auth.login.as_ref().unwrap();
+        l.sessions
+            .lock()
+            .unwrap()
+            .insert("stale".into(), Instant::now() - Duration::from_secs(1));
+        assert!(!auth.authed(&hdrs(&[("cookie", "hashu_operator=stale")])));
+        assert!(
+            l.sessions.lock().unwrap().is_empty(),
+            "expired sessions are dropped"
+        );
+        // An empty cookie value is not a session.
+        assert!(!auth.authed(&hdrs(&[("cookie", "hashu_operator=")])));
+
+        let LoginResult::Ok(token) = auth.login_app("c", "operator", "hunter22").await else {
+            panic!("right password refused");
+        };
+        let bearer = format!("Bearer {token}");
+        let h = hdrs(&[("authorization", &bearer)]);
+        assert!(auth.authed(&h));
+        // A bearer token is not a cookie session, and the reverse.
+        assert!(!auth.authed(&hdrs(&[("cookie", &format!("hashu_operator={token}"))])));
+        assert!(!auth.authed(&hdrs(&[("authorization", "Basic abc")])));
+        assert!(!auth.authed(&hdrs(&[("authorization", "Bearer ")])));
+        let app = app(auth);
+        let out = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/session")
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, out).await.0, StatusCode::NO_CONTENT);
+        let gui = Request::builder()
+            .uri("/")
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, gui).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The lockout is per client as the proxy in front reports it (Caddy
+    /// overwrites `X-Forwarded-For`). Without such a proxy a client could
+    /// pick a new address per guess, so the daemon must not be reached
+    /// directly with login on; see the module docs.
+    #[test]
+    fn the_client_is_the_first_forwarded_address() {
+        assert_eq!(
+            client_of(&hdrs(&[("x-forwarded-for", " 9.9.9.9 , 1.1.1.1")]), None),
+            "9.9.9.9"
+        );
+        assert_eq!(
+            client_of(&hdrs(&[("x-forwarded-for", "")]), None),
+            "unknown"
+        );
+        assert_eq!(client_of(&HeaderMap::new(), None), "unknown");
+        // Behind Caddy (a private or loopback peer) the header names the
+        // client; without one, the peer itself.
+        let caddy = Some("172.18.0.5".parse().unwrap());
+        let fwd = hdrs(&[("x-forwarded-for", "9.9.9.9")]);
+        assert_eq!(client_of(&fwd, caddy), "9.9.9.9");
+        assert_eq!(client_of(&HeaderMap::new(), caddy), "172.18.0.5");
+        // A public peer reached the mine directly: its address counts,
+        // whatever header it sends.
+        let direct = Some("8.8.4.4".parse().unwrap());
+        assert_eq!(client_of(&fwd, direct), "8.8.4.4");
     }
 }

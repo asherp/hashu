@@ -1,0 +1,657 @@
+//! Expired epochs mined into a designated pool, end to end (#228).
+//!
+//! A real cdk mint with epochs on (clock set by hand), a stock cdk wallet
+//! and a Hashpool mint stand-in that really signs. Vouchers sold in epoch
+//! 10 are left unspent; when epoch 11 starts the mine seals epoch 10's
+//! keyset, opens its own redemption for the unspent TiH into the pool,
+//! collects the ehash the pool pays for that work and settles the pot.
+//!
+//! Its own test binary: the designated pool is process-wide.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use bitcoin::bip32::DerivationPath;
+use cdk::amount::SplitTarget;
+use cdk::mint::{MintBuilder, MintMeltLimits, UnitConfig};
+use cdk::nuts::nut00::KnownMethod;
+use cdk::nuts::nut02::KeySetVersion;
+use cdk::nuts::{
+    BlindSignature, BlindedMessage, CurrencyUnit, KeySet, MintKeySet, MintRequest, PaymentMethod,
+    PublicKey,
+};
+use cdk::wallet::Wallet;
+use cdk::Amount;
+use cdk_fake_wallet::FakeWallet;
+use hashu_core::epoch::{EpochClock, Supply};
+use hashu_core::hashprice::{HashpriceOracle, HashpriceSample, SampleBuffer};
+use hashu_core::redemption::{RedemptionLedger, RedemptionState};
+use hashu_mint::epoch::{build_mint, EpochConverter, Epochs, PlanInput, METHOD as EPOCH};
+use hashu_mint::hashpool;
+use hashu_mint::lightning::{add_lightning_issuance, lightning_issuer};
+use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
+use hashu_mint::payment::tih_unit;
+use hashu_mint::pricing::MsatPerPihFromHashprice;
+use hashu_proxy::router::Router;
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+#[derive(Debug)]
+struct FixedOracle(SampleBuffer);
+
+impl HashpriceOracle for FixedOracle {
+    fn sample_at(&self, t: SystemTime) -> Option<f64> {
+        self.0.sample_at(t)
+    }
+    fn latest(&self) -> Option<HashpriceSample> {
+        self.0.latest()
+    }
+}
+
+const SEED: [u8; 32] = [5u8; 32];
+
+fn denoms() -> Vec<u64> {
+    (0..41).map(|i| 1u64 << i).collect()
+}
+
+fn tip_in(epoch: u64) -> EpochClock {
+    EpochClock::new(epoch * 2016 + 100)
+}
+
+struct Harness {
+    ledger: Arc<RedemptionLedger>,
+    mint: Arc<cdk::Mint>,
+    keys: Arc<cdk_sqlite::MintSqliteDatabase>,
+    epochs: Arc<Epochs>,
+    url: String,
+    http: reqwest::Client,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+async fn harness(pool: Arc<hashu_cli::expired::ExpiredPool>) -> Harness {
+    let ledger = Arc::new(RedemptionLedger::new());
+    let epochs = Arc::new(Epochs::open(&SEED, denoms(), None).unwrap());
+    epochs.set_clock(tip_in(10));
+    epochs.set_plan_inputs(Arc::new(|| PlanInput {
+        supply: vec![Supply {
+            ths: 1.0,
+            hours_left: None,
+        }],
+        carried_tih: 0.0,
+        horizon_hours: 168.0 + 3.0 * 336.0,
+    }));
+    let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
+    b.configure_unit(
+        tih_unit(),
+        UnitConfig {
+            amounts: denoms(),
+            input_fee_ppk: 0,
+        },
+    )
+    .unwrap();
+    b.add_payment_processor(
+        tih_unit(),
+        PaymentMethod::Custom(HASHRATE.into()),
+        MintMeltLimits::new(1, 1 << 20),
+        Arc::new(HashrateMelter::new(ledger.clone()).with_min_tih(1)),
+    )
+    .await
+    .unwrap();
+    b.add_payment_processor(
+        tih_unit(),
+        PaymentMethod::Custom(EPOCH.into()),
+        MintMeltLimits::new(1, 1 << 20),
+        Arc::new(EpochConverter::new(epochs.clone())),
+    )
+    .await
+    .unwrap();
+    b.add_payment_processor(
+        tih_unit(),
+        PaymentMethod::Custom(hashu_mint::expired_pot::METHOD.into()),
+        MintMeltLimits::new(1, 1 << 20),
+        hashu_mint::detail::public(hashu_mint::expired_pot::ExpiredClaimer::new(
+            pool.pots.clone(),
+        )),
+    )
+    .await
+    .unwrap();
+    let mut prices = SampleBuffer::new(4, Duration::from_secs(3600));
+    prices.push(HashpriceSample::from_sats_per_th_per_day(
+        SystemTime::now(),
+        48.0,
+    ));
+    let pricer = MsatPerPihFromHashprice::new(Arc::new(FixedOracle(prices)));
+    let node = Arc::new(FakeWallet::new(
+        cdk::types::FeeReserve {
+            min_fee_reserve: 1.into(),
+            percent_fee_reserve: 0.0,
+        },
+        HashMap::new(),
+        HashSet::new(),
+        0,
+        CurrencyUnit::Sat,
+    ));
+    let b = add_lightning_issuance(
+        b,
+        lightning_issuer(pricer, node),
+        MintMeltLimits::new(1, 1 << 20),
+    )
+    .await
+    .unwrap();
+    let keys = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    // As `hashu mint run --epochs` builds it: the signatory also signs
+    // change on past epochs' keysets.
+    let units = [(tih_unit(), (0, denoms()))].into_iter().collect();
+    let mint = Arc::new(
+        build_mint(b, keys.clone(), &SEED, units, epochs.clone())
+            .await
+            .unwrap(),
+    );
+    mint.start().await.unwrap();
+
+    let app = cdk_axum::create_mint_router(
+        mint.clone(),
+        vec![
+            HASHRATE.into(),
+            EPOCH.into(),
+            hashu_mint::expired_pot::METHOD.into(),
+        ],
+    )
+    .await
+    .unwrap()
+    .merge(hashu_cli::epochs::router(epochs.clone(), mint.clone()))
+    .layer(axum::middleware::from_fn_with_state(
+        hashu_cli::epochs::Guard {
+            epochs: epochs.clone(),
+            mint: mint.clone(),
+        },
+        hashu_cli::epochs::guard,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        epochs.clone(),
+        hashu_cli::epochs::list_future_keysets,
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Harness {
+        ledger,
+        mint,
+        keys,
+        epochs,
+        url,
+        http: reqwest::Client::new(),
+        _server: server,
+    }
+}
+
+impl Harness {
+    async fn sync(&self) {
+        self.epochs
+            .sync(&self.mint, self.keys.as_ref())
+            .await
+            .unwrap();
+    }
+
+    fn active(&self) -> cdk::nuts::Id {
+        self.mint
+            .keysets()
+            .keysets
+            .into_iter()
+            .find(|k| k.unit == tih_unit() && k.active)
+            .unwrap()
+            .id
+    }
+
+    async fn wallet(&self) -> Wallet {
+        Wallet::new(
+            &self.url,
+            CurrencyUnit::Custom("tih".into()),
+            Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()),
+            std::array::from_fn(|_| rand::random()),
+            None,
+        )
+        .unwrap()
+    }
+
+    async fn get(&self, path: &str) -> serde_json::Value {
+        let r = self
+            .http
+            .get(format!("{}{path}", self.url))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "GET {path}: {}", r.status());
+        r.json().await.unwrap()
+    }
+}
+
+async fn buy(wallet: &Wallet, tih: u64) -> cdk::nuts::Proofs {
+    let quote = wallet
+        .mint_quote(
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            Some(Amount::from(tih)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        // Check first, as the checkout page does: the fake node can report
+        // the payment before the mint has stored the quote.
+        let _ = wallet.check_mint_quote_status(&quote.id).await;
+        if let Ok(p) = wallet.mint(&quote.id, SplitTarget::default(), None).await {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("mint quote never paid")
+}
+
+const UNIT: &str = "hash_02abc_1883908330235373";
+const POOL_PUB: &str = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// A Hashpool mint that really signs, with one epoch unit. Quotes are
+/// added by the test as shares "land".
+struct Pool {
+    keyset: MintKeySet,
+    owner: Mutex<Option<PublicKey>>,
+    quotes: Mutex<Vec<Value>>,
+    signed: Mutex<Vec<(BlindedMessage, BlindSignature)>>,
+}
+
+impl Pool {
+    fn new() -> Arc<Self> {
+        let amounts: Vec<u64> = (0..16).map(|i| 1u64 << i).collect();
+        Arc::new(Self {
+            keyset: MintKeySet::generate_from_seed(
+                &bitcoin::secp256k1::Secp256k1::new(),
+                &[9u8; 32],
+                &amounts,
+                CurrencyUnit::Custom(UNIT.into()),
+                DerivationPath::master(),
+                0,
+                None,
+                KeySetVersion::Version00,
+            ),
+            owner: Mutex::new(None),
+            quotes: Mutex::new(Vec::new()),
+            signed: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn sign(&self, outputs: &[BlindedMessage]) -> Vec<BlindSignature> {
+        outputs
+            .iter()
+            .map(|o| {
+                let pair = &self.keyset.keys[&o.amount];
+                let c = cdk::dhke::sign_message(&pair.secret_key, &o.blinded_secret).unwrap();
+                BlindSignature::new(
+                    o.amount,
+                    c,
+                    self.keyset.id,
+                    &o.blinded_secret,
+                    &pair.secret_key,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// A share quote of `amount` ehash for the mine's key.
+    fn pays(&self, id: &str, amount: u64) {
+        self.quotes.lock().unwrap().push(
+            json!({"quote": id, "unit": UNIT, "method": "ehash", "state": "PAID", "amount": amount}),
+        );
+    }
+}
+
+struct Lookup(Arc<Pool>);
+impl Respond for Lookup {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let b: Value = serde_json::from_slice(&req.body).unwrap();
+        let pk = PublicKey::from_hex(b["pubkeys"][0].as_str().unwrap()).unwrap();
+        *self.0.owner.lock().unwrap() = Some(pk);
+        // Paid quotes are listed until minted.
+        let quotes = self.0.quotes.lock().unwrap().clone();
+        ResponseTemplate::new(200).set_body_json(json!({"quotes": quotes}))
+    }
+}
+
+struct MintEhash(Arc<Pool>);
+impl Respond for MintEhash {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let r: MintRequest<String> = serde_json::from_slice(&req.body).unwrap();
+        let owner = self.0.owner.lock().unwrap().unwrap();
+        if r.verify_signature(owner).is_err() {
+            return ResponseTemplate::new(400).set_body_json(json!({"detail": "bad signature"}));
+        }
+        self.0
+            .quotes
+            .lock()
+            .unwrap()
+            .retain(|q| q["quote"] != r.quote.as_str());
+        ResponseTemplate::new(200).set_body_json(json!({"signatures": self.0.sign(&r.outputs)}))
+    }
+}
+
+/// Swaps; the first answer is "lost" (an error after signing), so the mine
+/// has to restore the signatures.
+struct Swap(Arc<Pool>, Mutex<bool>);
+impl Respond for Swap {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let r: cdk::nuts::SwapRequest = serde_json::from_slice(&req.body).unwrap();
+        for p in r.inputs() {
+            let pair = &self.0.keyset.keys[&p.amount];
+            if cdk::dhke::verify_message(&pair.secret_key, p.c, p.secret.as_bytes()).is_err() {
+                return ResponseTemplate::new(400).set_body_json(json!({"detail": "bad proof"}));
+            }
+        }
+        let sigs = self.0.sign(r.outputs());
+        for (o, s) in r.outputs().iter().zip(&sigs) {
+            self.0.signed.lock().unwrap().push((o.clone(), s.clone()));
+        }
+        let mut first = self.1.lock().unwrap();
+        if *first {
+            *first = false;
+            return ResponseTemplate::new(502);
+        }
+        ResponseTemplate::new(200).set_body_json(json!({"signatures": sigs}))
+    }
+}
+
+struct Restore(Arc<Pool>);
+impl Respond for Restore {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let b: Value = serde_json::from_slice(&req.body).unwrap();
+        let want: Vec<BlindedMessage> = serde_json::from_value(b["outputs"].clone()).unwrap();
+        let signed = self.0.signed.lock().unwrap();
+        let (outs, sigs): (Vec<_>, Vec<_>) = signed
+            .iter()
+            .filter(|(o, _)| want.iter().any(|w| w.blinded_secret == o.blinded_secret))
+            .cloned()
+            .unzip();
+        ResponseTemplate::new(200).set_body_json(json!({"outputs": outs, "signatures": sigs}))
+    }
+}
+
+async fn pool_server(pool: Arc<Pool>) -> MockServer {
+    let s = MockServer::start().await;
+    let public = KeySet {
+        id: pool.keyset.id,
+        unit: pool.keyset.unit.clone(),
+        active: Some(true),
+        keys: pool.keyset.keys.clone().into(),
+        input_fee_ppk: 0,
+        final_expiry: None,
+    };
+    Mock::given(method("GET"))
+        .and(path("/v1/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"pubkey": POOL_PUB})))
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/keysets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"keysets": [{"id": pool.keyset.id.to_string(), "unit": UNIT, "active": true}]}),
+        ))
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/keys/{}", pool.keyset.id)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keysets": [public]})))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/mint/quote/pubkey"))
+        .respond_with(Lookup(pool.clone()))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/mint/ehash"))
+        .respond_with(MintEhash(pool.clone()))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/swap"))
+        .respond_with(Swap(pool.clone(), Mutex::new(true)))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/restore"))
+        .respond_with(Restore(pool.clone()))
+        .mount(&s)
+        .await;
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_vouchers_are_mined_into_the_designated_pool() {
+    let pool = Pool::new();
+    let server = pool_server(pool.clone()).await;
+    let cfg = hashu_cli::expired::config(
+        Some(&server.uri()),
+        Some("stratum+tcp://pool.example:3333"),
+        "hashu",
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap();
+    p.settle_after = Duration::ZERO;
+    let p = Arc::new(p);
+    hashu_cli::expired::set_operator(p.clone());
+    let h = harness(p.clone()).await;
+    h.sync().await;
+    let k10 = h.active();
+    let router = Router::new("default:3333", h.ledger.clone());
+
+    // Epoch 10: two holders buy; nothing is sealed while it runs.
+    let a = h.wallet().await;
+    let b = h.wallet().await;
+    buy(&a, 2048).await;
+    let held = buy(&b, 1024).await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert!(p.pots.all().is_empty());
+    assert_eq!(p.refusal([k10.to_string().as_str()]), None);
+    let before = hashu_cli::operator::obligations_for(&h.mint, &h.ledger, None, Some(&h.epochs))
+        .await
+        .unwrap();
+    assert_eq!(before.in_circulation, 3072);
+
+    // Epoch 11: epoch 10 is sealed and its 3,072 unspent TiH are mined
+    // into the pool by the mine's own redemption.
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10.to_string()).expect("sealed");
+    assert_eq!((pot.epoch, pot.owed_tih, pot.opened_tih), (10, 3072, 3072));
+    assert_eq!(pot.tranches.len(), 1);
+    let rid = pot.tranches[0].parse().unwrap();
+    let r = h.ledger.get(&rid).unwrap();
+    assert_eq!(r.pool_url, "stratum+tcp://pool.example:3333");
+    assert_eq!(r.worker_name, p.user);
+    assert!(p.user.starts_with("02") && p.user.ends_with(".hashu"));
+    // No rate proven yet: no cap.
+    assert_eq!(router.rate_cap(&rid), None);
+    // The TiH are owed as pool work now, not as vouchers.
+    let after = hashu_cli::operator::obligations_for(&h.mint, &h.ledger, None, Some(&h.epochs))
+        .await
+        .unwrap();
+    assert_eq!(after.in_circulation, 0);
+    assert!(
+        (after.total_owed() - 3072.0).abs() < 1.0,
+        "{}",
+        after.total_owed()
+    );
+
+    // The index says where expired epochs go.
+    let index = h.get("/v1/hashu/epochs").await;
+    let sealed = &index["expired_pool"]["sealed"][k10.to_string()];
+    assert_eq!(sealed["owed_tih"], 3072);
+    assert_eq!(sealed["settled"], false);
+
+    // Sealed: the vouchers no longer swap, convert or redeem.
+    let r = h
+        .http
+        .post(format!("{}/v1/swap", h.url))
+        .json(&json!({"inputs": held, "outputs": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], hashu_cli::expired::EXPIRED_EPOCH_CODE);
+    assert!(body["detail"]
+        .as_str()
+        .unwrap()
+        .contains("epoch 10 has ended"));
+    assert!(b
+        .swap(
+            None,
+            SplitTarget::default(),
+            held.clone(),
+            None,
+            false,
+            false
+        )
+        .await
+        .is_err());
+
+    // A proven rate caps the mine's redemption at three times it.
+    p.pots.raise_proven(1e12);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(router.rate_cap(&rid), Some(3e12));
+
+    // The work is delivered and the pool pays 96 ehash for it: collected
+    // into epoch 10's pot, which settles.
+    h.ledger.credit_share(&rid, 3072.0 * 256.0).unwrap();
+    assert_eq!(
+        h.ledger.get(&rid).unwrap().state,
+        RedemptionState::Completed
+    );
+    pool.pays("q1", 64);
+    pool.pays("q2", 32);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10.to_string()).unwrap();
+    assert_eq!(pot.held()[UNIT], 96);
+    assert!(pot.mined_ms.is_some());
+    assert!(pot.settled);
+    // Holder b's third of the owed TiH is a third of the ehash.
+    assert_eq!(pot.share_of(1024)[UNIT], 32);
+    assert_eq!(hashpool::total(&pot.units[UNIT]), 96);
+    // Nothing more owed once mined.
+    let done = hashu_cli::operator::obligations_for(&h.mint, &h.ledger, None, Some(&h.epochs))
+        .await
+        .unwrap();
+    assert!(done.total_owed() < 1.0, "{}", done.total_owed());
+
+    // Holder b claims with all 1,024 of its epoch-10 TiH: no change, one
+    // epoch, the quote's amount.
+    let claim = |nonce: &str, amount: u64| {
+        json!({"epoch": 10, "amount_tih": amount, "nonce": nonce}).to_string()
+    };
+    let over = b
+        .melt_quote(
+            PaymentMethod::Custom("expired".into()),
+            claim("x", 4096),
+            None,
+            None,
+        )
+        .await;
+    assert!(over.is_err(), "past what is unclaimed");
+    let q = b
+        .melt_quote(
+            PaymentMethod::Custom("expired".into()),
+            claim("b", 1024),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let quote = q.id.to_string();
+    // Not paid yet: nothing to fetch.
+    let early = h
+        .http
+        .post(format!("{}/v1/hashu/epochs/claim/{quote}", h.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(early.status(), 409);
+    // Inputs short of the claim: refused, nothing spent.
+    let half: Vec<cdk::nuts::Proof> = Vec::new();
+    let bad = h
+        .http
+        .post(format!("{}/v1/melt/expired", h.url))
+        .json(&json!({"quote": quote, "inputs": half}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let r = h
+        .http
+        .post(format!("{}/v1/melt/expired", h.url))
+        .json(&json!({"quote": quote, "inputs": held}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let paid: Value = h
+        .http
+        .post(format!("{}/v1/hashu/epochs/claim/{quote}", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paid["done"], true, "{paid}");
+    assert_eq!(paid["share"][UNIT], 32);
+    let token: cdk::nuts::Token = paid["tokens"][UNIT].as_str().unwrap().parse().unwrap();
+    assert_eq!(u64::from(token.value().unwrap()), 32);
+    // Fetching again hands back the same token; the rest stays in the pot.
+    let again: Value = h.get(&format!("/v1/hashu/epochs/claim/{quote}")).await;
+    assert_eq!(again["tokens"], paid["tokens"]);
+    let pot = p.pots.get(&k10.to_string()).unwrap();
+    assert_eq!(pot.held()[UNIT], 64);
+    assert_eq!(pot.claimed_tih, 1024);
+    // The owed count holds: spent claim inputs plus claimed.
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10.to_string()).unwrap();
+    assert_eq!((pot.owed_tih, pot.tranches.len()), (3072, 1));
+    // The vouchers are spent.
+    let replay = b
+        .melt_quote(
+            PaymentMethod::Custom("expired".into()),
+            claim("b2", 1024),
+            None,
+            None,
+        )
+        .await;
+    let r = h
+        .http
+        .post(format!("{}/v1/melt/expired", h.url))
+        .json(
+            &json!({"quote": replay.map(|q| q.id.to_string()).unwrap_or_default(), "inputs": held}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(!r.status().is_success());
+    drop(a);
+}

@@ -29,13 +29,20 @@
 //! - **Perpetual vouchers.** Keysets from before epochs were turned on
 //!   are perpetual. They stay redeemable as they are, and can convert like
 //!   an expired voucher.
-//! - **Rotation waits for open redemptions.** cdk signs a redemption's
-//!   change when it settles, with the keyset the outputs name, and refuses
-//!   an inactive one. So the mint rotates only while no `hashrate` melt is
-//!   pending; vouchers sold in that gap carry the previous epoch's keyset
-//!   and convert like any expired voucher.
+//! - **Rotation on schedule.** The mint rotates to the new epoch's keyset
+//!   as soon as the clock enters it, open redemptions or not: new
+//!   vouchers are always the current epoch's, and the next epoch's
+//!   keyset is never left unlisted. A redemption keeps mining across the
+//!   boundary. Its change is signed on the keyset its blank outputs named
+//!   (NUT-08: every wallet unblinds change with that keyset's keys), which
+//!   by then is inactive; cdk's signatory refuses inactive keysets, so
+//!   [`EpochSignatory`] signs those itself with the epoch's derived key.
+//!   Only melt change reaches it: cdk refuses inactive output keysets on
+//!   swaps, mints and melt requests before signing. The change is an
+//!   expired voucher, valid as it is, and swaps or converts 1:1 into the
+//!   current epoch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +60,7 @@ use cdk::nuts::{
     SpendingConditionVerification, SwapRequest,
 };
 use cdk::Amount;
+use cdk_signatory::signatory::{RotateKeyArguments, Signatory, SignatoryKeySet, SignatoryKeysets};
 use futures::stream::{self, BoxStream};
 use hashu_core::epoch::{next_available, plan, EpochClock, PlanRow, Supply};
 use serde::{Deserialize, Serialize};
@@ -189,12 +197,30 @@ pub struct Epochs {
     path: Option<PathBuf>,
     xpriv: Xpriv,
     amounts: Vec<u64>,
+    /// Keysets already derived, by derivation index and version. Deriving
+    /// one is a BIP-32 child and a point per amount, and the epoch routes
+    /// ask for several per request: without this, `GET /v1/hashu/epochs`
+    /// was the mine's most CPU-hungry read (see loadtest/RESULTS.md).
+    derived: Mutex<HashMap<(u32, KeySetVersion), MintKeySet>>,
 }
+
+/// Most derived keysets [`Epochs`] keeps; past it the cache starts over.
+/// Requests name epochs only from the anchor to the horizon, so this is
+/// far more than a running mine needs.
+const MAX_DERIVED: usize = 256;
 
 impl std::fmt::Debug for Epochs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Epochs").finish_non_exhaustive()
     }
+}
+
+/// One signing context for every derivation: making one precomputes
+/// tables, which costs more than the derivation it is used for.
+fn secp() -> &'static bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::All> {
+    static SECP: std::sync::OnceLock<bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::All>> =
+        std::sync::OnceLock::new();
+    SECP.get_or_init(bitcoin::secp256k1::Secp256k1::new)
 }
 
 fn derivation_path(unit: &CurrencyUnit, index: u32) -> DerivationPath {
@@ -230,6 +256,7 @@ impl Epochs {
             path,
             xpriv,
             amounts,
+            derived: Mutex::new(HashMap::new()),
         })
     }
 
@@ -307,17 +334,27 @@ impl Epochs {
         let index = anchor
             .index
             .checked_add(u32::try_from(epoch.checked_sub(anchor.epoch)?).ok()?)?;
+        let version = *self.version.lock().unwrap();
+        if let Some(k) = self.derived.lock().unwrap().get(&(index, version)) {
+            return Some(k.clone());
+        }
         let unit = tih_unit();
-        Some(MintKeySet::generate_from_xpriv(
-            &bitcoin::secp256k1::Secp256k1::new(),
+        let keyset = MintKeySet::generate_from_xpriv(
+            secp(),
             self.xpriv,
             &self.amounts,
             unit.clone(),
             derivation_path(&unit, index),
             0,
             None,
-            *self.version.lock().unwrap(),
-        ))
+            version,
+        );
+        let mut derived = self.derived.lock().unwrap();
+        if derived.len() >= MAX_DERIVED {
+            derived.clear();
+        }
+        derived.insert((index, version), keyset.clone());
+        Some(keyset)
     }
 
     /// Public keys of epoch `epoch`'s keyset.
@@ -343,13 +380,13 @@ impl Epochs {
 
     /// Bring the mint's active TiH keyset up to the current epoch: on the
     /// first run, rotate once so vouchers already sold stay perpetual; then
-    /// once per epoch boundary. `can_rotate` is false while a redemption is
-    /// open (see the module docs). Returns the keysets rotated to.
+    /// as soon as the chain enters each new epoch, whether or not
+    /// redemptions are open (see the module docs). Returns the keysets
+    /// rotated to.
     pub async fn sync(
         &self,
         mint: &cdk::Mint,
         db: &(dyn MintKeysDatabase<Err = cdk::cdk_database::Error> + Send + Sync),
-        can_rotate: bool,
     ) -> anyhow::Result<Vec<(u64, Id)>> {
         let Some(clock) = self.clock() else {
             return Ok(Vec::new());
@@ -358,16 +395,33 @@ impl Epochs {
         let unit = tih_unit();
         let mut rotated = Vec::new();
         loop {
-            let active = db
-                .get_active_keyset_id(&unit)
-                .await
-                .map_err(|e| anyhow::anyhow!("active keyset: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("no active TiH keyset"))?;
-            let info = db
-                .get_keyset_info(&active)
-                .await
-                .map_err(|e| anyhow::anyhow!("keyset info: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("no info for keyset {active}"))?;
+            // Keyset reads go through a transaction (cdk 0.18), which holds
+            // the keyset lock, so the pointer and its info agree.
+            let (active, info) = {
+                let mut tx = db
+                    .begin_transaction()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("keyset read: {e}"))?;
+                let read = async {
+                    let active = *tx
+                        .get_active_keysets()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("active keyset: {e}"))?
+                        .get(&unit)
+                        .ok_or_else(|| anyhow::anyhow!("no active TiH keyset"))?;
+                    let info = tx
+                        .get_keyset_infos()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("keyset info: {e}"))?
+                        .into_iter()
+                        .find(|k| k.id == active)
+                        .ok_or_else(|| anyhow::anyhow!("no info for keyset {active}"))?;
+                    anyhow::Ok((active, info))
+                }
+                .await;
+                let _ = tx.rollback().await;
+                read?
+            };
             let index = info.derivation_path_index.unwrap_or(1);
             *self.version.lock().unwrap() = active.get_version();
             let want = {
@@ -403,13 +457,6 @@ impl Epochs {
                         self.save(&g);
                     }
                 }
-                return Ok(rotated);
-            }
-            if !can_rotate {
-                tracing::info!(
-                    epoch = current,
-                    "new epoch: keyset rotation waits for open redemptions"
-                );
                 return Ok(rotated);
             }
             let epoch = {
@@ -793,6 +840,115 @@ impl Epochs {
     }
 }
 
+/// The mint's signatory, which also signs a redemption's change on the
+/// keyset of the epoch the redemption started in, after the mint rotated
+/// past it (see the module docs). Everything else goes to `inner`
+/// unchanged.
+pub struct EpochSignatory {
+    inner: Arc<dyn Signatory + Send + Sync>,
+    epochs: Arc<Epochs>,
+}
+
+impl EpochSignatory {
+    pub fn new(inner: Arc<dyn Signatory + Send + Sync>, epochs: Arc<Epochs>) -> Self {
+        Self { inner, epochs }
+    }
+
+    /// The derived keyset of a past epoch `id` names, if `id` is an epoch
+    /// keyset the mint has rotated past.
+    async fn past_epoch_keyset(&self, id: &Id) -> Option<MintKeySet> {
+        let epoch = *self.epochs.keysets().get(&id.to_string())?;
+        let active = self
+            .inner
+            .keysets()
+            .await
+            .ok()?
+            .keysets
+            .iter()
+            .any(|k| k.id == *id && k.active);
+        if active {
+            return None;
+        }
+        self.epochs.keyset_for(epoch).filter(|k| k.id == *id)
+    }
+}
+
+#[async_trait]
+impl Signatory for EpochSignatory {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    async fn blind_sign(
+        &self,
+        blinded_messages: Vec<BlindedMessage>,
+    ) -> Result<Vec<BlindSignature>, cdk::Error> {
+        match self.inner.blind_sign(blinded_messages.clone()).await {
+            Err(cdk::Error::InactiveKeyset) => {}
+            other => return other,
+        }
+        // Some output names an inactive keyset: sign past epochs' outputs
+        // here, in order, and leave the rest to cdk (which refuses any
+        // other inactive keyset as before).
+        let mut sigs = Vec::with_capacity(blinded_messages.len());
+        for m in blinded_messages {
+            match self.past_epoch_keyset(&m.keyset_id).await {
+                Some(keyset) => {
+                    let sig = blind_sign(&keyset, std::slice::from_ref(&m))
+                        .map_err(cdk::Error::Custom)?;
+                    tracing::info!(
+                        keyset = %m.keyset_id,
+                        amount = %m.amount,
+                        "signed redemption change on a past epoch's keyset"
+                    );
+                    sigs.extend(sig);
+                }
+                None => sigs.extend(self.inner.blind_sign(vec![m]).await?),
+            }
+        }
+        Ok(sigs)
+    }
+
+    async fn verify_proofs(&self, proofs: Vec<cdk::nuts::Proof>) -> Result<(), cdk::Error> {
+        self.inner.verify_proofs(proofs).await
+    }
+
+    async fn keysets(&self) -> Result<SignatoryKeysets, cdk::Error> {
+        self.inner.keysets().await
+    }
+
+    async fn subscribe_keysets(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<SignatoryKeysets>, cdk::Error> {
+        self.inner.subscribe_keysets().await
+    }
+
+    async fn rotate_keyset(&self, args: RotateKeyArguments) -> Result<SignatoryKeySet, cdk::Error> {
+        self.inner.rotate_keyset(args).await
+    }
+}
+
+/// Build `builder`'s mint from `seed` with an [`EpochSignatory`]: what
+/// `MintBuilder::build_with_seed` does, plus the wrapper. `units` are the
+/// units configured on the builder (fee, amounts), as cdk's signatory
+/// reactivates their keysets at boot.
+pub async fn build_mint(
+    builder: cdk::mint::MintBuilder,
+    keystore: Arc<dyn MintKeysDatabase<Err = cdk::cdk_database::Error> + Send + Sync>,
+    seed: &[u8],
+    units: std::collections::HashMap<CurrencyUnit, (u64, Vec<u64>)>,
+    epochs: Arc<Epochs>,
+) -> Result<cdk::Mint, cdk::Error> {
+    let db = Arc::new(
+        cdk_signatory::db_signatory::DbSignatory::new(keystore, seed, units, Default::default())
+            .await?,
+    );
+    let inner = Arc::new(cdk_signatory::embedded::Service::new(db));
+    builder
+        .build_with_signatory(Arc::new(EpochSignatory::new(inner, epochs)))
+        .await
+}
+
 /// Blind-sign `outputs` with `keyset`'s keys.
 fn blind_sign(
     keyset: &MintKeySet,
@@ -807,14 +963,8 @@ fn blind_sign(
         let c_ = cdk::dhke::sign_message(&pair.secret_key, &o.blinded_secret)
             .map_err(|e| e.to_string())?;
         sigs.push(
-            BlindSignature::new(
-                o.amount,
-                c_,
-                keyset.id,
-                &o.blinded_secret,
-                pair.secret_key.clone(),
-            )
-            .map_err(|e| e.to_string())?,
+            BlindSignature::new(o.amount, c_, keyset.id, &o.blinded_secret, &pair.secret_key)
+                .map_err(|e| e.to_string())?,
         );
     }
     Ok(sigs)
@@ -875,6 +1025,7 @@ impl MintPayment for EpochConverter {
             unit: tih_unit().to_string(),
             bolt11: None,
             bolt12: None,
+            onchain: None,
             custom,
         })
     }
@@ -902,6 +1053,9 @@ impl MintPayment for EpochConverter {
             amount: Amount::new(req.amount_tih, unit.clone()),
             fee: Amount::new(0, unit.clone()),
             state: MeltQuoteState::Unpaid,
+            extra_json: None,
+            estimated_blocks: None,
+            fee_options: None,
         })
     }
 
@@ -931,11 +1085,11 @@ impl MintPayment for EpochConverter {
         Ok(Box::pin(stream::pending()))
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         false
     }
 
-    fn cancel_wait_invoice(&self) {}
+    fn cancel_payment_event_stream(&self) {}
 
     async fn check_incoming_payment_status(
         &self,
@@ -987,6 +1141,85 @@ mod tests {
         e
     }
 
+    #[tokio::test]
+    async fn the_converter_quotes_records_and_refuses_what_it_cant_take() {
+        use cdk::cdk_payment::{Bolt11IncomingPaymentOptions, CustomOutgoingPaymentOptions};
+        let conv = EpochConverter::new(Arc::new(epochs()));
+        let custom = |method: &str, request: &str| {
+            OutgoingPaymentOptions::Custom(Box::new(CustomOutgoingPaymentOptions {
+                method: method.into(),
+                request: request.into(),
+                amount: None,
+                max_fee_amount: None,
+                timeout_secs: None,
+                melt_options: None,
+                extra_json: None,
+                quote_id: cdk::mint::QuoteId::new(),
+            }))
+        };
+        let req = r#"{"epoch":"auto","amount_tih":5,"nonce":"n"}"#;
+        let unit = tih_unit();
+        let q = conv
+            .get_payment_quote(&unit, custom(METHOD, req))
+            .await
+            .unwrap();
+        assert_eq!(q.amount, Amount::new(5, unit.clone()));
+        // Not before it's paid.
+        let id = q.request_lookup_id.clone().unwrap();
+        let st = conv.check_outgoing_payment(&id).await.unwrap();
+        assert_eq!(st.status, MeltQuoteState::Unpaid);
+        let paid = conv.make_payment(&unit, custom(METHOD, req)).await.unwrap();
+        assert_eq!(paid.status, MeltQuoteState::Paid);
+        let st = conv.check_outgoing_payment(&id).await.unwrap();
+        assert_eq!(st.status, MeltQuoteState::Paid);
+        assert!(conv
+            .check_outgoing_payment(&PaymentIdentifier::PaymentHash([0; 32]))
+            .await
+            .is_err());
+
+        // Wrong unit, method or options; it never takes incoming payments.
+        assert!(conv
+            .get_payment_quote(&CurrencyUnit::Sat, custom(METHOD, req))
+            .await
+            .is_err());
+        assert!(conv
+            .get_payment_quote(&unit, custom("bolt11", req))
+            .await
+            .is_err());
+        assert!(conv
+            .make_payment(&unit, custom(METHOD, "not json"))
+            .await
+            .is_err());
+        assert!(conv
+            .create_incoming_payment_request(IncomingPaymentOptions::Bolt11(
+                Bolt11IncomingPaymentOptions {
+                    description: None,
+                    amount: Amount::new(1, CurrencyUnit::Sat),
+                    unix_expiry: None,
+                }
+            ))
+            .await
+            .is_err());
+        assert!(!conv.is_payment_event_stream_active());
+        conv.cancel_payment_event_stream();
+        assert!(conv
+            .check_incoming_payment_status(&id)
+            .await
+            .unwrap()
+            .is_empty());
+        let _events = conv.wait_payment_event().await.unwrap();
+        assert!(format!("{:?}", conv.epochs).contains("Epochs"));
+    }
+
+    #[test]
+    fn a_damaged_epochs_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epochs.json");
+        std::fs::write(&path, "nope").unwrap();
+        assert!(Epochs::open(&[7u8; 32], vec![1], Some(path)).is_err());
+        assert!(Epochs::open(&[7u8; 32], vec![1], Some(dir.path().to_path_buf())).is_err());
+    }
+
     #[test]
     fn parses_requests() {
         let (_, t) = ConvertRequest::parse(r#"{"epoch":"auto","amount_tih":5}"#).unwrap();
@@ -1006,6 +1239,40 @@ mod tests {
         assert_ne!(k10, k11);
         assert_eq!(e.epoch_of_keyset(&k11.to_string()), Some(11));
         assert!(e.keyset_for(9).is_none());
+    }
+
+    /// Derived keysets are kept: asking again gives the same keys, a
+    /// version change derives afresh, and a full cache starts over without
+    /// changing any answer.
+    #[test]
+    fn derived_keysets_are_kept_and_match_a_fresh_derivation() {
+        let e = epochs();
+        let first = e.keyset_for(11).unwrap();
+        assert_eq!(e.derived.lock().unwrap().len(), 1);
+        assert_eq!(e.keyset_for(11).unwrap(), first);
+        assert_eq!(e.derived.lock().unwrap().len(), 1);
+        // A fresh Epochs from the same seed derives the same keyset.
+        assert_eq!(epochs().keyset_for(11).unwrap(), first);
+
+        *e.version.lock().unwrap() = KeySetVersion::Version00;
+        let v0 = e.keyset_for(11).unwrap();
+        assert_ne!(v0.id, first.id);
+        assert_eq!(e.derived.lock().unwrap().len(), 2);
+        *e.version.lock().unwrap() = KeySetVersion::Version01;
+
+        // One amount keeps the many derivations below quick.
+        let small = Epochs::open(&[7u8; 32], vec![1], None).unwrap();
+        small.inner.lock().unwrap().anchor = Some(Anchor {
+            epoch: 10,
+            index: 2,
+        });
+        let k11 = small.keyset_for(11).unwrap();
+        for epoch in 10..10 + MAX_DERIVED as u64 + 5 {
+            small.keyset_for(epoch).unwrap();
+        }
+        assert!(small.derived.lock().unwrap().len() <= MAX_DERIVED);
+        assert_eq!(small.keyset_for(11).unwrap(), k11);
+        assert_eq!(e.keyset_for(11).unwrap(), first);
     }
 
     #[test]
@@ -1147,7 +1414,7 @@ mod tests {
             carried_tih: 0.0,
             horizon_hours: 168.0 + 3.0 * 336.0,
         }));
-        let rotated = e.sync(&mint, keystore.as_ref(), true).await.unwrap();
+        let rotated = e.sync(&mint, keystore.as_ref()).await.unwrap();
         assert_eq!(rotated.len(), 1);
         assert_eq!(rotated[0].0, 10);
         let k10 = active(&mint);
@@ -1156,11 +1423,7 @@ mod tests {
         assert_eq!(e.epoch_of_keyset(&k10.to_string()), Some(10));
         assert_eq!(e.epoch_of_keyset(&perpetual.to_string()), None);
         // Nothing more to do within the epoch.
-        assert!(e
-            .sync(&mint, keystore.as_ref(), true)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(e.sync(&mint, keystore.as_ref()).await.unwrap().is_empty());
 
         // Vouchers dated to epoch 12, signed ahead of time.
         e.record("fwd", Target::Epoch(12), 6).unwrap();
@@ -1183,20 +1446,167 @@ mod tests {
         // Not spendable before epoch 12.
         assert!(mint.verify_proofs(proofs.clone()).await.is_err());
 
-        // Epoch 12 arrives; an open redemption holds the rotation back.
+        // Epoch 12 arrives: the mint rotates at once, through epoch 11.
         e.set_clock(EpochClock::new(12 * 2016));
-        assert!(e
-            .sync(&mint, keystore.as_ref(), false)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(active(&mint), k10);
-        let rotated = e.sync(&mint, keystore.as_ref(), true).await.unwrap();
+        let rotated = e.sync(&mint, keystore.as_ref()).await.unwrap();
         assert_eq!(
             rotated.iter().map(|r| r.0).collect::<Vec<_>>(),
             vec![11, 12]
         );
         assert_eq!(active(&mint), ks12.id);
         mint.verify_proofs(proofs).await.unwrap();
+    }
+
+    /// A swap inside a future epoch: only that epoch's valid, distinct,
+    /// balanced vouchers and outputs are signed.
+    #[test]
+    fn future_swaps_are_checked_before_signing() {
+        use cdk::nuts::{PreMintSecrets, SwapRequest};
+        let denoms: Vec<u64> = (0..41).map(|i| 1u64 << i).collect();
+        let e = epochs();
+        let ks = e.keyset_for(11).unwrap();
+        let premint = |amount: u64, id: Id| {
+            PreMintSecrets::random(
+                id,
+                Amount::from(amount),
+                &cdk::amount::SplitTarget::default(),
+                &(0, denoms.clone()).into(),
+            )
+            .unwrap()
+        };
+        // Vouchers of epoch 11 worth 4 (one proof), from a conversion.
+        e.record("c", Target::Epoch(11), 4).unwrap();
+        let pm = premint(4, ks.id);
+        let sigs = e.sign("c", &pm.blinded_messages()).unwrap();
+        let keys = public_keyset(&ks, None);
+        let proofs = cdk::dhke::construct_proofs(sigs, pm.rs(), pm.secrets(), &keys.keys).unwrap();
+        let out = premint(4, ks.id).blinded_messages();
+
+        let swap = |inputs: Vec<cdk::nuts::Proof>, outputs: Vec<BlindedMessage>| {
+            e.swap_future(11, &SwapRequest::new(inputs, outputs))
+        };
+        assert!(e
+            .swap_future(99_999, &SwapRequest::new(proofs.clone(), out.clone()))
+            .is_err());
+        assert!(swap(vec![], out.clone())
+            .unwrap_err()
+            .contains("inputs and outputs"));
+        let other = e.keyset_for(12).unwrap();
+        let mut foreign = proofs.clone();
+        foreign[0].keyset_id = other.id;
+        assert!(swap(foreign, out.clone())
+            .unwrap_err()
+            .contains("input from keyset"));
+        let wrong_out = premint(4, other.id).blinded_messages();
+        assert!(swap(proofs.clone(), wrong_out)
+            .unwrap_err()
+            .contains("outputs must use"));
+        let twice = [proofs.clone(), proofs.clone()].concat();
+        assert!(swap(twice, out.clone())
+            .unwrap_err()
+            .contains("duplicate inputs"));
+        let mut dup = premint(2, ks.id).blinded_messages();
+        dup.push(dup[0].clone());
+        assert!(swap(proofs.clone(), dup)
+            .unwrap_err()
+            .contains("duplicate outputs"));
+        let short = premint(2, ks.id).blinded_messages();
+        assert!(swap(proofs.clone(), short).is_err());
+        let mut forged = proofs.clone();
+        forged[0].c = out[0].blinded_secret;
+        assert!(swap(forged, out.clone()).unwrap_err().contains("not valid"));
+        assert_eq!(swap(proofs, out).unwrap().len(), 1);
+    }
+
+    /// The signatory signs change on a past epoch's keyset (what an open
+    /// redemption's blanks name after the rotation), and leaves every
+    /// other inactive keyset refused.
+    #[tokio::test]
+    async fn signatory_signs_change_on_past_epoch_keysets_only() {
+        use cdk::mint::{MintBuilder, UnitConfig};
+        use cdk::nuts::PreMintSecrets;
+        let amounts: Vec<u64> = (0..41).map(|i| 1u64 << i).collect();
+        let seed = [3u8; 32];
+        let e = Arc::new(Epochs::open(&seed, amounts.clone(), None).unwrap());
+        let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
+        b.configure_unit(
+            tih_unit(),
+            UnitConfig {
+                amounts: amounts.clone(),
+                input_fee_ppk: 0,
+            },
+        )
+        .unwrap();
+        let keystore = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let units = [(tih_unit(), (0, amounts.clone()))].into_iter().collect();
+        let mint = build_mint(b, keystore.clone(), &seed, units, e.clone())
+            .await
+            .unwrap();
+        let perpetual = mint
+            .keysets()
+            .keysets
+            .into_iter()
+            .find(|k| k.unit == tih_unit() && k.active)
+            .unwrap()
+            .id;
+        e.set_clock(EpochClock::new(10 * 2016));
+        e.sync(&mint, keystore.as_ref()).await.unwrap();
+        let k10 = e.keyset_for(10).unwrap();
+        let blanks = |id: Id| {
+            PreMintSecrets::random(
+                id,
+                Amount::from(6),
+                &cdk::amount::SplitTarget::default(),
+                &(0, amounts.clone()).into(),
+            )
+            .unwrap()
+        };
+        // Blanks of epoch 10, sent while it was current.
+        let change = blanks(k10.id);
+        let active = mint.blind_sign(change.blinded_messages()).await.unwrap();
+        assert!(active.iter().all(|s| s.keyset_id == k10.id));
+
+        // Epoch 11 starts; the change is still signed on epoch 10's key,
+        // as the wallet unblinds it with that keyset.
+        e.set_clock(EpochClock::new(11 * 2016));
+        assert_eq!(e.sync(&mint, keystore.as_ref()).await.unwrap().len(), 1);
+        let late = blanks(k10.id);
+        let sigs = mint.blind_sign(late.blinded_messages()).await.unwrap();
+        assert!(sigs.iter().all(|s| s.keyset_id == k10.id));
+        let proofs = cdk::dhke::construct_proofs(
+            sigs,
+            late.rs(),
+            late.secrets(),
+            &public_keyset(&k10, None).keys,
+        )
+        .unwrap();
+        mint.verify_proofs(proofs).await.unwrap();
+
+        // Mixed with the current epoch's outputs: each on its own keyset,
+        // in order.
+        let k11 = e.keyset_for(11).unwrap();
+        let mut mixed = blanks(k11.id).blinded_messages();
+        let n11 = mixed.len();
+        mixed.extend(blanks(k10.id).blinded_messages());
+        let sigs = mint.blind_sign(mixed.clone()).await.unwrap();
+        assert_eq!(sigs.len(), mixed.len());
+        assert!(sigs[..n11].iter().all(|s| s.keyset_id == k11.id));
+        assert!(sigs[n11..].iter().all(|s| s.keyset_id == k10.id));
+
+        // The perpetual keyset is inactive but no epoch's: still refused.
+        assert!(matches!(
+            mint.blind_sign(blanks(perpetual).blinded_messages()).await,
+            Err(cdk::Error::InactiveKeyset)
+        ));
+        // A future epoch's keyset is unknown to cdk: refused as before.
+        let k12 = e.keyset_for(12).unwrap();
+        assert!(mint
+            .blind_sign(blanks(k12.id).blinded_messages())
+            .await
+            .is_err());
+        // cdk still refuses inactive outputs before signing on a swap.
+        assert!(mint
+            .verify_outputs(&blanks(k10.id).blinded_messages())
+            .is_err());
     }
 }

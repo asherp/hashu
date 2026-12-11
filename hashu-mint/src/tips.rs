@@ -276,7 +276,9 @@ impl TipJar {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenZap>> {
-        self.open.lock().unwrap_or_else(|e| e.into_inner())
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn save(&self) {

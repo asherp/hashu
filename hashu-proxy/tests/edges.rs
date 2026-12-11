@@ -205,7 +205,15 @@ async fn pool_hanging_up_closes_the_miner() {
     )
     .await;
     let ledger = Arc::new(RedemptionLedger::new());
-    let proxy = spawn_proxy(Arc::new(Router::new(p, ledger.clone())), ledger).await;
+    let proxy = spawn_proxy(
+        Arc::new(
+            Router::new(p, ledger.clone())
+                // Test pools run on loopback.
+                .with_private_pools(true),
+        ),
+        ledger,
+    )
+    .await;
     let mut m = Miner::connect(&proxy, "miner.1").await;
     assert_eq!(recv(&mut seen).await.1, "mining.authorize");
     m.wait_closed().await;
@@ -214,7 +222,11 @@ async fn pool_hanging_up_closes_the_miner() {
 #[tokio::test]
 async fn unreachable_default_pool_closes_the_miner() {
     let ledger = Arc::new(RedemptionLedger::new());
-    let router = Arc::new(Router::new(dead_addr().await, ledger.clone()));
+    let router = Arc::new(
+        Router::new(dead_addr().await, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true),
+    );
     let proxy = spawn_proxy(router, ledger).await;
     let mut m = Miner::open(&proxy).await;
     m.handshake("miner.1").await;
@@ -249,7 +261,15 @@ async fn pool_extranonce_change_is_absorbed() {
     )
     .await;
     let ledger = Arc::new(RedemptionLedger::new());
-    let proxy = spawn_proxy(Arc::new(Router::new(p, ledger.clone())), ledger).await;
+    let proxy = spawn_proxy(
+        Arc::new(
+            Router::new(p, ledger.clone())
+                // Test pools run on loopback.
+                .with_private_pools(true),
+        ),
+        ledger,
+    )
+    .await;
     let mut m = Miner::connect(&proxy, "miner.1").await;
     // The set_extranonce is swallowed; the next thing the miner sees is
     // the pool's second job.
@@ -270,7 +290,12 @@ async fn pool_extranonce_change_is_absorbed() {
 #[tokio::test]
 async fn miner_with_nowhere_to_mine_is_refused() {
     let ledger = Arc::new(RedemptionLedger::new());
-    let router = Arc::new(Router::new("", ledger.clone()).with_home_pools(HomeConfig::default()));
+    let router = Arc::new(
+        Router::new("", ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_home_pools(HomeConfig::default()),
+    );
     let proxy = spawn_proxy(router, ledger).await;
     let mut m = Miner::open(&proxy).await;
     m.handshake("miner.1").await;
@@ -296,7 +321,12 @@ async fn miner_leaving_before_authorize_is_let_go() {
     )
     .await;
     let ledger = Arc::new(RedemptionLedger::new());
-    let router = Arc::new(Router::new(p, ledger.clone()).with_home_pools(HomeConfig::default()));
+    let router = Arc::new(
+        Router::new(p, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_home_pools(HomeConfig::default()),
+    );
     let proxy = spawn_proxy(router, ledger).await;
 
     let mut early = Miner::open(&proxy).await;
@@ -339,7 +369,11 @@ async fn failed_switch_back_to_default_reconnects_the_miner() {
     )
     .await;
     let ledger = Arc::new(RedemptionLedger::new());
-    let router = Arc::new(Router::new(default_pool, ledger.clone()));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true),
+    );
     let proxy = spawn_proxy(router, ledger.clone()).await;
     let mut m = Miner::connect(&proxy, "miner.1").await;
     assert_eq!(recv(&mut seen).await.0, "default");

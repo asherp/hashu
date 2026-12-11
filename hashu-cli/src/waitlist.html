@@ -102,6 +102,17 @@ fieldset.pay legend { font-size: 14px; font-weight: 600; padding: 0; margin-bott
 fieldset.pay legend small { font-weight: 400; color: var(--ink-3); }
 label.opt { display: flex; align-items: center; gap: 8px; font-weight: 400; font-size: 15px; cursor: pointer; }
 label.opt input { width: auto; margin: 0; accent-color: var(--brand); }
+.terms { border: 0; margin: 0; padding: 14px 0 0; border-top: 1px solid var(--line); display: grid; gap: 14px; min-width: 0; }
+.terms > legend { font-size: 14px; font-weight: 600; padding: 0; float: left; width: 100%; margin-bottom: 2px; }
+.terms > legend small { font-weight: 400; color: var(--ink-3); }
+.terms > .intro { margin: 0; font-size: 14px; color: var(--ink-2); clear: both; }
+fieldset.q { border: 1px solid var(--line); border-radius: 10px; margin: 0; padding: 12px 14px; display: grid; gap: 6px; min-width: 0; background: var(--bg); }
+fieldset.q legend { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--brand); padding: 0 4px; }
+fieldset.q .draft { margin: 0; font-size: 14px; color: var(--ink-2); }
+fieldset.q .ask { margin: 2px 0 2px; font-size: 14px; font-weight: 600; }
+fieldset.q label.opt { font-size: 14px; align-items: flex-start; }
+fieldset.q label.opt input { margin-top: 4px; }
+fieldset.q .q-other { background: var(--surface); }
 .hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
 button.btn { cursor: pointer; font: inherit; font-weight: 600; font-size: 15px; }
 button.btn[disabled] { opacity: 0.6; cursor: wait; }
@@ -189,6 +200,11 @@ button.btn[disabled] { opacity: 0.6; cursor: wait; }
           <label class="opt"><input type="checkbox" name="payout" value="other"> Something else</label>
           <input name="payout_other" id="payout-other" maxlength="80" autocomplete="off" placeholder="Which? e.g. Liquid, eCash, bank transfer" hidden>
         </fieldset>
+        <fieldset class="terms" id="terms">
+          <legend>Draft terms for miners <small>(optional)</small></legend>
+          <p class="intro">The terms for hosted mines are still being written with miners. Tell us what you'd be on board for: pick one answer per question, or skip any.</p>
+          {{TERMS}}
+        </fieldset>
         <label><span>Anything else <small>(optional)</small></span>
           <textarea name="note" maxlength="500" rows="3"></textarea>
         </label>
@@ -247,6 +263,29 @@ form.addEventListener('change', (ev) => {
   other.hidden = !ev.target.checked;
   if (!other.hidden) other.focus();
 });
+// "Something else" in a terms question opens its text box.
+form.addEventListener('change', (ev) => {
+  if (!ev.target.name || !ev.target.name.startsWith('terms.')) return;
+  const box = ev.target.closest('fieldset.q').querySelector('.q-other');
+  box.hidden = ev.target.value !== 'other';
+  if (!box.hidden) box.focus();
+});
+// Questionnaire answers as { key: { choice, other } }.
+function termsAnswers(data) {
+  const terms = {};
+  for (const k of Object.keys(data)) {
+    const m = k.match(/^terms(_other)?\.(.+)$/);
+    if (!m) continue;
+    const v = String(data[k]).trim();
+    delete data[k];
+    if (!m[1] && v) (terms[m[2]] = terms[m[2]] || {}).choice = v;
+  }
+  for (const box of form.querySelectorAll('.q-other')) {
+    const key = box.name.slice('terms_other.'.length);
+    if (terms[key] && terms[key].choice === 'other') terms[key].other = box.value.trim();
+  }
+  return terms;
+}
 const msg = document.getElementById('msg');
 function say(text, ok) { msg.textContent = text; msg.className = 'msg ' + (ok ? 'ok' : 'no'); msg.hidden = false; }
 form.addEventListener('submit', async (ev) => {
@@ -263,6 +302,9 @@ form.addEventListener('submit', async (ev) => {
   const wantsOther = data.payout.includes('other');
   if (wantsOther && !(data.payout_other || '').trim()) { say("Say how you'd like to be paid.", false); other.focus(); return; }
   if (!wantsOther) delete data.payout_other;
+  data.terms = termsAnswers(data);
+  const vague = Object.keys(data.terms).find((k) => data.terms[k].choice === 'other' && !data.terms[k].other);
+  if (vague) { say('Say what you\'d be on board for, or pick another answer.', false); form.querySelector('[name="terms_other.' + vague + '"]').focus(); return; }
   const btn = form.querySelector('button');
   btn.disabled = true;
   try {
@@ -273,6 +315,7 @@ form.addEventListener('submit', async (ev) => {
       say((j.already ? "You're already on the list. Thanks!" : "You're on the list. We'll be in touch when hosted mines open.") + point, true);
       form.reset();
       other.hidden = true;
+      for (const box of form.querySelectorAll('.q-other')) box.hidden = true;
       updateEstimate();
     } else {
       say((j.error || 'Something went wrong') + '.', false);

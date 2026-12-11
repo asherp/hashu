@@ -8,6 +8,7 @@
 #   ghcr.io/asherp/hashu-phoenixd  phoenixd with the seed-import entrypoint
 #   ghcr.io/asherp/hashu-relay     Stratum relay that keeps miners connected
 #                                  through hashu deploys
+#   ghcr.io/asherp/hashu-tor       Tor onion service for the mine (profile "tor")
 #
 # Pushes to main publish :latest and :sha-<short>. Pull requests only build
 # (nothing is pushed), as a check that the images still build.
@@ -107,6 +108,12 @@ jobs:
             # down, and hashu (and with it every miner's connection)
             # waits for phoenixd to be healthy again.
             only_if_changed: deploy/phoenixd
+          - name: hashu-tor
+            context: deploy/tor
+            file: deploy/tor/Dockerfile
+            # Rebuilt only when deploy/tor changes, so deploys leave the
+            # onion service (and its circuits) running.
+            only_if_changed: deploy/tor
     steps:
       - uses: actions/checkout@v4
         if: env.SKIP_IMAGE != 'true'

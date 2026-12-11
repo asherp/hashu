@@ -41,10 +41,6 @@ use hashu_mint::epoch::{EpochConverter, Epochs, METHOD as EPOCH};
 use hashu_mint::lightning::add_lightning_issuance;
 use hashu_mint::melt::{reopen_pending_quotes, HashrateMelter, METHOD as HASHRATE};
 
-/// How often the mint finalizes melts whose redemption has ended, for
-/// wallets that stopped checking them (their inputs stay pending and the
-/// change unsigned until someone does).
-pub(crate) const MELT_FINALIZE_EVERY: Duration = Duration::from_secs(30);
 use hashu_mint::cbf::{parse_checkpoint, parse_peers, CbfConfig, CbfSource};
 use hashu_mint::onchain::{
     AddressKind, AddressSource, EsploraSource, OnchainConfig, OnchainPayments, XpubAccount,
@@ -171,6 +167,12 @@ pub struct RunArgs {
     /// `<mint url>/nostr/avatar.png`. Empty: no logo.
     #[arg(long, env = "HASHU_MINT_ICON_URL")]
     pub icon_url: Option<String>,
+    /// File holding this mine's Tor onion host name (`<key>.onion`), as
+    /// the deploy's `tor` service writes it. Its `http://` URL is listed
+    /// in the mine's info (NUT-06 `urls`) after `--mint-url`. Unset or no
+    /// file: no onion URL.
+    #[arg(long, env = "HASHU_ONION_HOSTNAME_FILE")]
+    pub onion_hostname_file: Option<PathBuf>,
     /// How to reach the operator (NUT-06 `contact`), comma separated
     /// `method:info` pairs, e.g. `email:ops@example.com,nostr:npub1...`.
     /// Shown on the landing page. Empty: no contact.
@@ -241,6 +243,21 @@ pub struct RunArgs {
     /// redemptions mine, by default).
     #[arg(long, env = "HASHU_EPOCH_ESPLORA", default_value = esplora::DEFAULT_BASE_URL)]
     pub epoch_esplora: String,
+    /// Designated pool for expired epochs (#228), with epochs on: the
+    /// pool's mint, where it pays for shares (a Hashpool mint, e.g.
+    /// `https://mint.hashpool.dev`). When an epoch ends, the vouchers left
+    /// unredeemed are mined into this pool and holders get a pro-rata share
+    /// of what it pays. Set with `--expired-pool-stratum`, or neither:
+    /// without a pool, expired vouchers convert 1:1 to the current epoch.
+    #[arg(long, env = "HASHU_EXPIRED_POOL_MINT")]
+    pub expired_pool_mint: Option<String>,
+    /// The designated pool's stratum endpoint (e.g.
+    /// `stratum+tcp://stratum.hashpool.dev:34256`).
+    #[arg(long, env = "HASHU_EXPIRED_POOL_STRATUM")]
+    pub expired_pool_stratum: Option<String>,
+    /// Worker after the mine's key in the designated pool's username.
+    #[arg(long, env = "HASHU_EXPIRED_POOL_WORKER", default_value = hashu_mint::hashpool::DEFAULT_WORKER)]
+    pub expired_pool_worker: String,
 
     // ---- pricing ----------------------------------------------------
     /// Where the price of hashes comes from.
@@ -396,6 +413,11 @@ pub struct RunArgs {
     /// `reconnect` closes the miner's connection so it reconnects.
     #[arg(long, env = "HASHU_SWITCH_MODE", default_value = "seamless")]
     pub switch_mode: SwitchMode,
+    /// Let redeemers' pools be on private addresses (loopback, LAN,
+    /// container networks). Only for local testing: buyers name the pool,
+    /// so with this on they can point the proxy into this host's network.
+    #[arg(long, env = "HASHU_ALLOW_PRIVATE_POOLS")]
+    pub allow_private_pools: bool,
     /// Default pool: where miners point when no redemption is open.
     /// Required: there is no built-in pool.
     #[arg(long, env = "HASHU_UPSTREAM")]
@@ -536,7 +558,8 @@ async fn build_market(args: &RunArgs) -> Result<Option<operator::MarketSource>> 
         PriceSource::Fixed => Ok(None),
         PriceSource::Mrr => {
             let oracle = mrr::MrrOracle::new(64, stale);
-            let client = mrr::MrrClient::new();
+            let client =
+                mrr::MrrClient::with_base(args.mrr_api_base.clone(), mrr::DEFAULT_ALGO.into());
             // Warm start so the first quote has a price.
             match client.fetch_floor().await {
                 Ok(m) => {
@@ -832,6 +855,34 @@ pub(crate) fn mint_icon_url(configured: Option<&str>, mint_url: Option<&str>) ->
     }
 }
 
+/// `http://<key>.onion` from the onion host name file, or `None` when
+/// there is no file or it holds anything but a v3 onion name (56 base32
+/// characters + `.onion`).
+pub(crate) fn onion_url(path: Option<&Path>) -> Option<String> {
+    let path = path?;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(file = %path.display(), "no onion host name file: no .onion URL");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(file = %path.display(), error = %e, "can't read onion host name file");
+            return None;
+        }
+    };
+    let host = raw.trim().to_ascii_lowercase();
+    let valid = host.strip_suffix(".onion").is_some_and(|key| {
+        key.len() == 56 && key.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    });
+    if !valid {
+        tracing::warn!(file = %path.display(), "onion host name file holds no v3 .onion name");
+        return None;
+    }
+    tracing::info!(url = %format!("http://{host}"), "serving over Tor");
+    Some(format!("http://{host}"))
+}
+
 /// cdk saves the mint info (NUT-06) in the database on first boot and
 /// serves that copy from then on, so a later `--mint-url`, a newly enabled
 /// payment rail or a new description would never show up in `/v1/info`.
@@ -1099,6 +1150,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
 
     // ---- mint ---------------------------------------------------------
     let seed = load_or_create_seed(&args.data_dir)?;
+    // Checked before anything starts: a half-set pool fails fast.
+    let expired_pool = crate::expired::config(
+        args.expired_pool_mint.as_deref(),
+        args.expired_pool_stratum.as_deref(),
+        &args.expired_pool_worker,
+        args.epochs,
+    )?;
     let db_path = args.data_dir.join("mint.sqlite");
     let db = Arc::new(
         cdk_sqlite::MintSqliteDatabase::new(db_path.to_string_lossy().as_ref())
@@ -1108,14 +1166,15 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // Keep the ledger consistent with cdk's melt quotes: any redemption the
     // mint still holds proofs pending for must exist before `mint.start()`
     // re-checks it.
-    {
+    let melt_quotes = {
         use cdk::cdk_database::MintQuotesDatabase;
         let quotes = db
             .get_melt_quotes()
             .await
             .map_err(|e| anyhow::anyhow!("read melt quotes: {e}"))?;
         reopen_pending_quotes(&ledger, &quotes);
-    }
+        quotes
+    };
 
     let mut builder = MintBuilder::new(db.clone())
         .with_name(args.name.clone())
@@ -1123,8 +1182,14 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     for c in contacts {
         builder = builder.with_contact_info(c);
     }
-    if let Some(url) = &args.mint_url {
-        builder = builder.with_urls(vec![url.clone()]);
+    let urls: Vec<String> = args
+        .mint_url
+        .iter()
+        .cloned()
+        .chain(onion_url(args.onion_hostname_file.as_deref()))
+        .collect();
+    if !urls.is_empty() {
+        builder = builder.with_urls(urls);
     }
     if let Some(icon) = mint_icon_url(args.icon_url.as_deref(), args.mint_url.as_deref()) {
         builder = builder.with_icon_url(icon);
@@ -1147,13 +1212,17 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             tih_unit(),
             PaymentMethod::Custom(HASHRATE.into()),
             MintMeltLimits::new(args.min_redeem_tih.max(1), args.max_tih),
-            Arc::new(
-                HashrateMelter::new(ledger.clone())
+            hashu_mint::detail::public({
+                let m = HashrateMelter::new(ledger.clone())
                     .with_min_tih(args.min_redeem_tih)
                     .with_max_tih(args.max_tih)
                     .with_encrypted_pools_only(args.encrypted_pools_only)
-                    .with_rigs(rigs.clone()),
-            ),
+                    .with_rigs(rigs.clone());
+                // Pending melts from before a restart finalize when their
+                // redemptions end, like new ones.
+                m.track_pending_quotes(&melt_quotes);
+                m
+            }),
         )
         .await
         .context("register hashrate melt")?;
@@ -1173,7 +1242,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 tih_unit(),
                 PaymentMethod::Custom(EPOCH.into()),
                 MintMeltLimits::new(1, args.max_tih),
-                Arc::new(EpochConverter::new(e.clone())),
+                hashu_mint::detail::public(EpochConverter::new(e.clone())),
             )
             .await
             .context("register epoch conversion")?;
@@ -1181,13 +1250,39 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     } else {
         None
     };
+    // Expired epochs mined into a designated pool (#228), and the
+    // `expired` melt that claims a share of what it pays.
+    let expired = match &expired_pool {
+        Some(cfg) => {
+            let p = Arc::new(crate::expired::ExpiredPool::open(
+                cfg.clone(),
+                &seed,
+                &args.data_dir,
+            )?);
+            builder
+                .add_payment_processor(
+                    tih_unit(),
+                    PaymentMethod::Custom(hashu_mint::expired_pot::METHOD.into()),
+                    MintMeltLimits::new(1, args.max_tih),
+                    hashu_mint::detail::public(hashu_mint::expired_pot::ExpiredClaimer::new(
+                        p.pots.clone(),
+                    )),
+                )
+                .await
+                .context("register expired-epoch claims")?;
+            Some(p)
+        }
+        None => None,
+    };
 
     // Lightning: mint-only.
     let mut fake_lightning = false;
     let mut phoenixd = false;
+    let mut sweep_node: Option<DynMintPayment> = None;
     if let Some((node, kind)) = lightning_node(&args).await? {
         fake_lightning = kind == "fake";
         phoenixd = kind == "phoenixd";
+        sweep_node = Some(node.clone());
         let issuer = TihIssuer::new(sats_controlled.clone(), node, CurrencyUnit::Sat);
         builder = add_lightning_issuance(builder, issuer, limits)
             .await
@@ -1247,7 +1342,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 tih_unit(),
                 PaymentMethod::Custom(coin.method().into()),
                 limits,
-                Arc::new(payments),
+                hashu_mint::detail::public(payments),
             )
             .await
             .with_context(|| format!("register {symbol} rail"))?;
@@ -1274,7 +1369,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 tih_unit(),
                 PaymentMethod::Custom(ONCHAIN.into()),
                 limits,
-                Arc::new(payments.clone()),
+                hashu_mint::detail::public(payments.clone()),
             )
             .await
             .context("register on-chain rail")?;
@@ -1313,11 +1408,17 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         );
     }
 
+    // With epochs on, the signatory also signs the change of redemptions
+    // that outlive their epoch (the keyset rotates on schedule).
     let mint = Arc::new(
-        builder
-            .build_with_seed(db.clone(), &seed)
-            .await
-            .context("build mint")?,
+        match &epochs {
+            Some(e) => {
+                let units = [(tih_unit(), (0, DENOMS.to_vec()))].into_iter().collect();
+                hashu_mint::epoch::build_mint(builder, db.clone(), &seed, units, e.clone()).await
+            }
+            None => builder.build_with_seed(db.clone(), &seed).await,
+        }
+        .context("build mint")?,
     );
     refresh_stored_mint_info(&mint, info).await?;
     mint.start().await.context("start mint")?;
@@ -1331,12 +1432,6 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     }
     let supply = Arc::new(crate::supply::SupplyHistory::load(
         args.data_dir.join("supply-history.jsonl"),
-    ));
-    tokio::spawn(hashu_mint::melt::run_melt_finalizer(
-        mint.clone(),
-        None,
-        ledger.clone(),
-        MELT_FINALIZE_EVERY,
     ));
     tokio::spawn(operator::run_owed_refresher(
         mint.clone(),
@@ -1383,6 +1478,49 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .map(|p| crate::terms::load(p, &terms_vars(&args)))
         .transpose()?
         .map(Arc::new);
+    // Ehash taken for TiH from the pools the operator trusts (#227); swaps
+    // whose pool answer was lost are retried every ten minutes.
+    let ehash_inbox = Arc::new(
+        crate::ehash_swap::EhashInbox::in_data_dir(&args.data_dir)
+            .context("open the ehash inbox")?,
+    );
+    {
+        let inbox = ehash_inbox.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                tick.tick().await;
+                if !inbox.pending().is_empty() {
+                    inbox.retry_pending().await;
+                }
+            }
+        });
+    }
+    // Sats held from trusted mints melt in batches into the mine's own
+    // node (see crate::sat_mints): after a payment reaches the operator's
+    // threshold, and every ten minutes for a melt that failed.
+    let sat_inbox = {
+        let inbox = crate::sat_mints::SatInbox::open(&args.data_dir, &seed)
+            .await
+            .context("open the sat inbox")?;
+        Arc::new(match sweep_node {
+            Some(node) => inbox.with_node(node),
+            None => inbox,
+        })
+    };
+    {
+        let inbox = sat_inbox.clone();
+        let controls = controls.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                tick.tick().await;
+                if let Some(at) = controls.sat_melt_at_sats() {
+                    inbox.melt_due(at).await;
+                }
+            }
+        });
+    }
     let checkout = Arc::new(
         CheckoutState::new(
             internal_url.clone(),
@@ -1411,7 +1549,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .with_stratum(stratum.clone())
         .with_rigs(rigs.clone())
         .with_onchain(onchain_rail.clone())
-        .with_epochs(epochs.clone()),
+        .with_epochs(epochs.clone())
+        .with_audit(audit.clone())
+        .with_sat_inbox(sat_inbox)
+        .with_ehash_inbox(ehash_inbox.clone()),
     );
 
     let waitlist = if args.waitlist {
@@ -1429,6 +1570,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let router = Arc::new(
         Router::new(upstream.clone(), ledger.clone())
             .with_switch_mode(args.switch_mode)
+            .with_private_pools(args.allow_private_pools)
             .with_home_pools(args.home.config()?)
             .with_suppliers(registry.clone())
             // A redeemer's pool sees the rig as <account>.<mint host>.
@@ -1597,10 +1739,25 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             on_rotate,
         ));
         tracing::info!(esplora = %args.epoch_esplora, "epochs on: vouchers dated to difficulty epochs");
+        if let Some(p) = &expired {
+            let p = p.clone();
+            let cfg = &p.config;
+            tracing::info!(mint = %cfg.mint_url, stratum = %cfg.stratum_url, user = %p.user, "expired epochs are mined into the designated pool");
+            router_methods.push(hashu_mint::expired_pot::METHOD.to_string());
+            crate::expired::set_operator(p.clone());
+            tokio::spawn(crate::expired::run(
+                p,
+                mint.clone(),
+                e.clone(),
+                ledger.clone(),
+                router.clone(),
+            ));
+        }
     }
     let mut app = cdk_axum::create_mint_router(mint.clone(), router_methods)
         .await
         .context("build mint HTTP router")?
+        .layer(axum::middleware::from_fn(crate::refusals::restore))
         .merge(checkout::router(checkout.clone()))
         .merge(crate::terms::router(terms_page.clone()))
         .merge(crate::reliability::router(reliability.clone(), ""))
@@ -1639,7 +1796,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let http = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind mint API on {}", args.listen))?;
-    let http_task = tokio::spawn(async move { axum::serve(http, app).await });
+    let http_task = tokio::spawn(async move {
+        axum::serve(
+            http,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
 
     // ---- proxy --------------------------------------------------------
     let reliability_recorder = reliability.recorder();
@@ -1758,7 +1921,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             "control API listening; operator GUI at http://{bind}/"
         );
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, operator::router(state)).await {
+            if let Err(e) = axum::serve(
+                listener,
+                operator::router(state)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            {
                 tracing::error!(error = %e, "control API stopped");
             }
         });
@@ -2167,5 +2336,44 @@ mod icon_url_tests {
             Some("https://cdn.example/logo.png")
         );
         assert_eq!(mint_icon_url(Some(""), Some("https://mint.example")), None);
+    }
+}
+
+#[cfg(test)]
+mod onion_url_tests {
+    use super::onion_url;
+
+    const KEY: &str = "glimopxlcfcdzse4jmyi3fecr4xixl37tnaladxudeybcu2ctrbq24qd";
+
+    #[test]
+    fn reads_the_tor_hostname_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hostname");
+        std::fs::write(&file, format!("{}.onion\n", KEY.to_uppercase())).unwrap();
+        assert_eq!(
+            onion_url(Some(&file)).as_deref(),
+            Some(format!("http://{KEY}.onion").as_str())
+        );
+    }
+
+    #[test]
+    fn no_setting_no_file_or_junk_means_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(onion_url(None), None);
+        assert_eq!(onion_url(Some(&dir.path().join("missing"))), None);
+        // A directory can't be read as a file.
+        assert_eq!(onion_url(Some(dir.path())), None);
+        let file = dir.path().join("hostname");
+        for junk in [
+            "",
+            "mint.example.com",
+            "abc.onion",
+            &format!("{KEY}.onion.example"),
+            &format!("{}1.onion", &KEY[1..]),
+            &format!("http://{KEY}.onion"),
+        ] {
+            std::fs::write(&file, junk).unwrap();
+            assert_eq!(onion_url(Some(&file)), None, "{junk:?}");
+        }
     }
 }

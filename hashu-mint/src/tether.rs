@@ -479,7 +479,7 @@ struct Inner {
     /// Where `state` is saved, if anywhere.
     persist: Option<PathBuf>,
     active: AtomicBool,
-    /// Set by `cancel_wait_invoice`; checked every tick so a cancel that
+    /// Set by `cancel_payment_event_stream`; checked every tick so a cancel that
     /// lands mid-poll is not lost.
     stop: AtomicBool,
     cancel: Notify,
@@ -681,6 +681,7 @@ impl MintPayment for TetherPayments {
             unit: TIH.to_string(),
             bolt11: None,
             bolt12: None,
+            onchain: None,
             custom,
         })
     }
@@ -695,10 +696,15 @@ impl MintPayment for TetherPayments {
         if custom.method != self.inner.rail.coin.method() {
             return Err(Error::UnsupportedPaymentOption);
         }
-        if *custom.amount.unit() != tih_unit() {
+        let Some(amount) = custom.amount.as_ref() else {
+            return Err(Error::Custom(
+                "a stablecoin quote must name an amount".into(),
+            ));
+        };
+        if *amount.unit() != tih_unit() {
             return Err(Error::UnsupportedUnit);
         }
-        let (id, req) = self.open_quote(custom.amount.value())?;
+        let (id, req) = self.open_quote(amount.value())?;
         Ok(CreateIncomingPaymentResponse {
             request_lookup_id: PaymentIdentifier::CustomId(id),
             request: self.inner.rail.payment_uri(req.amount_micro),
@@ -758,11 +764,11 @@ impl MintPayment for TetherPayments {
         })))
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         self.inner.active.load(Ordering::SeqCst)
     }
 
-    fn cancel_wait_invoice(&self) {
+    fn cancel_payment_event_stream(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
         self.inner.cancel.notify_waiters();
     }
@@ -877,9 +883,11 @@ mod tests {
         IncomingPaymentOptions::Custom(Box::new(CustomIncomingPaymentOptions {
             method: METHOD.to_string(),
             description: None,
-            amount: Amount::new(tih, tih_unit()),
+            amount: Some(Amount::new(tih, tih_unit())),
             unix_expiry: None,
             extra_json: None,
+            quote_id: cdk::mint::QuoteId::new(),
+            pubkey: None,
         }))
     }
 
@@ -959,7 +967,7 @@ mod tests {
         let (p, _) = backend();
         let mut sat = mint_opts(1);
         if let IncomingPaymentOptions::Custom(c) = &mut sat {
-            c.amount = Amount::new(1, CurrencyUnit::Sat);
+            c.amount = Some(Amount::new(1, CurrencyUnit::Sat));
         }
         assert!(p.create_incoming_payment_request(sat).await.is_err());
         let mut other = mint_opts(1);
@@ -971,6 +979,41 @@ mod tests {
             .create_incoming_payment_request(mint_opts(0))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn quotes_it_cannot_price_or_save_are_handled() {
+        #[derive(Debug)]
+        struct Priced(Result<u64, ()>);
+        impl TihPricer for Priced {
+            fn price(&self, _tih: u64) -> Result<u64, PricingError> {
+                self.0.map_err(|_| PricingError::NoPrice)
+            }
+        }
+        let with =
+            |r| TetherPayments::new(rail(), Arc::new(Priced(r)), Arc::new(FakeSource::default()));
+        let e = with(Err(()))
+            .create_incoming_payment_request(mint_opts(1))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("pricing"), "{e}");
+        let e = with(Ok(u64::MAX))
+            .create_incoming_payment_request(mint_opts(1))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("overflow"), "{e}");
+        assert_eq!(TetherPayments::unit(), tih_unit());
+
+        // Saving to a place that can't be written is logged, not fatal.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quotes.json");
+        let p = with(Ok(1_000_000)).with_persistence(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(p
+            .create_incoming_payment_request(mint_opts(1))
+            .await
+            .is_ok());
+        assert_eq!(p.rail().deposit_address, rail().deposit_address);
     }
 
     #[tokio::test]
@@ -1039,18 +1082,21 @@ mod tests {
         src.push(vec![transfer("0xee", details(&r).amount_micro)]);
 
         let mut events = p.wait_payment_event().await.unwrap();
-        assert!(p.is_wait_invoice_active());
+        assert!(p.is_payment_event_stream_active());
         let Event::PaymentReceived(got) =
             tokio::time::timeout(Duration::from_secs(2), events.next())
                 .await
                 .unwrap()
-                .unwrap();
+                .unwrap()
+        else {
+            panic!("expected a received payment")
+        };
         assert_eq!(got.payment_identifier, r.request_lookup_id);
         assert_eq!(got.payment_amount, Amount::new(1, tih_unit()));
 
-        p.cancel_wait_invoice();
+        p.cancel_payment_event_stream();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while p.is_wait_invoice_active() {
+            while p.is_payment_event_stream_active() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1065,10 +1111,12 @@ mod tests {
             cdk::cdk_payment::CustomOutgoingPaymentOptions {
                 method: METHOD.into(),
                 request: "x".into(),
+                amount: None,
                 max_fee_amount: None,
                 timeout_secs: None,
                 melt_options: None,
                 extra_json: None,
+                quote_id: cdk::mint::QuoteId::new(),
             },
         ));
         assert!(p
@@ -1076,9 +1124,18 @@ mod tests {
             .await
             .is_err());
         assert!(p.make_payment(&tih_unit(), opts).await.is_err());
+        let id = PaymentIdentifier::CustomId("x".into());
+        assert!(p.check_outgoing_payment(&id).await.is_err());
         let s = p.get_settings().await.unwrap();
         assert_eq!(s.unit, "TiH");
         assert!(s.custom.contains_key(METHOD));
+        // A request saved before the symbol was recorded is USDT.
+        let old: UsdtPaymentRequest = serde_json::from_value(serde_json::json!({
+            "chain_id": 1, "token": "t", "to": "d", "amount": "1.0",
+            "amount_micro": 1_000_000, "amount_tih": 1, "expiry": 0
+        }))
+        .unwrap();
+        assert_eq!(old.symbol, "USDT");
     }
 
     #[tokio::test]
@@ -1223,9 +1280,9 @@ mod tests {
             .unwrap();
         let quote = mint
             .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                method: METHOD.to_string(),
+                method: cdk::nuts::PaymentMethod::Custom(METHOD.to_string()),
                 request: cdk::nuts::MintQuoteCustomRequest {
-                    amount: cdk::Amount::from(2),
+                    amount: Some(cdk::Amount::from(2)),
                     unit: tih_unit(),
                     description: None,
                     pubkey: None,
@@ -1237,7 +1294,7 @@ mod tests {
         let cdk::mint::MintQuoteResponse::Custom { response, .. } = quote else {
             panic!("expected a custom quote");
         };
-        assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Unpaid);
+        assert_eq!(response.amount_paid, cdk::Amount::ZERO);
         // $5.00 for 2 TiH at $2.50, plus the sub-cent tag.
         let amount_micro: u64 = response
             .request
@@ -1254,6 +1311,106 @@ mod tests {
         let cdk::mint::MintQuoteResponse::Custom { response, .. } = checked else {
             panic!("expected a custom quote");
         };
-        assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Paid);
+        assert!(response.amount_paid > cdk::Amount::ZERO);
+    }
+
+    /// The JSON-RPC source against a scripted node: the happy path, a
+    /// head with nothing confirmed yet, and each way an answer can be bad.
+    #[tokio::test]
+    async fn the_rpc_source_reads_logs_and_reports_bad_answers() {
+        use wiremock::matchers::body_string_contains;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let node = MockServer::start().await;
+        let reply = |v: serde_json::Value| ResponseTemplate::new(200).set_body_json(v);
+        Mock::given(body_string_contains("eth_blockNumber"))
+            .respond_with(reply(serde_json::json!({ "result": "0x20" })))
+            .mount(&node)
+            .await;
+        let log = serde_json::json!({
+            "topics": [
+                TRANSFER_TOPIC,
+                "0x000000000000000000000000111111111111111111111111111111111111111a",
+                "0x00000000000000000000000000000000000000000000000000000000000000aa"
+            ],
+            "data": "0x10",
+            "blockNumber": "0x1e",
+            "transactionHash": "0xab",
+            "logIndex": "0x0"
+        });
+        Mock::given(body_string_contains("eth_getLogs"))
+            .respond_with(reply(serde_json::json!({ "result": [log] })))
+            .up_to_n_times(1)
+            .mount(&node)
+            .await;
+        let src = EvmRpcSource::new(node.uri(), rail(), 2);
+        // Nothing asked yet: start after the confirmed head.
+        assert_eq!(src.poll(None).await.unwrap(), (Vec::new(), 31));
+        let (got, next) = src.poll(Some(29)).await.unwrap();
+        assert_eq!((got.len(), got[0].value, next), (1, 16, 31));
+
+        // getLogs answers that aren't a list, or hold a bad log.
+        Mock::given(body_string_contains("eth_getLogs"))
+            .respond_with(reply(serde_json::json!({ "result": {} })))
+            .up_to_n_times(1)
+            .mount(&node)
+            .await;
+        let e = src.poll(Some(29)).await.unwrap_err().to_string();
+        assert!(e.contains("not an array"), "{e}");
+        Mock::given(body_string_contains("eth_getLogs"))
+            .respond_with(reply(serde_json::json!({ "result": [{ "topics": 1 }] })))
+            .mount(&node)
+            .await;
+        let e = src.poll(Some(29)).await.unwrap_err().to_string();
+        assert!(e.contains("topics is not an array"), "{e}");
+
+        // The node errs, says nothing, or isn't JSON-RPC at all.
+        for (answer, needle) in [
+            (
+                reply(serde_json::json!({ "error": { "code": -1 } })),
+                "code",
+            ),
+            (reply(serde_json::json!({ "id": 1 })), "no result"),
+            (
+                ResponseTemplate::new(200).set_body_string("<html>"),
+                "eth_blockNumber",
+            ),
+            (
+                reply(serde_json::json!({ "result": 7 })),
+                "expected hex quantity",
+            ),
+            (
+                reply(serde_json::json!({ "result": "0xzz" })),
+                "bad quantity",
+            ),
+        ] {
+            let node = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(answer)
+                .mount(&node)
+                .await;
+            let e = EvmRpcSource::new(node.uri(), rail(), 2)
+                .poll(None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        let e = EvmRpcSource::new("http://127.0.0.1:9", rail(), 2)
+            .poll(None)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("eth_blockNumber"));
+    }
+
+    #[test]
+    fn coins_know_their_mainnet_tokens_and_bad_rates_are_refused() {
+        assert_eq!(Stablecoin::Usdt.mainnet_token(), MAINNET_USDT);
+        assert_eq!(Stablecoin::Usdc.mainnet_token(), MAINNET_USDC);
+        assert_eq!(TetherPayments::unit(), tih_unit());
+        let p = SatsToUsdt {
+            sats: Arc::new(FixedUsdtPrice { micro_per_pih: 1 }),
+            usd_per_btc: f64::NAN,
+        };
+        assert!(matches!(p.price(1), Err(PricingError::InvalidPrice(_))));
     }
 }

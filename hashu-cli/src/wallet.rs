@@ -117,4 +117,15 @@ mod tests {
             "expected tb1q prefix, got {address}"
         );
     }
+
+    #[tokio::test]
+    async fn generate_prints_for_a_known_network_and_refuses_others() {
+        let cmd = |network: &str| WalletCmd {
+            action: WalletAction::Generate(GenerateArgs {
+                network: network.into(),
+            }),
+        };
+        run(cmd("regtest")).await.unwrap();
+        assert!(run(cmd("moon")).await.is_err());
+    }
 }

@@ -78,6 +78,9 @@ h1 { font-size: 24px; margin: 8px 0 4px; }
 .row .meta { color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere; }
 .row .note { grid-column: 1 / -1; color: var(--ink-2); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .row button { grid-row: 1 / span 2; grid-column: 2; align-self: start; border: 1px solid var(--line); background: transparent; color: var(--bad); border-radius: 8px; padding: 6px 12px; cursor: pointer; font: inherit; font-size: 13px; }
+.row .terms { grid-column: 1 / -1; margin: 6px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 14px; }
+.row .terms dt { color: var(--ink-3); }
+.row .terms dd { margin: 0; overflow-wrap: anywhere; }
 .empty { color: var(--ink-3); }
 </style>
 </head>
@@ -133,6 +136,19 @@ async function load() {
     };
     row.append(del);
     if (e.note) row.append(el('div', 'note', e.note));
+    // Draft supplier terms questionnaire, in the form's order.
+    const answers = e.terms || {};
+    const qs = (j.terms || []).filter((q) => answers[q.key]);
+    if (qs.length) {
+      const dl = el('dl', 'terms');
+      for (const q of qs) {
+        const a = answers[q.key];
+        const opt = q.options.find((o) => o[0] === a.choice);
+        const text = a.choice === 'other' ? 'Other: ' + (a.other || '') : opt ? opt[1] : a.choice;
+        dl.append(el('dt', null, q.topic), el('dd', null, text));
+      }
+      row.append(dl);
+    }
     list.append(row);
   }
 }

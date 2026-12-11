@@ -161,6 +161,15 @@ mod tests {
     }
 
     #[test]
+    fn shows_its_markup() {
+        let o = oracle_at(Some(48.0));
+        assert!(o.latest().is_some());
+        let p = MsatPerPihFromHashprice::new(o).with_markup_bps(250);
+        assert_eq!(p.markup_bps(), 250);
+        assert!(format!("{p:?}").contains("250"));
+    }
+
+    #[test]
     fn prices_from_hashprice() {
         // 48 sats/TH/day ≈ 625.5 msat per PiH (≈ 2 sats per THH).
         let p = MsatPerPihFromHashprice::new(oracle_at(Some(48.0)));

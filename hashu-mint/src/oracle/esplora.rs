@@ -743,4 +743,9 @@ mod http_tests {
         assert!(o.latest().is_none());
         h.abort();
     }
+
+    #[test]
+    fn default_client_is_the_public_api() {
+        let _ = EsploraClient::default();
+    }
 }

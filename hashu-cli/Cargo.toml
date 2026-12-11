@@ -38,17 +38,17 @@ serde_json = { workspace = true }
 bitcoin = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
-cdk = { version = "0.16", default-features = false, features = ["mint", "wallet"] }
-cdk-axum = "0.16"
-cdk-common = "0.16"
+cdk = { version = "0.18.7", default-features = false, features = ["mint", "wallet"] }
+cdk-axum = "0.18.7"
+cdk-common = "0.18.7"
 uuid = { version = "1", features = ["v4"] }
-cdk-sqlite = "0.16"
+cdk-sqlite = "0.18.7"
 # Operator dashboard telemetry in the ops database (src/telemetry.rs).
 tokio-postgres = "0.7"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 futures = "0.3"
-cdk-fake-wallet = "0.16"
+cdk-fake-wallet = "0.18.7"
 rand = "0.8"
 # Operator login: verifies the bcrypt hash `caddy hash-password` makes.
 bcrypt = "0.17"
@@ -61,6 +61,9 @@ glossia = { version = "0.7", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [dev-dependencies]
+hashu-mint = { workspace = true, features = ["testing"] }
 base64 = "0.22"
 tempfile = { workspace = true }
 reqwest = { workspace = true }
+wiremock = "0.6"
+tokio-tungstenite = "0.29"

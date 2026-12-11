@@ -25,13 +25,19 @@
 //!   payment and return the token, to rehearse a redemption on a live mint.
 //!   It counts as issued ecash (an obligation) like any other TiH.
 //! - `POST /api/test-redeem` `{ token, pool_url, worker_name }`: redeem it.
-//! - `POST /api/inbox/send-hashes` `{ "peer", "amount_tih", "note"? }`: mint
+//! - `POST /api/inbox/send-hashes` `{ "peer", "amount_tih", "note"?,
+//!   "epoch"? }`: mint
 //!   hashes the same way and send them to `peer` (npub or hex) in a NIP-17
 //!   direct message from the mint whose content is a NUT-18 payment payload
 //!   `{mint, unit, memo, proofs}`, the note as its memo. Cashu wallets that
 //!   take NUT-18 payments over Nostr (Cashu.me, hashu.me) receive it as an
 //!   incoming payment. If the message cannot be sent the hashes come back
-//!   as a `cashuB` token in the error so they are not lost.
+//!   as a `cashuB` token in the error so they are not lost. With epochs on,
+//!   `epoch` dates them to a future epoch within the horizon (#126): checked
+//!   against that epoch's capacity, owed in it rather than now, and signed
+//!   with its keyset, so wallets can spend them only once it starts (Hashu's
+//!   wallet can pass them on before). Left out, or the current epoch, sells
+//!   as before.
 //! - `GET /api/capacity`: rented hashrate, TiH it can still deliver, TiH
 //!   owed and TiH available to sell (see `hashu_mint::capacity`).
 //! - `GET /api/operator` also carries `heat`: the heat the hashrate turned
@@ -54,6 +60,18 @@
 //!   EWMA hashrate (half-life horizon / 2) × the horizon, drawn down by
 //!   sales in between (#92); `null` turns it off. `"restock_live": true`
 //!   restocks now instead of waiting for the hour.
+//!
+//! - `GET /api/sat-mints`: the sat mints whose ecash the mine takes as
+//!   payment for redemption requests (see [`crate::sat_mints`]), each with
+//!   the sats the mine holds there. `POST /api/sat-mints` `{ "add": url }`
+//!   checks the mint (it must answer and melt sats over Lightning) and
+//!   trusts it; `{ "remove": url }` stops. Saved with the settings below.
+//! - `GET /api/ehash-mints`: the ehash pools (Hashpool-style mints) whose
+//!   ehash the mine swaps for TiH (see [`crate::ehash_swap`]), each with
+//!   the ehash held there per pool unit. `POST /api/ehash-mints`
+//!   `{ "add": url }` checks the pool (it must publish
+//!   `/v1/ehash/epochs`) and trusts it; `{ "remove": url }` stops. Saved
+//!   with the settings below.
 //!
 //! `POST /api/controls` settings are saved to `operator-settings.json` in the
 //! data dir and capacity to `capacity.json`, so both survive a restart; a
@@ -161,10 +179,34 @@ pub struct MintControls {
     heat_j_per_th: AtomicU64,
     /// Rented hashrate and what is owed against it: caps issuance.
     pub capacity: Arc<CapacityBook>,
+    /// Sat mints whose ecash the mine takes as payment (see
+    /// [`crate::sat_mints`]), as normalized mint URLs. Empty: none.
+    trusted_sat_mints: Mutex<Vec<String>>,
+    /// Ehash pools (Hashpool-style mints) whose ehash the mine swaps for
+    /// TiH (see [`crate::ehash_swap`]), as normalized mint URLs. Empty:
+    /// none.
+    trusted_ehash_mints: Mutex<Vec<String>>,
+    /// Ehash pools the operator switched off: listed (with the ehash the
+    /// mine holds there) but their ehash isn't swapped.
+    ehash_mints_off: Mutex<Vec<String>>,
+    /// Hold sat payments from trusted mints and melt each mint's batch to
+    /// the mine's node once it holds this many sats (see
+    /// [`crate::sat_mints`]). Unset: every payment melts at once.
+    sat_melt_at_sats: Mutex<Option<u64>>,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
 }
+
+/// Most sat mints an operator can trust at once.
+pub const MAX_TRUSTED_SAT_MINTS: usize = 20;
+
+/// Highest batch melt threshold: 1 BTC. Held ecash is that mint's IOU, so
+/// a mine shouldn't sit on more.
+pub const MAX_SAT_MELT_AT_SATS: u64 = 100_000_000;
+
+/// Most ehash pools an operator can trust at once.
+pub const MAX_TRUSTED_EHASH_MINTS: usize = 20;
 
 /// The operator settings saved to `operator-settings.json` in the data dir,
 /// so a restart keeps what the operator set in the GUI. Capacity (rentals,
@@ -182,6 +224,18 @@ struct SavedSettings {
     price_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixed_msat_per_pih: Option<f64>,
+    /// Sat mints whose ecash the mine takes as payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trusted_sat_mints: Option<Vec<String>>,
+    /// Ehash pools whose ehash the mine swaps for TiH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trusted_ehash_mints: Option<Vec<String>>,
+    /// Ehash pools switched off (listed, not swapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ehash_mints_off: Option<Vec<String>>,
+    /// Held sats per trusted mint that start a batch melt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sat_melt_at_sats: Option<u64>,
 }
 
 impl MintControls {
@@ -197,6 +251,10 @@ impl MintControls {
             market: std::sync::OnceLock::new(),
             heat_j_per_th: AtomicU64::new(heat::DEFAULT_J_PER_TH.to_bits()),
             capacity,
+            trusted_sat_mints: Mutex::new(Vec::new()),
+            trusted_ehash_mints: Mutex::new(Vec::new()),
+            ehash_mints_off: Mutex::new(Vec::new()),
+            sat_melt_at_sats: Mutex::new(None),
             settings_path: Mutex::new(None),
         }
     }
@@ -229,6 +287,34 @@ impl MintControls {
                 tracing::warn!(path = %path.display(), "ignoring saved fixed price: {e}");
             }
         }
+        for url in saved.trusted_sat_mints.unwrap_or_default() {
+            if let Err(e) = self.store_trusted_sat_mint(&url) {
+                tracing::warn!(path = %path.display(), "ignoring saved trusted sat mint: {e}");
+            }
+        }
+        for url in saved.trusted_ehash_mints.unwrap_or_default() {
+            if let Err(e) = self.store_trusted_ehash_mint(&url) {
+                tracing::warn!(path = %path.display(), "ignoring saved ehash pool: {e}");
+            }
+        }
+        for url in saved.ehash_mints_off.unwrap_or_default() {
+            if self.trusted_ehash_mint(&url).is_some() {
+                continue;
+            }
+            if let Err(e) = list_add(
+                &self.ehash_mints_off,
+                &url,
+                MAX_TRUSTED_EHASH_MINTS,
+                "ehash pools",
+            ) {
+                tracing::warn!(path = %path.display(), "ignoring saved ehash pool: {e}");
+            }
+        }
+        if let Some(n) = saved.sat_melt_at_sats {
+            if let Err(e) = self.store_sat_melt_at_sats(Some(n)) {
+                tracing::warn!(path = %path.display(), "ignoring saved sat melt threshold: {e}");
+            }
+        }
         match saved.price_source.as_deref().map(PriceMode::parse) {
             None => {}
             Some(Some(mode)) => {
@@ -247,6 +333,9 @@ impl MintControls {
             price_source = self.price_mode().as_str(),
             fixed_msat_per_pih = ?self.fixed_msat_per_pih(),
             heat_j_per_th = self.heat_j_per_th(),
+            trusted_sat_mints = ?self.trusted_sat_mints(),
+            trusted_ehash_mints = ?self.trusted_ehash_mints(),
+            sat_melt_at_sats = ?self.sat_melt_at_sats(),
             "operator settings"
         );
         *self.settings_path.lock().unwrap() = Some(path);
@@ -263,6 +352,10 @@ impl MintControls {
             heat_j_per_th: Some(self.heat_j_per_th()),
             price_source: Some(self.price_mode().as_str().into()),
             fixed_msat_per_pih: self.fixed_msat_per_pih(),
+            trusted_sat_mints: Some(self.trusted_sat_mints()),
+            trusted_ehash_mints: Some(self.trusted_ehash_mints()),
+            ehash_mints_off: Some(self.ehash_mints_off()),
+            sat_melt_at_sats: self.sat_melt_at_sats(),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -375,6 +468,123 @@ impl MintControls {
             .store(mode == PriceMode::Fixed, Ordering::Relaxed);
         Ok(())
     }
+    /// Held sats per trusted mint that start a batch melt to the mine's
+    /// node. `None`: the mine holds nothing and melts every payment at once.
+    pub fn sat_melt_at_sats(&self) -> Option<u64> {
+        *self.sat_melt_at_sats.lock().unwrap()
+    }
+    /// Set (or clear, with `None`) the batch melt threshold.
+    pub fn set_sat_melt_at_sats(&self, sats: Option<u64>) -> Result<(), String> {
+        self.store_sat_melt_at_sats(sats)?;
+        self.save();
+        Ok(())
+    }
+    fn store_sat_melt_at_sats(&self, sats: Option<u64>) -> Result<(), String> {
+        if let Some(n) = sats {
+            if !(1..=MAX_SAT_MELT_AT_SATS).contains(&n) {
+                return Err(format!(
+                    "the melt threshold must be 1 to {MAX_SAT_MELT_AT_SATS} sats"
+                ));
+            }
+        }
+        *self.sat_melt_at_sats.lock().unwrap() = sats;
+        Ok(())
+    }
+    /// Sat mints whose ecash the mine takes as payment, in the order the
+    /// operator added them.
+    pub fn trusted_sat_mints(&self) -> Vec<String> {
+        self.trusted_sat_mints.lock().unwrap().clone()
+    }
+    /// Whether `url` (any spelling of it) is a trusted sat mint.
+    pub fn trusts_sat_mint(&self, url: &str) -> bool {
+        normalize_mint_url(url).is_ok_and(|u| self.trusted_sat_mints.lock().unwrap().contains(&u))
+    }
+    /// Trust `url`'s sat ecash as payment. Returns the URL as stored, or
+    /// why not. Checks the URL's shape only: the operator API checks the
+    /// mint itself first ([`crate::sat_mints::check_sat_mint`]).
+    pub fn add_trusted_sat_mint(&self, url: &str) -> Result<String, String> {
+        let u = self.store_trusted_sat_mint(url)?;
+        self.save();
+        Ok(u)
+    }
+    /// Stop trusting `url`. Returns whether it was trusted.
+    pub fn remove_trusted_sat_mint(&self, url: &str) -> bool {
+        let removed = list_remove(&self.trusted_sat_mints, url);
+        if removed {
+            self.save();
+        }
+        removed
+    }
+    fn store_trusted_sat_mint(&self, url: &str) -> Result<String, String> {
+        list_add(
+            &self.trusted_sat_mints,
+            url,
+            MAX_TRUSTED_SAT_MINTS,
+            "trusted sat mints",
+        )
+    }
+    /// Ehash pools whose ehash the mine swaps for TiH, in the order the
+    /// operator added them.
+    pub fn trusted_ehash_mints(&self) -> Vec<String> {
+        self.trusted_ehash_mints.lock().unwrap().clone()
+    }
+    /// The trusted ehash pool `url` names (any spelling of it), as stored.
+    pub fn trusted_ehash_mint(&self, url: &str) -> Option<String> {
+        let u = normalize_mint_url(url).ok()?;
+        self.trusted_ehash_mints
+            .lock()
+            .unwrap()
+            .contains(&u)
+            .then_some(u)
+    }
+    /// Swap `url`'s ehash for TiH. Returns the URL as stored, or why not.
+    /// Checks the URL's shape only: the operator API checks the pool
+    /// itself first ([`crate::ehash_swap::check_ehash_mint`]).
+    pub fn add_trusted_ehash_mint(&self, url: &str) -> Result<String, String> {
+        let u = self.store_trusted_ehash_mint(url)?;
+        list_remove(&self.ehash_mints_off, &u);
+        self.save();
+        Ok(u)
+    }
+    /// Stop swapping `url`'s ehash; it stays listed, switched off (see
+    /// [`Self::ehash_mints_off`]). Returns whether it was on.
+    pub fn remove_trusted_ehash_mint(&self, url: &str) -> bool {
+        let removed = list_remove(&self.trusted_ehash_mints, url);
+        if removed {
+            if let Ok(u) = normalize_mint_url(url) {
+                let _ = list_add(
+                    &self.ehash_mints_off,
+                    &u,
+                    MAX_TRUSTED_EHASH_MINTS,
+                    "ehash pools",
+                );
+            }
+            self.save();
+        }
+        removed
+    }
+    /// Ehash pools switched off: listed, their ehash not swapped.
+    pub fn ehash_mints_off(&self) -> Vec<String> {
+        self.ehash_mints_off.lock().unwrap().clone()
+    }
+    /// Drop `url` from the ehash pools altogether, on or off. Returns
+    /// whether it was listed.
+    pub fn forget_ehash_mint(&self, url: &str) -> bool {
+        let on = list_remove(&self.trusted_ehash_mints, url);
+        let off = list_remove(&self.ehash_mints_off, url);
+        if on || off {
+            self.save();
+        }
+        on || off
+    }
+    fn store_trusted_ehash_mint(&self, url: &str) -> Result<String, String> {
+        list_add(
+            &self.trusted_ehash_mints,
+            url,
+            MAX_TRUSTED_EHASH_MINTS,
+            "ehash pools",
+        )
+    }
     /// J/TH assumed for rigs whose name does not name a known model.
     pub fn heat_j_per_th(&self) -> f64 {
         f64::from_bits(self.heat_j_per_th.load(Ordering::Relaxed))
@@ -395,6 +605,48 @@ impl MintControls {
         self.heat_j_per_th.store(j.to_bits(), Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// Add `url` (normalized) to `list`, at most `max` entries.
+fn list_add(
+    list: &Mutex<Vec<String>>,
+    url: &str,
+    max: usize,
+    what: &str,
+) -> Result<String, String> {
+    let u = normalize_mint_url(url)?;
+    let mut list = list.lock().unwrap();
+    if list.contains(&u) {
+        return Ok(u);
+    }
+    if list.len() >= max {
+        return Err(format!("at most {max} {what}"));
+    }
+    list.push(u.clone());
+    Ok(u)
+}
+
+/// Take `url` (any spelling) out of `list`. Whether it was there.
+fn list_remove(list: &Mutex<Vec<String>>, url: &str) -> bool {
+    let Ok(u) = normalize_mint_url(url) else {
+        return false;
+    };
+    let mut list = list.lock().unwrap();
+    let before = list.len();
+    list.retain(|x| *x != u);
+    list.len() != before
+}
+
+/// `url` as cdk spells a mint URL (no trailing slash, lowercase host), so
+/// one mint is one entry however the operator typed it. http(s) only.
+pub fn normalize_mint_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("a mint URL starts with https://".into());
+    }
+    cdk::mint_url::MintUrl::from_str(url)
+        .map(|u| u.to_string())
+        .map_err(|e| format!("not a mint URL: {e}"))
 }
 
 fn check_fixed_msat_per_pih(m: f64) -> Result<(), String> {
@@ -601,6 +853,8 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/api/mrr", get(mrr_status).post(set_mrr))
         .route("/api/plan", get(plan_status).post(set_plan))
         .route("/api/supply", get(supply_status))
+        .route("/api/sat-mints", get(sat_mints).post(set_sat_mints))
+        .route("/api/ehash-mints", get(ehash_mints).post(set_ehash_mints))
         .fallback(proxy_control)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
@@ -768,6 +1022,329 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
     Json(controls_json(&s)).into_response()
 }
 
+/// `GET /api/sat-mints`: the sat mints whose ecash the mine takes as
+/// payment, each with the sats the mine holds there (held payments and
+/// unused fee reserves) and its last batch melt; mints the operator no
+/// longer trusts are listed too while the mine holds sats there. Also the
+/// batch melt threshold (`melt_at_sats`, null: every payment melts at
+/// once).
+async fn sat_mints(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(sat_mints_json(&s).await).into_response()
+}
+
+async fn sat_mints_json(s: &OperatorState) -> Value {
+    let inbox = s.checkout.sat_inbox.as_deref();
+    let held = match inbox {
+        Some(i) => i.held().await.unwrap_or_default(),
+        None => Default::default(),
+    };
+    let held_at = |url: &str| {
+        held.iter()
+            .find(|(m, _)| normalize_mint_url(m).is_ok_and(|m| m == url))
+            .map(|(_, v)| *v)
+    };
+    let mut mints = Vec::new();
+    let trusted = s.controls.trusted_sat_mints();
+    for url in &trusted {
+        mints.push(json!({
+            "url": url,
+            "trusted": true,
+            "balance_sats": inbox.map(|_| held_at(url).unwrap_or(0)),
+            "last_melt": inbox.and_then(|i| i.last_melt(url)),
+        }));
+    }
+    for (url, sats) in &held {
+        let norm = normalize_mint_url(url).unwrap_or_else(|_| url.clone());
+        if trusted.contains(&norm) {
+            continue;
+        }
+        mints.push(json!({
+            "url": norm,
+            "trusted": false,
+            "balance_sats": sats,
+            "last_melt": inbox.and_then(|i| i.last_melt(&norm)),
+        }));
+    }
+    json!({
+        "mints": mints,
+        "max": MAX_TRUSTED_SAT_MINTS,
+        "melt_at_sats": s.controls.sat_melt_at_sats(),
+        "max_melt_at_sats": MAX_SAT_MELT_AT_SATS,
+    })
+}
+
+/// `POST /api/sat-mints` `{ "add": url }` or `{ "remove": url }`: trust a
+/// sat mint's ecash as payment, or stop. A mint is checked before it is
+/// added: it must answer and pay Lightning invoices with sats.
+/// `{ "melt_at_sats": n | null }` sets or clears the batch melt threshold;
+/// `{ "melt": url }` melts what the mine holds there now.
+async fn set_sat_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    if let Some(url) = v["remove"].as_str() {
+        if s.controls.remove_trusted_sat_mint(url) {
+            tracing::info!(mint = url, "operator stopped trusting a sat mint");
+        }
+    } else if let Some(url) = v["add"].as_str() {
+        let url = match normalize_mint_url(url) {
+            Ok(u) => u,
+            Err(e) => return bad(e),
+        };
+        let own = [&s.checkout.public_url, &s.checkout.internal_url];
+        if own
+            .iter()
+            .any(|o| normalize_mint_url(o).is_ok_and(|o| o == url))
+        {
+            return bad("that is this mine: it takes its own TiH already".into());
+        }
+        if let Err(e) = crate::sat_mints::check_sat_mint(&url).await {
+            return bad(e);
+        }
+        if let Err(e) = s.controls.add_trusted_sat_mint(&url) {
+            return bad(e);
+        }
+        tracing::info!(mint = %url, "operator trusted a sat mint");
+    } else if let Some(t) = v.get("melt_at_sats") {
+        let at = match t {
+            Value::Null => None,
+            t => match t.as_u64() {
+                Some(n) => Some(n),
+                None => return bad("melt_at_sats must be a whole number of sats, or null".into()),
+            },
+        };
+        if let Err(e) = s.controls.set_sat_melt_at_sats(at) {
+            return bad(e);
+        }
+        tracing::info!(melt_at_sats = ?at, "operator set the sat batch melt threshold");
+    } else if let Some(url) = v["melt"].as_str() {
+        let Some(inbox) = &s.checkout.sat_inbox else {
+            return bad("this mine holds no sats".into());
+        };
+        let url = match normalize_mint_url(url) {
+            Ok(u) => u,
+            Err(e) => return bad(e),
+        };
+        // The inbox names mints as the wallets do; melt under that name.
+        let name = inbox
+            .held()
+            .await
+            .unwrap_or_default()
+            .into_keys()
+            .find(|m| normalize_mint_url(m).is_ok_and(|m| m == url))
+            .unwrap_or(url.clone());
+        if let Err(e) = inbox.melt_to_node(&name).await {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response();
+        }
+    } else {
+        return bad(
+            "send { \"add\": url }, { \"remove\": url }, { \"melt\": url } or { \"melt_at_sats\": n }"
+                .into(),
+        );
+    }
+    Json(sat_mints_json(&s).await).into_response()
+}
+
+/// `GET /api/ehash-mints`: the ehash pools whose ehash the mine swaps for
+/// TiH, each with the ehash the mine holds there (per day, with where the
+/// day stands at the pool), the msat it converted to, and the TiH issued.
+async fn ehash_mints(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(ehash_mints_json(&s).await).into_response()
+}
+
+/// How long the pool gets to list its days for the operator's view.
+const EHASH_EPOCHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn ehash_mints_json(s: &OperatorState) -> Value {
+    let inbox = s.checkout.ehash_inbox.as_deref();
+    let mut mints = Vec::new();
+    // On first, then switched off, then any other pool the mine still
+    // holds ehash from.
+    let on = s.controls.trusted_ehash_mints();
+    let mut listed: Vec<(String, bool)> = on.iter().map(|u| (u.clone(), true)).collect();
+    let extra = s
+        .controls
+        .ehash_mints_off()
+        .into_iter()
+        .chain(inbox.map(|i| i.mints()).unwrap_or_default());
+    for u in extra {
+        if !listed.iter().any(|(l, _)| *l == u) {
+            listed.push((u, false));
+        }
+    }
+    for (url, accepting) in listed {
+        let held = inbox.map(|i| i.summary(&url));
+        let units = inbox.map(|i| i.held(&url)).unwrap_or_default();
+        let converting = inbox.map(|i| i.converting()).unwrap_or_default();
+        // Where each held day stands, if the pool answers in time.
+        let epochs = if units.is_empty() {
+            Vec::new()
+        } else {
+            tokio::time::timeout(
+                EHASH_EPOCHS_TIMEOUT,
+                hashu_mint::hashpool::Client::new(&url).epochs(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+        };
+        let days: Vec<Value> = units
+            .iter()
+            .map(|(unit, ehash)| {
+                let e = epochs.iter().find(|e| &e.unit == unit);
+                json!({
+                    "unit": unit,
+                    "ehash": ehash,
+                    "number": e.and_then(|e| e.number),
+                    "stage": e.map(|e| e.stage()),
+                    "share_scale": e.and_then(|e| e.share_scale),
+                    "msat_due": e
+                        .filter(|e| e.stage() == "paid")
+                        .map(|e| hashu_mint::hashpool::payout_msat(e, *ehash)),
+                    // A conversion whose answer was lost: Convert fetches it.
+                    "converting": converting.contains_key(&format!("{url} {unit}")),
+                })
+            })
+            .collect();
+        let msat = match &s.checkout.sat_inbox {
+            Some(w) => w.balance_in(&url, cdk::nuts::CurrencyUnit::Msat).await.ok(),
+            None => None,
+        };
+        mints.push(json!({
+            "url": url, "accepting": accepting, "held": held, "days": days, "msat": msat,
+        }));
+    }
+    let actions: Vec<Value> = inbox
+        .map(|i| i.actions())
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .take(20)
+        .map(|a| {
+            json!({
+                "at_ms": a.at_ms, "mint": a.mint, "unit": a.unit, "kind": a.kind,
+                "ehash": a.ehash, "msat": a.msat, "token": a.token,
+            })
+        })
+        .collect();
+    json!({
+        "mints": mints,
+        "max": MAX_TRUSTED_EHASH_MINTS,
+        // False when the mine keeps no ehash store (no data dir).
+        "enabled": inbox.is_some(),
+        "actions": actions,
+    })
+}
+
+/// `POST /api/ehash-mints`, one of:
+/// - `{ "add": url }` / `{ "remove": url }`: swap a pool's ehash for TiH
+///   (switch it on), or stop (switch it off: it stays listed with the
+///   ehash the mine holds there). A pool is checked before it is switched
+///   on: it must publish its ehash epochs (`GET /v1/ehash/epochs`).
+/// - `{ "forget": url }`: drop a pool from the list (ehash the mine still
+///   holds there keeps it listed, switched off).
+/// - `{ "withdraw": { mint, unit } }`: hand that day's held ehash to the
+///   operator as a token (answer `token`).
+/// - `{ "convert": { mint, unit } }`: swap a paid day's held ehash for msat
+///   at the pool, kept in the mine's msat wallet there.
+/// - `{ "pay": { mint, invoice } }`: pay a Lightning invoice from that msat.
+///
+/// Answers the list as `GET` does, plus `done` for an action.
+async fn set_ehash_mints(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let mut done = Value::Null;
+    if let Some(url) = v["remove"].as_str() {
+        if s.controls.remove_trusted_ehash_mint(url) {
+            tracing::info!(mint = url, "operator stopped taking ehash from a pool");
+        }
+    } else if let Some(url) = v["forget"].as_str() {
+        if s.controls.forget_ehash_mint(url) {
+            tracing::info!(mint = url, "operator dropped an ehash pool from the list");
+        }
+    } else if let Some(url) = v["add"].as_str() {
+        let url = match normalize_mint_url(url) {
+            Ok(u) => u,
+            Err(e) => return bad(e),
+        };
+        let own = [&s.checkout.public_url, &s.checkout.internal_url];
+        if own
+            .iter()
+            .any(|o| normalize_mint_url(o).is_ok_and(|o| o == url))
+        {
+            return bad("that is this mine, not an ehash pool".into());
+        }
+        if let Err(e) = crate::ehash_swap::check_ehash_mint(&url).await {
+            return bad(e);
+        }
+        if let Err(e) = s.controls.add_trusted_ehash_mint(&url) {
+            return bad(e);
+        }
+        tracing::info!(mint = %url, "operator takes ehash from a pool");
+    } else if let Some((kind, a)) = ["withdraw", "convert", "pay"]
+        .iter()
+        .find_map(|k| v[*k].as_object().map(|a| (*k, a)))
+    {
+        let Some(inbox) = s.checkout.ehash_inbox.as_deref() else {
+            return bad("this mine keeps no ehash".into());
+        };
+        // Held ehash may be from a pool the operator since removed.
+        let Ok(mint) =
+            normalize_mint_url(a.get("mint").and_then(Value::as_str).unwrap_or_default())
+        else {
+            return bad("mint must be the pool's URL".into());
+        };
+        let unit = a.get("unit").and_then(Value::as_str).unwrap_or_default();
+        let result = match kind {
+            "withdraw" => inbox
+                .withdraw(&mint, unit)
+                .await
+                .map(|(token, ehash)| json!({ "token": token, "ehash": ehash })),
+            "convert" => match &s.checkout.sat_inbox {
+                Some(w) => inbox
+                    .convert(&mint, unit, w)
+                    .await
+                    .map(|(ehash, msat)| json!({ "ehash": ehash, "msat": msat })),
+                None => Err("this mine keeps no msat wallet".into()),
+            },
+            _ => {
+                let invoice = a
+                    .get("invoice")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                match (&s.checkout.sat_inbox, invoice.is_empty()) {
+                    (_, true) => Err("invoice must be a Lightning invoice".into()),
+                    (None, _) => Err("this mine keeps no msat wallet".into()),
+                    (Some(w), false) => w
+                        .pay_from(&mint, cdk::nuts::CurrencyUnit::Msat, invoice)
+                        .await
+                        .map(|(msat, fee)| {
+                            tracing::info!(mint = %mint, msat, fee, "operator paid an invoice from converted ehash");
+                            json!({ "msat": msat, "fee_msat": fee })
+                        })
+                        .map_err(|e| e.to_string()),
+                }
+            }
+        };
+        match result {
+            Ok(d) => done = d,
+            Err(e) => return bad(e),
+        }
+    } else {
+        return bad(
+            "send { \"add\": url }, { \"remove\": url }, { \"forget\": url }, or { \"withdraw\" | \"convert\": { mint, unit } }, { \"pay\": { mint, invoice } }".into(),
+        );
+    }
+    let mut out = ehash_mints_json(&s).await;
+    out["done"] = done;
+    Json(out).into_response()
+}
+
 /// `POST /api/test-mint` `{ "amount_tih": n }`: mint TiH without payment
 /// and return the token. Operator-only, like everything on this port.
 async fn test_mint(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
@@ -790,7 +1367,7 @@ async fn test_mint(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response
     }
 }
 
-/// `POST /api/inbox/send-hashes` `{ peer, amount_tih, note? }`: mint hashes
+/// `POST /api/inbox/send-hashes` `{ peer, amount_tih, note?, epoch? }`: mint hashes
 /// like the test mint and send them to `peer` as a token in a direct
 /// message. The token is in the answer either way.
 async fn send_hashes(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
@@ -812,15 +1389,26 @@ async fn send_hashes(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respon
     if note.chars().count() > 1000 {
         return bad("note longer than 1000 characters".into());
     }
+    let future = match future_epoch(&s, &v["epoch"]) {
+        Ok(f) => f,
+        Err(e) => return bad(e),
+    };
     // Relays are checked before minting, so nothing is minted to go nowhere.
     if rel.configured_relays().is_empty() {
         return bad("no Nostr relays configured (HASHU_NOSTR_RELAYS)".into());
     }
-    let (proofs, quote) = match checkout::operator_mint_proofs(&s.checkout, &s.mint, amount).await {
+    let minted = match &future {
+        Some((epochs, e)) => {
+            checkout::operator_mint_future_proofs(&s.checkout, &s.mint, epochs, *e, amount).await
+        }
+        None => checkout::operator_mint_proofs(&s.checkout, &s.mint, amount).await,
+    };
+    let (proofs, quote) = match minted {
         Ok(x) => x,
         Err((code, msg)) => return (code, Json(json!({ "error": msg }))).into_response(),
     };
-    let memo = hashes_memo(note, amount, &s.checkout.public_url);
+    let epoch = future.as_ref().map(|(_, e)| *e);
+    let memo = hashes_memo(note, amount, &s.checkout.public_url, epoch);
     // The token too: shown if the message cannot be sent.
     let token = match cdk::mint_url::MintUrl::from_str(&s.checkout.public_url) {
         Ok(u) => cdk::nuts::Token::new(
@@ -834,26 +1422,70 @@ async fn send_hashes(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respon
     };
     let text = hashes_payload(&s.checkout.public_url, &memo, &proofs);
     match rel.send_reply(OPERATOR_MINT, &peer, &text).await {
-        Ok(m) => Json(json!({ "message": m, "token": token, "amount_tih": amount, "quote": quote }))
-            .into_response(),
+        Ok(m) => Json(json!({
+            "message": m,
+            "token": token,
+            "amount_tih": amount,
+            "epoch": epoch,
+            "quote": quote,
+        }))
+        .into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({
                 "error": format!("minted, but the message was not sent: {e}. The token is below: send it another way or redeem it."),
                 "token": token,
                 "amount_tih": amount,
+                "epoch": epoch,
             })),
         )
             .into_response(),
     }
 }
 
-/// The note sent with hashes: the operator's, or one naming the amount.
-fn hashes_memo(note: &str, amount_tih: u64, mint_url: &str) -> String {
-    if note.is_empty() {
-        format!("{} of hashes from {mint_url}", fmt_hashes(amount_tih))
-    } else {
-        note.to_string()
+/// The future epoch `epoch` (a send-hashes field) asks for, with the
+/// mine's epochs: `None` for the current epoch (absent, null or the
+/// current number), which sells as before.
+#[allow(clippy::type_complexity)]
+fn future_epoch(
+    s: &OperatorState,
+    epoch: &Value,
+) -> Result<Option<(Arc<hashu_mint::epoch::Epochs>, u64)>, String> {
+    if epoch.is_null() {
+        return Ok(None);
+    }
+    let e = epoch
+        .as_u64()
+        .ok_or("epoch must be a whole number, or left out for the current one")?;
+    let epochs = s
+        .checkout
+        .epochs
+        .clone()
+        .ok_or("this mine doesn't date hashes to epochs (HASHU_EPOCHS=true turns it on)")?;
+    let current = epochs
+        .clock()
+        .ok_or("the epoch clock has not read the chain yet")?
+        .current();
+    match e.cmp(&current) {
+        std::cmp::Ordering::Less => Err(format!("epoch {e} has ended")),
+        std::cmp::Ordering::Equal => Ok(None),
+        std::cmp::Ordering::Greater => Ok(Some((epochs, e))),
+    }
+}
+
+/// The note sent with hashes: the operator's, or one naming the amount
+/// (and the epoch, for hashes dated to one that hasn't started).
+fn hashes_memo(note: &str, amount_tih: u64, mint_url: &str, epoch: Option<u64>) -> String {
+    if !note.is_empty() {
+        return note.to_string();
+    }
+    let base = format!("{} of hashes from {mint_url}", fmt_hashes(amount_tih));
+    match epoch {
+        Some(e) => format!(
+            "{base}, dated to epoch {e} (from block {})",
+            fmt_thousands(hashu_core::epoch::start_height(e))
+        ),
+        None => base,
     }
 }
 
@@ -1082,6 +1714,8 @@ fn controls_json(s: &OperatorState) -> Value {
         "fixed_msat_per_pih": s.controls.fixed_msat_per_pih(),
         "market": s.controls.market_name(),
         "market_msat_per_pih": s.controls.market_msat_per_pih(),
+        "trusted_sat_mints": s.controls.trusted_sat_mints(),
+        "trusted_ehash_mints": s.controls.trusted_ehash_mints(),
     })
 }
 
@@ -1171,19 +1805,30 @@ pub async fn obligations_for(
     // A hashrate melt stays pending until its redemption is filled, and its
     // inputs only count as spent then. Those TiH are owed as an open
     // redemption, so take them out of circulation to avoid counting twice.
+    // The inputs cover the quote amount (the redemption's floor) plus the
+    // fee reserve (the refundable rest), so take out both: the amount alone
+    // left all but the floor counted twice while a redemption was open.
     let melting: u64 = mint
         .melt_quotes()
         .await?
         .iter()
         .filter(|q| q.unit == tih_unit() && q.state == cdk::nuts::MeltQuoteState::Pending)
-        .map(|q| q.amount().value())
+        .map(|q| q.amount().value() + q.fee_reserve().value())
         .sum();
     // With epochs on (#126), conversions are signed outside cdk: cdk sees
     // their vouchers spent but never signed, so add them back.
     let outside = epochs.map(crate::epochs::outside_cdk).unwrap_or(0);
+    // Sealed epochs' unspent TiH are owed as the designated pool's work
+    // (#228, operator's mine only), not as vouchers.
+    let sealed = if supplier.is_none() {
+        crate::expired::sealed_unclaimed_tih()
+    } else {
+        0
+    };
     let in_circulation = (signed + outside)
         .saturating_sub(spent)
-        .saturating_sub(melting);
+        .saturating_sub(melting)
+        .saturating_sub(sealed);
 
     // TiH sold over each rail, from the mint quotes.
     let mut sold: BTreeMap<String, u64> = BTreeMap::new();
@@ -1537,6 +2182,52 @@ fn heat_json(
 mod tests {
     use super::*;
 
+    #[test]
+    fn trusted_sat_mints_are_normalized_capped_and_saved() {
+        assert!(normalize_mint_url("mint.example").is_err());
+        assert!(normalize_mint_url("ftp://mint.example").is_err());
+        assert!(normalize_mint_url("https://").is_err());
+        assert_eq!(
+            normalize_mint_url(" https://Mint.Example/ ").unwrap(),
+            "https://mint.example"
+        );
+        let c = MintControls::new(0);
+        assert!(!c.remove_trusted_sat_mint("nonsense"));
+        for i in 0..MAX_TRUSTED_SAT_MINTS {
+            c.add_trusted_sat_mint(&format!("https://m{i}.example/"))
+                .unwrap();
+        }
+        assert!(c.trusts_sat_mint("https://m0.example"));
+        assert!(!c.trusts_sat_mint("not a url"));
+        // The same one again is fine; one more is not.
+        assert!(c.add_trusted_sat_mint("https://m0.example").is_ok());
+        assert!(c.add_trusted_sat_mint("https://more.example").is_err());
+        for i in 0..MAX_TRUSTED_EHASH_MINTS {
+            c.add_trusted_ehash_mint(&format!("https://p{i}.example/"))
+                .unwrap();
+        }
+        assert!(c.add_trusted_ehash_mint("https://more.example").is_err());
+        assert_eq!(
+            c.trusted_ehash_mint("https://P0.example/").as_deref(),
+            Some("https://p0.example")
+        );
+        assert_eq!(c.trusted_ehash_mint("not a url"), None);
+        assert!(c.remove_trusted_ehash_mint("https://p0.example"));
+        assert!(!c.remove_trusted_ehash_mint("https://p0.example"));
+
+        // A saved entry that isn't a mint URL is skipped, the rest kept.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operator-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"trusted_sat_mints": ["https://a.example", "nope"]}"#,
+        )
+        .unwrap();
+        let c = MintControls::new(0);
+        c.persist_to(path.clone()).unwrap();
+        assert_eq!(c.trusted_sat_mints(), vec!["https://a.example".to_string()]);
+    }
+
     #[derive(Debug)]
     struct Flat(u64);
     impl TihPricer for Flat {
@@ -1551,10 +2242,14 @@ mod tests {
         assert_eq!(fmt_hashes(1536), "1.5 PiH (1,536 TiH)");
         assert_eq!(fmt_hashes(1 << 22), "4 EiH (4,194,304 TiH)");
         assert_eq!(
-            hashes_memo("", 1024, "https://mint.example"),
+            hashes_memo("", 1024, "https://mint.example", None),
             "1 PiH (1,024 TiH) of hashes from https://mint.example"
         );
-        assert_eq!(hashes_memo("Thanks!", 1, "u"), "Thanks!");
+        assert_eq!(
+            hashes_memo("", 12, "https://mint.example", Some(461)),
+            "12 TiH of hashes from https://mint.example, dated to epoch 461 (from block 929,376)"
+        );
+        assert_eq!(hashes_memo("Thanks!", 1, "u", Some(461)), "Thanks!");
         let proof: cdk::nuts::Proof = serde_json::from_value(json!({
             "amount": 1024,
             "id": "00ad268c4d1f5826",
@@ -1759,5 +2454,40 @@ mod tests {
         assert!(!c3.issuance_paused());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The controlled oracle follows the market in market mode, with the
+    /// fixed price covering while the market has no sample, and only the
+    /// fixed price in fixed mode.
+    #[test]
+    fn controlled_oracle_follows_the_mode() {
+        let controls = Arc::new(MintControls::new(0));
+        let oracle = ControlledOracle(controls.clone());
+        assert!(oracle.latest().is_none());
+        let mut market =
+            hashu_core::hashprice::SampleBuffer::new(4, std::time::Duration::from_secs(600));
+        market.push(HashpriceSample::from_sats_per_ths(SystemTime::now(), 50.0));
+        let source = MarketSource {
+            name: "test",
+            oracle: Arc::new(market),
+        };
+        assert!(format!("{source:?}").contains("test"));
+        controls.set_market(source);
+        assert_eq!(controls.market_name(), Some("test"));
+        assert!(controls.market_msat_per_pih().is_some());
+        assert_eq!(oracle.latest().unwrap().sats_per_ths, 50.0);
+
+        // No fixed price yet: fixed mode can't be chosen.
+        assert!(controls.set_price(Some(PriceMode::Fixed), None).is_err());
+        controls
+            .set_price(Some(PriceMode::Fixed), Some(600.0))
+            .unwrap();
+        let fixed = oracle.latest().unwrap().sats_per_ths;
+        assert!((fixed - 600.0 / msat_per_pih_from_sats_per_ths(1.0)).abs() < 1e-9);
+        controls.set_price(Some(PriceMode::Market), None).unwrap();
+        assert_eq!(oracle.latest().unwrap().sats_per_ths, 50.0);
+
+        let pricer = ControlledPricer::new(Arc::new(Flat(1)), controls);
+        assert!(format!("{pricer:?}").contains("ControlledPricer"));
     }
 }

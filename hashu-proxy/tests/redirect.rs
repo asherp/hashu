@@ -169,8 +169,12 @@ async fn melt_redirects_miner_to_redeemer_pool_and_back() {
     let redeemer_pool = fake_pool("redeemer", (1u64 << 19) as f64, tx).await;
 
     let ledger = Arc::new(RedemptionLedger::new());
-    let router =
-        Arc::new(Router::new(default_pool, ledger.clone()).with_switch_mode(SwitchMode::Reconnect));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_switch_mode(SwitchMode::Reconnect),
+    );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let proxy = spawn_proxy(router, Some(credit)).await;
 
@@ -237,7 +241,11 @@ async fn unreachable_redeemer_pool_falls_back_to_default() {
             "alice.rig".into(),
         ))
         .unwrap();
-    let router = Arc::new(Router::new(default_pool, ledger.clone()));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true),
+    );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let proxy = spawn_proxy(router, Some(credit)).await;
 
@@ -289,7 +297,11 @@ async fn unreachable_primary_fails_over_to_the_redeemers_backup_pool() {
             .with_fallbacks(vec![backup(&backup_pool, "alice.backup")]),
         )
         .unwrap();
-    let router = Arc::new(Router::new(default_pool, ledger.clone()));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true),
+    );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let proxy = spawn_proxy(router, Some(credit)).await;
 
@@ -339,8 +351,12 @@ async fn refused_authorize_fails_over_to_the_backup_pool() {
             .with_fallbacks(vec![backup(&backup_pool, "alice.backup")]),
         )
         .unwrap();
-    let router =
-        Arc::new(Router::new(default_pool, ledger.clone()).with_switch_mode(SwitchMode::Reconnect));
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            // Test pools run on loopback.
+            .with_private_pools(true)
+            .with_switch_mode(SwitchMode::Reconnect),
+    );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
     let proxy = spawn_proxy(router, Some(credit)).await;
 

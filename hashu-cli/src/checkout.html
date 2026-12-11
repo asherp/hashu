@@ -182,6 +182,11 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
       <label class="f">How much to redeem (TiH)
         <input type="number" id="r-req-amount" min="1" step="1" inputmode="numeric">
       </label>
+      <div id="r-req-unit-box" hidden style="display:none;flex-direction:column;gap:6px">
+        <span class="note">Pay with</span>
+        <div class="seg" id="r-req-unit" role="tablist"><button type="button" data-u="tih" class="on">TiH from this mine</button><button type="button" data-u="sat">Sats from another mint</button></div>
+        <p class="note" id="r-req-unit-note" hidden></p>
+      </div>
       <p class="note" id="r-req-amount-note">Fill in your pool below and get a payment request. Pay it from any Cashu wallet that pays requests over HTTP (Cashu.me, cdk-cli <code>pay-request</code>), and mining starts when the TiH arrive. Nothing leaves your wallet until you pay.</p>
     </div>
     <div class="tok" id="r-token-card" hidden>
@@ -341,12 +346,12 @@ const fmtDur = (s) => { if (!Number.isFinite(s) || s < 0) return '—'; s = Math
 const STABLES = { usdt: 'USDT', usdc: 'USDC' }
 const CHAINS = { 1: 'Ethereum', 8453: 'Base', 42161: 'Arbitrum', 10: 'Optimism', 137: 'Polygon', 11155111: 'Sepolia testnet', 84532: 'Base Sepolia testnet' }
 const chainName = (req) => { const m = /@(\d+)\//.exec(req || ''); return m ? ` on ${CHAINS[m[1]] || `chain ${m[1]}`}` : '' }
-const methodName = (m) => m === 'bolt11' ? 'Lightning' : m === 'onchain' ? 'Bitcoin on-chain' : STABLES[m] || m
+const methodName = (m) => m === 'bolt11' ? 'Lightning' : m === 'btc' ? 'Bitcoin on-chain' : STABLES[m] || m
 const fmtBtc = (sats) => (sats / 1e8).toFixed(8)
 // On-chain orders below the mine's minimum cost more in fees than they buy.
 function onchainTooSmall (tih) {
   const o = st.info && st.info.onchain
-  if (st.method !== 'onchain' || !o) return false
+  if (st.method !== 'btc' || !o) return false
   const p = priceOf(tih)
   return p != null && p < o.min_sats
 }
@@ -413,8 +418,8 @@ function updateBuy () {
   const over = av != null && av > 0 && n > av
   const small = onchainTooSmall(n)
   $('btn-buy').disabled = !!st.buying || i.issuance_paused || !i.methods.length || soldOut || over || small || n < 1
-  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused ? 'Sales paused' : st.method === 'onchain' ? 'Get address' : 'Get invoice'
-  $('onchain-note').hidden = st.method !== 'onchain' || !i.onchain
+  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused ? 'Sales paused' : st.method === 'btc' ? 'Get address' : 'Get invoice'
+  $('onchain-note').hidden = st.method !== 'btc' || !i.onchain
   if (i.onchain) {
     const k = i.onchain.confirmations
     $('onchain-note').textContent = small
@@ -528,7 +533,7 @@ function showPay () {
   $('qr').innerHTML = c.qr_svg || ''
   $('request').textContent = c.request
   const ln = c.method === 'bolt11'
-  const btc = c.method === 'onchain'
+  const btc = c.method === 'btc'
   const m = !ln && !btc && /uint256=(\d+)/.exec(c.request)
   $('pay-title').textContent = ln ? 'Pay over Lightning' : btc ? 'Send bitcoin on-chain' : `Send ${methodName(c.method)}${chainName(c.request)}`
   $('pay-amt').hidden = !(ln || btc ? c.price != null : m)
@@ -629,6 +634,10 @@ $('btn-dl-words').addEventListener('click', () => {
 $('btn-goto-redeem').addEventListener('click', () => { step('redeem'); $('s-redeem').scrollIntoView({ behavior: 'smooth' }); $('r-pool-pick').focus() })
 
 // ---- 4. redeem ----------------------------------------------------------
+// Rigly Block Party mines solo.ckpool.org under Rigly's address; each
+// worker is that address, a dot, and the miner's own payout address.
+// Rigly says it rarely changes: this is the one place to update it.
+const RIGLY_PREFIX = '3Gk1GfP3bHA6M2ZzK5mHdqbWN1iNsqAenH'
 // Pools from the /redeem/ setup guides (docs/redeem/*.md); a test in
 // checkout.rs checks each URL here still appears in its guide.
 const POOLS = [
@@ -639,6 +648,7 @@ const POOLS = [
   { id: 'foundry', name: 'Foundry USA', url: 'stratum+tcp://btc.foundryusapool.com:3333', worker: 'account.hashu', hint: 'Your Foundry account, then .hashu. Take the exact URL from your Foundry portal.' },
   { id: 'ckpool-solo', name: 'solo.ckpool.org (solo, lottery)', url: 'stratum+tcp://solo.ckpool.org:3333', worker: 'bc1q….hashu', hint: 'Your BTC address, plus an optional .label. Pays only if a block is found.' },
   { id: 'public-pool', name: 'public-pool.io (solo, lottery)', url: 'stratum+ssl://public-pool.io:4333', worker: 'bc1q….hashu', hint: 'Your BTC address, plus an optional .label. Pays only if a block is found.' },
+  { id: 'rigly-block-party', name: 'Rigly Block Party (solo, shared)', url: 'stratum+tcp://solo.ckpool.org:3333', prefix: RIGLY_PREFIX, worker: RIGLY_PREFIX + '.bc1q…', hint: 'Rigly\'s address, a dot, then only your BTC payout address (no label). Rigly shares a block the party finds by each worker\'s work.' },
 ]
 const POOL_NOTE = $('r-pool-note').innerHTML
 for (const p of POOLS) $('r-pool-pick').add(new Option(p.name, p.id))
@@ -654,9 +664,15 @@ $('r-pool-pick').addEventListener('change', () => {
   const p = POOLS.find((x) => x.id === v)
   if (p) $('r-pool').value = p.url
   else if (v === 'other' && POOLS.some((x) => x.url === $('r-pool').value.trim())) $('r-pool').value = ''
+  // A fixed worker prefix (Rigly Block Party) is filled in, ready for the
+  // payout address; leaving such a pool drops it again.
+  const w = $('r-worker')
+  const had = POOLS.find((x) => x.prefix && w.value.startsWith(x.prefix + '.'))
+  if (p && p.prefix && !w.value.startsWith(p.prefix + '.')) w.value = p.prefix + '.'
+  else if (had && (!p || p.prefix !== had.prefix)) w.value = ''
   poolHint(p)
   if (v === 'other') $('r-pool').focus()
-  else if (p) $('r-worker').focus()
+  else if (p) { w.focus(); w.setSelectionRange(w.value.length, w.value.length) }
 })
 $('r-pool').addEventListener('input', () => {
   const u = $('r-pool').value.trim()
@@ -785,6 +801,24 @@ async function poolCheckPasses () {
 const REQ_KEY = 'hashu.checkout.redeemRequest'
 function reqSaved () { try { return JSON.parse(localStorage.getItem(REQ_KEY) || 'null') } catch { return null } }
 function reqSave (v) { try { v ? localStorage.setItem(REQ_KEY, JSON.stringify(v)) : localStorage.removeItem(REQ_KEY) } catch {} }
+function reqUnit () { return (st.reqUnit === 'sat' && satMints().length) ? 'sat' : 'tih' }
+function satMints () { return (st.info && st.info.sat_mints) || [] }
+function setReqUnit (u) {
+  st.reqUnit = u
+  for (const b of $('r-req-unit').children) b.classList.toggle('on', b.dataset.u === reqUnit())
+  const sat = reqUnit() === 'sat'
+  $('r-req-unit-note').hidden = !sat
+  $('r-req-unit-note').textContent = sat
+    ? `This mine takes sats from ${satMints().map((m) => m.replace(/^https?:\/\//, '')).join(', ')}. It buys the TiH with them at today's price, plus that mint's Lightning fee, then redeems them.`
+    : ''
+}
+function showReqUnits () {
+  const any = satMints().length > 0
+  $('r-req-unit-box').hidden = !any
+  $('r-req-unit-box').style.display = any ? 'flex' : 'none'
+  setReqUnit(st.reqUnit || 'tih')
+}
+for (const b of $('r-req-unit').children) b.addEventListener('click', () => setReqUnit(b.dataset.u))
 function reqAmount () { const n = Number($('r-req-amount').value); return Number.isInteger(n) && n > 0 ? n : 0 }
 function setMode (m) {
   st.mode = m
@@ -792,6 +826,7 @@ function setMode (m) {
   const req = m === 'request'
   $('r-req-amount-box').hidden = !req
   $('r-req-amount-box').style.display = req ? 'flex' : 'none'
+  if (req) showReqUnits()
   $('r-token-entry').style.display = req ? 'none' : ($('r-token-card').hidden ? 'flex' : 'none')
   if (req) $('r-token-card').hidden = true
   else if (st.tokenOk) showTokenCard(true)
@@ -816,7 +851,9 @@ function showRequest (r) {
   $('btn-open-req').href = `cashu:${r.request}`
   $('btn-redeem').hidden = true
   $('r-req-msg').className = 'tok-msg busy'
-  $('r-req-msg').textContent = `Waiting for your wallet to pay ${Number(r.amount_tih).toLocaleString()} TiH…`
+  $('r-req-msg').textContent = r.amount_sats != null
+    ? `Waiting for your wallet to pay ${Number(r.amount_sats).toLocaleString()} sats from ${(r.mints || []).map((m) => m.replace(/^https?:\/\//, '')).join(' or ')} for ${Number(r.amount_tih).toLocaleString()} TiH…`
+    : `Waiting for your wallet to pay ${Number(r.amount_tih).toLocaleString()} TiH…`
 }
 function hideRequest () {
   clearTimeout(st.reqPolling); st.reqPolling = null
@@ -858,8 +895,8 @@ async function createRequest () {
   const fallback_pools = $('r-backup-pool').value.trim()
     ? [{ pool_url: $('r-backup-pool').value, worker_name: $('r-backup-worker').value, worker_password: $('r-backup-password').value }]
     : []
-  const r = await post('api/redeem-request', { amount_tih: amount, pool_url: $('r-pool').value, worker_name: $('r-worker').value, worker_password: $('r-password').value, fallback_pools, outputs, stop_hash: C.stopHash(key) })
-  const saved = { id: r.id, key, n, ks: ks.id, request: r.request, qr: r.qr, amount_tih: r.amount_tih, expires_ms: r.expires_ms }
+  const r = await post('api/redeem-request', { amount_tih: amount, unit: reqUnit(), pool_url: $('r-pool').value, worker_name: $('r-worker').value, worker_password: $('r-password').value, fallback_pools, outputs, stop_hash: C.stopHash(key) })
+  const saved = { id: r.id, key, n, ks: ks.id, request: r.request, qr: r.qr, amount_tih: r.amount_tih, amount_sats: r.amount_sats, mints: r.mints, expires_ms: r.expires_ms }
   reqSave(saved)
   alertMsg('')
   showRequest(saved)

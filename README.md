@@ -78,7 +78,7 @@ cleanly and lose nothing.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | [Hashu wallet](https://github.com/asherp/hashu.me) | main @ `1a65a77` | 2026-12-02 | Yes | Yes, scaled (TiH, PiH, THh) | Yes | Yes | Not tested | Not tested ¹ | Not tested | Yes, held and sent within their epoch | Not offered | Yes |
 | [Cashu.me](https://github.com/cashubtc/cashu.me) | `6939b91` (cashu-ts 4.13) | 2026-12-01 ² | Yes | Partly: `TIH 2,048.00` ³ | Yes | Yes | Not tested | Not tested | Yes, 1:1 | Refused in plain words until the epoch starts, then received | Yes | Yes, by paying the mine's payment request ⁶ |
-| [blindsig](https://github.com/Random21m/blindsig) | 1.26.4 @ `01a49f3` (cashu-ts 4.14) | 2026-12-02 | Yes | Yes: `2,048 tih` ⁴ | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused in plain words, "Receive later" parks the token, one tap claims it once the epoch starts | Yes | No |
+| [blindsig](https://github.com/Random21m/blindsig) | 1.27.0 @ `41199b5` (cashu-ts 4.14.1) | 2026-12-04 | Yes | Yes: `2,048 tih` ⁴ | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused in plain words, "Receive later" parks the token, one tap claims it once the epoch starts | Yes | Yes, by paying the mine's payment request ⁶ |
 | [cdk-cli](https://github.com/cashubtc/cdk) | 0.18.4 | 2026-12-02 | Yes, with `--unit tih` ⁷ | Yes: `2048 tih` | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused with the mine's text, behind "Unknown error response"; keep the token and receive it again once the epoch starts | Yes | Yes, with `pay-request` ⁶ ⁸ |
 | Minibits | — | — | Not yet tested | | | | | | | | | |
 | Nutstash | — | — | Not yet tested | | | | | | | | | |
@@ -105,17 +105,24 @@ which starts at block X … Keep the token and receive it then."
 3. Cashu.me formats any three-letter unit as a currency: upper case, two
    decimal places and no PiH or THh scaling. All epochs add up to one
    total.
-4. blindsig's mint list shows "0 sat" for a mine that only has the `tih`
-   unit while a sat mint is active (it falls back to `sat` instead of the
-   mine's own unit). The balance elsewhere is correct. It also can't use
-   the mint auditor, which only audits sat mints over Lightning.
+4. blindsig 1.26.4 showed "0 sat" in its mint list for a mine with only
+   the `tih` unit while a sat mint was active. That was fixed upstream in
+   1.27.0 ([blindsig#22](https://github.com/Random21m/blindsig/issues/22)),
+   and the list now shows the TiH balance. blindsig can't use its mint
+   auditor on a Hashu mine, which only audits sat mints over Lightning.
+   Its mint health panel (MintRadar) does show uptime for one.
 5. A source read on 2026-11-06 suggested Zeus's Cashu wallet only holds
    `sat`, and that Minibits only knows a fixed list of units. Neither has
    been tried against a Hashu mine.
 6. Tested 2026-12-02: Cashu.me opens the `creqA…` request as "Payment
    request via HTTP" with the amount fixed, and Pay posts the TiH to the
    mine, which opens the redemption. cdk-cli 0.18.4 `pay-request` does the
-   same. Wallets that only pay requests over Nostr can't pay these yet.
+   same, and so does blindsig 1.27.0 (tested 2026-12-04), which shows the
+   request's description and "Delivery: HTTP POST" before paying. Wallets
+   that only pay requests over Nostr can't pay these yet. The request
+   names only the mine (no NUT-18 `mp`), and TiH from a different mine is
+   refused before anything is spent: only the mine that issued TiH can
+   redeem it.
 7. cdk-cli's default unit is `sat`, and a mine with no `sat` unit answers
    that with "Unknown Keyset", so every command needs `--unit tih`. An
    order under the minimum shows "Amount must be between `0` and `0` is
@@ -347,8 +354,16 @@ hashu mint run \
   Per-pool redemption guides (OCEAN, Braiins, ViaBTC, F2Pool, solo pools,
   Testnet4) are in [docs/redeem/](docs/redeem/README.md).
 
-To run it live on an internet-facing machine (Docker Compose with
-phoenixd and Caddy for TLS), see [deploy/README.md](deploy/README.md).
+To run your own mine on an internet-facing server (Docker Compose with
+phoenixd and Caddy for TLS), one command on a fresh Ubuntu/Debian box
+installs Docker, asks for your domain and pool, generates the passwords
+and starts it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/asherp/hashu/main/deploy/install.sh | sudo bash -s -- --auto-update
+```
+
+See [deploy/README.md](deploy/README.md) for the details and every setting.
 
 Rehearse the whole loop without money or hardware:
 

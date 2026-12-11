@@ -2,7 +2,7 @@
 //! address derived from the operator's xpub.
 //!
 //! cdk sees this as a payment backend registered for
-//! `(TiH, PaymentMethod::Custom("onchain"))`:
+//! `(TiH, PaymentMethod::Custom("btc"))` (cdk 0.18 reserves `onchain` for NUT-26):
 //!
 //! - **mint quote** (`create_incoming_payment_request`): the wallet asks for
 //!   N `TiH`. A [`TihPricer`] (the Lightning rail's sats price) prices that
@@ -80,7 +80,7 @@ use tokio::sync::{mpsc, Notify};
 use crate::pricing::{PricingError, TihPricer};
 
 /// Method name as it appears in mint requests and NUT-04 settings.
-pub const METHOD: &str = "onchain";
+pub const METHOD: &str = "btc";
 
 /// Default blocks a payment must be buried under. One block is the usual
 /// merchant setting; operators selling large orders can ask for more.
@@ -1178,6 +1178,7 @@ impl MintPayment for OnchainPayments {
             unit: TIH.to_string(),
             bolt11: None,
             bolt12: None,
+            onchain: None,
             custom,
         })
     }
@@ -1192,11 +1193,16 @@ impl MintPayment for OnchainPayments {
         if custom.method != METHOD {
             return Err(Error::UnsupportedPaymentOption);
         }
-        if *custom.amount.unit() != tih_unit() {
+        let Some(amount) = custom.amount.as_ref() else {
+            return Err(Error::Custom(
+                "an on-chain quote must name an amount".into(),
+            ));
+        };
+        if *amount.unit() != tih_unit() {
             return Err(Error::UnsupportedUnit);
         }
         let (tip, branch) = self.tip_and_branch().await?;
-        let (id, req) = self.open_quote(custom.amount.value(), tip, branch)?;
+        let (id, req) = self.open_quote(amount.value(), tip, branch)?;
         Ok(CreateIncomingPaymentResponse {
             request_lookup_id: PaymentIdentifier::CustomId(id),
             request: Self::payment_uri(&req.address, req.amount_sats),
@@ -1256,11 +1262,11 @@ impl MintPayment for OnchainPayments {
         })))
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         self.inner.active.load(Ordering::SeqCst)
     }
 
-    fn cancel_wait_invoice(&self) {
+    fn cancel_payment_event_stream(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
         self.inner.cancel.notify_waiters();
     }
@@ -1301,6 +1307,26 @@ impl TihPricer for MsatToSats {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_minimal_source_neither_watches_nor_knows_the_tip() {
+        #[derive(Debug)]
+        struct Bare;
+        #[async_trait]
+        impl AddressSource for Bare {
+            async fn received(
+                &self,
+                _: &str,
+                _: u64,
+                _: u32,
+            ) -> Result<(Received, Option<String>), Error> {
+                Ok((Received::default(), None))
+            }
+        }
+        Bare.watch(&bitcoin::ScriptBuf::new(), "a", false);
+        assert!(Bare.tip_height().await.is_err());
+        assert_eq!(OnchainPayments::unit(), tih_unit());
+    }
+
     use super::*;
     use cdk::cdk_payment::CustomIncomingPaymentOptions;
     use futures::StreamExt;
@@ -1340,6 +1366,93 @@ mod tests {
     }
     fn upub() -> String {
         key("m/49'/1'/0'", true, [0x04, 0x4A, 0x52, 0x62])
+    }
+
+    #[test]
+    fn address_kinds_by_any_common_name() {
+        for (name, kind) in [
+            ("wpkh", AddressKind::P2wpkh),
+            ("Bech32", AddressKind::P2wpkh),
+            ("sh_wpkh", AddressKind::P2shP2wpkh),
+            ("nested", AddressKind::P2shP2wpkh),
+            ("legacy", AddressKind::P2pkh),
+            ("taproot", AddressKind::P2tr),
+        ] {
+            let k: AddressKind = name.parse().unwrap();
+            assert_eq!(k, kind);
+            assert_eq!(k.as_str().parse::<AddressKind>().unwrap(), kind);
+        }
+        assert!("p2wsh"
+            .parse::<AddressKind>()
+            .unwrap_err()
+            .contains("p2wsh"));
+        let acct = XpubAccount::parse(&zpub(), None, None).unwrap();
+        let dbg = format!("{acct:?}");
+        assert!(
+            dbg.contains("P2wpkh") && dbg.contains("fingerprint"),
+            "{dbg}"
+        );
+        // Not a key at all, or a key of the wrong length or prefix.
+        assert!(XpubAccount::parse("hello", None, None).is_err());
+        let short = bitcoin::base58::encode_check(&[0u8; 10]);
+        assert!(XpubAccount::parse(&short, None, None)
+            .unwrap_err()
+            .contains("expected 78"));
+        let mut b = bitcoin::base58::decode_check(&zpub()).unwrap();
+        b[..4].copy_from_slice(&[1, 2, 3, 4]);
+        let odd = bitcoin::base58::encode_check(&b);
+        assert!(XpubAccount::parse(&odd, None, None)
+            .unwrap_err()
+            .contains("unsupported key prefix"));
+    }
+
+    #[tokio::test]
+    async fn esplora_checkpoint_is_the_block_before_the_epoch() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let hash = "000000000000000000017c0c4e2a3fd3d4b5d2a1cc4b8a3ef1a3b0c0de0f1e2d";
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("20260\n"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/block-height/20159"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(hash))
+            .mount(&server)
+            .await;
+        let src = EsploraSource::new(format!("{}/", server.uri()));
+        let (h, got) = src.epoch_checkpoint().await.unwrap();
+        assert_eq!(h, 20159);
+        assert_eq!(got.to_string(), hash);
+        // A bad answer, or none, is an error.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("tall"))
+            .mount(&server)
+            .await;
+        assert!(src.epoch_checkpoint().await.is_err());
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("20260"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/block-height/20159"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not a hash"))
+            .mount(&server)
+            .await;
+        assert!(src.epoch_checkpoint().await.is_err());
+        server.reset().await;
+        assert!(src
+            .epoch_checkpoint()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("404"));
     }
 
     #[derive(Debug, Default)]
@@ -1440,9 +1553,11 @@ mod tests {
         IncomingPaymentOptions::Custom(Box::new(CustomIncomingPaymentOptions {
             method: METHOD.to_string(),
             description: None,
-            amount: Amount::new(tih, tih_unit()),
+            amount: Some(Amount::new(tih, tih_unit())),
             unix_expiry: None,
             extra_json: None,
+            quote_id: cdk::mint::QuoteId::new(),
+            pubkey: None,
         }))
     }
 
@@ -1618,7 +1733,7 @@ mod tests {
         assert!(p.create_incoming_payment_request(other).await.is_err());
         let mut sat = mint_opts(2_000);
         if let IncomingPaymentOptions::Custom(c) = &mut sat {
-            c.amount = Amount::new(2_000, CurrencyUnit::Sat);
+            c.amount = Some(Amount::new(2_000, CurrencyUnit::Sat));
         }
         assert!(p.create_incoming_payment_request(sat).await.is_err());
         // A configured minimum below dust is raised to dust.
@@ -1840,10 +1955,12 @@ mod tests {
             cdk::cdk_payment::CustomOutgoingPaymentOptions {
                 method: METHOD.into(),
                 request: "bc1q".into(),
+                amount: None,
                 max_fee_amount: None,
                 timeout_secs: None,
                 melt_options: None,
                 extra_json: None,
+                quote_id: cdk::mint::QuoteId::new(),
             },
         ));
         assert!(p
@@ -1851,6 +1968,8 @@ mod tests {
             .await
             .is_err());
         assert!(p.make_payment(&tih_unit(), opts).await.is_err());
+        let id = PaymentIdentifier::CustomId("x".into());
+        assert!(p.check_outgoing_payment(&id).await.is_err());
         let s = p.get_settings().await.unwrap();
         assert_eq!(s.unit, "TiH");
         let v: serde_json::Value = serde_json::from_str(&s.custom[METHOD]).unwrap();
@@ -1894,9 +2013,12 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), events.next())
                 .await
                 .unwrap()
-                .unwrap();
+                .unwrap()
+        else {
+            panic!("expected a received payment")
+        };
         assert_eq!(got.payment_identifier, r.request_lookup_id);
-        p.cancel_wait_invoice();
+        p.cancel_payment_event_stream();
     }
 
     #[tokio::test]
@@ -1931,9 +2053,9 @@ mod tests {
             .unwrap();
         let quote = mint
             .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                method: METHOD.to_string(),
+                method: cdk::nuts::PaymentMethod::Custom(METHOD.to_string()),
                 request: cdk::nuts::MintQuoteCustomRequest {
-                    amount: cdk::Amount::from(150),
+                    amount: Some(cdk::Amount::from(150)),
                     unit: tih_unit(),
                     description: None,
                     pubkey: None,
@@ -1945,15 +2067,15 @@ mod tests {
         let cdk::mint::MintQuoteResponse::Custom { response, .. } = quote else {
             panic!("expected a custom quote");
         };
-        assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Unpaid);
+        assert_eq!(response.amount_paid, cdk::Amount::ZERO);
         assert!(response
             .request
             .starts_with(&format!("bitcoin:{ZPUB_ADDR0}?amount=")));
         let quote2 = mint
             .get_mint_quote(cdk::mint::MintQuoteRequest::Custom {
-                method: METHOD.to_string(),
+                method: cdk::nuts::PaymentMethod::Custom(METHOD.to_string()),
                 request: cdk::nuts::MintQuoteCustomRequest {
-                    amount: cdk::Amount::from(100),
+                    amount: Some(cdk::Amount::from(100)),
                     unit: tih_unit(),
                     description: None,
                     pubkey: None,
@@ -1980,7 +2102,59 @@ mod tests {
             let cdk::mint::MintQuoteResponse::Custom { response, .. } = checked else {
                 panic!("expected a custom quote");
             };
-            assert_eq!(response.state, cdk::nuts::nut23::QuoteState::Paid);
+            assert!(response.amount_paid > cdk::Amount::ZERO);
         }
+    }
+
+    /// The Esplora source sums what an address received from its
+    /// transactions at the tip, and reports a bad tip or list.
+    #[tokio::test]
+    async fn esplora_reads_an_addresss_transactions() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let addr = "bc1qexample";
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("100"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{addr}/txs")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "txid": "aa", "status": { "confirmed": true, "block_height": 95 },
+                  "vout": [ { "scriptpubkey_address": addr, "value": 1000 },
+                            { "scriptpubkey_address": "other", "value": 7 } ] },
+                { "txid": "bb", "status": { "confirmed": false },
+                  "vout": [ { "scriptpubkey_address": addr, "value": 500 } ] },
+            ])))
+            .mount(&server)
+            .await;
+        let src = EsploraSource::new(server.uri());
+        assert_eq!(src.tip_height().await.unwrap(), 100);
+        let (r, first) = src.received(addr, 1, 0).await.unwrap();
+        assert_eq!((r.confirmed, r.pending), (1000, 500));
+        assert_eq!(first.as_deref(), Some("aa"));
+        // An answer that isn't a transaction list.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("100"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{addr}/txs")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[{"))
+            .mount(&server)
+            .await;
+        assert!(src.received(addr, 1, 0).await.is_err());
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("tall"))
+            .mount(&server)
+            .await;
+        assert!(src.tip_height().await.is_err());
+        assert!(src.received(addr, 1, 0).await.is_err());
     }
 }

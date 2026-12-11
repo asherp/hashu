@@ -296,6 +296,83 @@ mod tests {
     const BASE: &str = "http://127.0.0.1:9";
 
     #[tokio::test]
+    async fn syncs_the_running_rentals_it_was_told_to_follow() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let end = (now_ms() / 1000 + 7200) as f64;
+        Mock::given(method("GET"))
+            .and(path("/rental"))
+            .and(query_param("type", "active"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "data": { "rentals": [
+                    { "id": "12", "end_unix": end, "rig": { "name": "big rig" },
+                      "hashrate": { "advertised": { "hash": 3.0, "type": "th" } } },
+                    { "id": "13", "end_unix": end,
+                      "hashrate": { "advertised": { "hash": 9.0, "type": "th" } } },
+                ] }
+            })))
+            .mount(&server)
+            .await;
+        let cap = Arc::new(CapacityBook::new());
+        let s = MrrSync::start(
+            cap.clone(),
+            server.uri(),
+            Duration::from_secs(3600),
+            None,
+            Some(creds("key-BBBB")),
+        )
+        .unwrap();
+        assert!(format!("{s:?}").contains("MrrSync"));
+        let mut snap = cap.snapshot(now_ms());
+        for _ in 0..100 {
+            if snap.mrr_synced_ms.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            snap = cap.snapshot(now_ms());
+        }
+        // Only rental 12 is followed.
+        let mrr: Vec<_> = snap.rentals.iter().filter(|r| r.source == "mrr").collect();
+        assert_eq!(mrr.len(), 1, "{:?}", snap.rentals);
+        assert_eq!(mrr[0].rental.label, "big rig");
+        assert_eq!(mrr[0].rental.ths, 3.0);
+
+        // A refusal is kept as the error, with the last good list.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": false, "data": { "message": "Bad Nonce" }
+            })))
+            .mount(&server)
+            .await;
+        s.set(Some(creds("key-CCCC"))).unwrap();
+        let mut snap = cap.snapshot(now_ms());
+        for _ in 0..100 {
+            if snap.mrr_error.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            snap = cap.snapshot(now_ms());
+        }
+        assert!(snap.mrr_error.unwrap().contains("Bad Nonce"));
+    }
+
+    #[test]
+    fn unreadable_saved_settings_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mrr.json");
+        std::fs::write(&path, "not json").unwrap();
+        let cap = Arc::new(CapacityBook::new());
+        let every = Duration::from_secs(3600);
+        assert!(MrrSync::start(cap.clone(), BASE.into(), every, Some(path), None).is_err());
+        // A directory can't be read as a file.
+        let dir_path = dir.path().to_path_buf();
+        assert!(MrrSync::start(cap, BASE.into(), every, Some(dir_path), None).is_err());
+    }
+
+    #[tokio::test]
     async fn env_then_gui_override_then_disconnect_persists() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mrr.json");

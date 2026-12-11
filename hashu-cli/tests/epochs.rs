@@ -16,15 +16,15 @@ use cdk::mint::{MintBuilder, MintMeltLimits, UnitConfig};
 use cdk::nuts::nut00::KnownMethod;
 use cdk::nuts::nut00::PreMintSecrets;
 use cdk::nuts::{BlindSignature, CurrencyUnit, KeySet, MeltQuoteState, PaymentMethod};
-use cdk::wallet::Wallet;
+use cdk::wallet::{MeltOutcome, Wallet};
 use cdk::Amount;
 use cdk_fake_wallet::FakeWallet;
 use hashu_core::epoch::{EpochClock, Supply};
 use hashu_core::hashprice::{HashpriceOracle, HashpriceSample, SampleBuffer};
-use hashu_core::redemption::RedemptionLedger;
-use hashu_mint::epoch::{EpochConverter, Epochs, PlanInput, METHOD as EPOCH};
+use hashu_core::redemption::{RedemptionLedger, HASHES_PER_TIH};
+use hashu_mint::epoch::{build_mint, EpochConverter, Epochs, PlanInput, METHOD as EPOCH};
 use hashu_mint::lightning::{add_lightning_issuance, lightning_issuer};
-use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
+use hashu_mint::melt::{redemption_id_for, HashrateMelter, METHOD as HASHRATE};
 use hashu_mint::payment::tih_unit;
 use hashu_mint::pricing::MsatPerPihFromHashprice;
 
@@ -51,6 +51,7 @@ fn tip_in(epoch: u64) -> EpochClock {
 }
 
 struct Harness {
+    ledger: Arc<RedemptionLedger>,
     mint: Arc<cdk::Mint>,
     keys: Arc<cdk_sqlite::MintSqliteDatabase>,
     epochs: Arc<Epochs>,
@@ -120,7 +121,14 @@ async fn harness() -> Harness {
     .await
     .unwrap();
     let keys = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
-    let mint = Arc::new(b.build_with_seed(keys.clone(), &SEED).await.unwrap());
+    // As `hashu mint run --epochs` builds it: the signatory also signs
+    // change on past epochs' keysets.
+    let units = [(tih_unit(), (0, denoms()))].into_iter().collect();
+    let mint = Arc::new(
+        build_mint(b, keys.clone(), &SEED, units, epochs.clone())
+            .await
+            .unwrap(),
+    );
     mint.start().await.unwrap();
 
     let app = cdk_axum::create_mint_router(mint.clone(), vec![HASHRATE.into(), EPOCH.into()])
@@ -144,6 +152,7 @@ async fn harness() -> Harness {
         axum::serve(listener, app).await.unwrap();
     });
     Harness {
+        ledger,
         mint,
         keys,
         epochs,
@@ -156,7 +165,7 @@ async fn harness() -> Harness {
 impl Harness {
     async fn sync(&self) {
         self.epochs
-            .sync(&self.mint, self.keys.as_ref(), true)
+            .sync(&self.mint, self.keys.as_ref())
             .await
             .unwrap();
     }
@@ -206,15 +215,17 @@ impl Harness {
             .melt_quote(PaymentMethod::Custom(EPOCH.into()), request, None, None)
             .await
             .unwrap();
-        let prepared = wallet
-            .prepare_melt(&quote.id, HashMap::new())
-            .await
-            .unwrap();
-        // The mint settles it at once, but cdk 0.16's wallet can miss the
-        // socket notice of that; stop waiting and ask instead.
-        let _ = tokio::time::timeout(Duration::from_secs(2), prepared.confirm()).await;
+        // The mint settles it at once, but the wallet can miss the socket
+        // notice of that; ask instead of waiting on it. The confirm runs on
+        // its own task: dropping it on a timeout closed the request, which
+        // cancelled the melt mid-way on a loaded runner (quote left UNPAID).
+        let (w, id) = (wallet.clone(), quote.id.clone());
+        let confirm = tokio::spawn(async move {
+            let prepared = w.prepare_melt(&id, HashMap::new()).await?;
+            prepared.confirm().await
+        });
         let mut state = MeltQuoteState::Unknown;
-        for _ in 0..100 {
+        for _ in 0..1000 {
             state = wallet
                 .check_melt_quote_status(&quote.id)
                 .await
@@ -225,6 +236,7 @@ impl Harness {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        confirm.abort();
         if state != MeltQuoteState::Paid {
             let q: Vec<_> = self
                 .mint
@@ -322,7 +334,10 @@ async fn vouchers_follow_the_epochs() {
     let k11 = h.active();
     assert_ne!(k11, k10);
     h.mint.verify_proofs(dated.clone()).await.unwrap();
-    wallet.refresh_keysets().await.unwrap();
+    wallet
+        .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
     let (epoch, converted) = h.convert(&wallet, "auto".into(), 2048).await;
     assert_eq!(epoch, 11);
     assert!(converted.iter().all(|p| p.keyset_id == k11));
@@ -674,7 +689,66 @@ async fn vouchers_follow_the_epochs() {
     ] {
         let r = r.send().await.unwrap();
         assert_eq!(r.status(), 400, "{what}");
+        if what == "signed outputs" {
+            let e: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(e["code"], 11005, "{e}");
+        }
     }
+    // Those refusals were all-or-nothing: the inputs of the swap refused
+    // for its outputs were not left spent.
+    let state_of = |proofs: &cdk::nuts::Proofs| {
+        let ys: Vec<String> = proofs.iter().map(|p| p.y().unwrap().to_hex()).collect();
+        let req = h
+            .http
+            .post(url("/v1/checkstate"))
+            .json(&serde_json::json!({ "Ys": ys }));
+        async move {
+            let v: serde_json::Value = req.send().await.unwrap().json().await.unwrap();
+            v["states"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["state"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(state_of(&moved).await.iter().all(|s| s == "UNSPENT"));
+    // Two swaps of the same vouchers at once: one is signed, the other is
+    // refused, and the vouchers end up spent once.
+    let outs = [in15(2048), in15(2048)];
+    let racers = outs.iter().map(|o| swap15(&moved, o).send());
+    let mut winner = None;
+    for (out, r) in outs.iter().zip(futures::future::join_all(racers).await) {
+        let r = r.unwrap();
+        if r.status().is_success() {
+            assert!(winner.is_none(), "the same vouchers were swapped twice");
+            let sigs: Vec<BlindSignature> = serde_json::from_value(
+                r.json::<serde_json::Value>().await.unwrap()["signatures"].clone(),
+            )
+            .unwrap();
+            winner =
+                Some(cdk::dhke::construct_proofs(sigs, out.rs(), out.secrets(), &keys).unwrap());
+        } else {
+            let e: serde_json::Value = r.json().await.unwrap();
+            assert!([11001, 11002].contains(&e["code"].as_u64().unwrap()), "{e}");
+        }
+    }
+    assert!(state_of(&moved).await.iter().all(|s| s == "SPENT"));
+    let moved = winner.expect("neither swap was signed");
+    // Inputs that name epoch 15's keyset but aren't proofs at all.
+    let r = h
+        .http
+        .post(url("/v1/swap"))
+        .json(&serde_json::json!({
+            "inputs": [{ "id": k15.id.to_string(), "amount": "lots" }],
+            "outputs": in15(1024).blinded_messages(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let e: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(e["code"], 10000, "{e}");
     // Spending conditions hold inside a future epoch too: a voucher locked
     // to a key (NUT-11) needs that key's signature.
     let key = cdk::nuts::SecretKey::generate();
@@ -713,7 +787,10 @@ async fn vouchers_follow_the_epochs() {
     h.mint.verify_proofs(held.clone()).await.unwrap();
     // From epoch 15 on they are ordinary TiH to any wallet, and what was
     // spent before stays spent.
-    stock.refresh_keysets().await.unwrap();
+    stock
+        .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
     assert!(stock
         .receive_proofs(bought, Default::default(), None, None)
         .await
@@ -723,4 +800,351 @@ async fn vouchers_follow_the_epochs() {
         .await
         .unwrap();
     assert_eq!(u64::from(stock.total_balance().await.unwrap()), 2048);
+}
+
+/// What the future-epoch endpoints refuse, and the background task that
+/// follows the chain and drops reservations whose quotes expired unpaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn future_epoch_purchases_refuse_what_they_cant_sell() {
+    let h = harness().await;
+    // Epoch 13 now: 15 is within the horizon.
+    h.epochs.set_clock(tip_in(13));
+    h.sync().await;
+    let url = |p: &str| format!("{}{p}", h.url);
+    let post = |path: String, body: serde_json::Value| {
+        let http = h.http.clone();
+        async move {
+            let r = http.post(path).json(&body).send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.text().await.unwrap())
+        }
+    };
+    let quote = |b: serde_json::Value| post(url("/v1/hashu/epochs/15/mint/quote/bolt11"), b);
+
+    let (s, e) = quote(serde_json::json!({ "unit": "tih" })).await;
+    assert_eq!(
+        (s, e.contains("amount (TiH) is required")),
+        (400, true),
+        "{e}"
+    );
+    let (s, e) = quote(serde_json::json!({
+        "amount": 1024, "unit": "tih", "pubkey": "02".to_string() + &"11".repeat(32)
+    }))
+    .await;
+    assert_eq!((s, e.contains("NUT-20")), (400, true), "{e}");
+    let (s, e) = quote(serde_json::json!({ "amount": 1024 })).await;
+    assert_eq!(
+        (s, e.contains("bad bolt11 quote request")),
+        (400, true),
+        "{e}"
+    );
+    // A method the mint doesn't sell through.
+    let (s, _) = post(
+        url("/v1/hashu/epochs/15/mint/quote/nope"),
+        serde_json::json!({ "amount": 1024, "unit": "tih" }),
+    )
+    .await;
+    assert_eq!(s, 400);
+
+    // Issuing: unknown purchase, a quote id that isn't one, unpaid, and
+    // outputs that don't add up to what was paid.
+    let none = serde_json::json!({ "outputs": [] });
+    let (s, _) = post(url("/v1/hashu/epochs/mint/nobody"), none.clone()).await;
+    assert_eq!(s, 404);
+    h.epochs
+        .reserve_purchase("not-a-quote", 15, 1024, u64::MAX)
+        .unwrap();
+    let (s, e) = post(url("/v1/hashu/epochs/mint/not-a-quote"), none.clone()).await;
+    assert_eq!((s, e.contains("bad quote id")), (400, true), "{e}");
+    h.epochs.drop_purchase("not-a-quote");
+
+    let (s, body) = quote(serde_json::json!({ "amount": 2048, "unit": "tih" })).await;
+    assert_eq!(s, 200, "{body}");
+    let qid = serde_json::from_str::<serde_json::Value>(&body).unwrap()["quote"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The standard mint endpoint won't issue it, alone or in a batch.
+    for body in [
+        serde_json::json!({ "quote": qid, "outputs": [] }),
+        serde_json::json!({ "quotes": [{ "quote": qid }], "outputs": [] }),
+    ] {
+        let (s, e) = post(url("/v1/mint/bolt11"), body).await;
+        assert_eq!((s, e.contains("buys a future epoch")), (400, true), "{e}");
+    }
+    // A spend too large to read is refused before it reaches cdk.
+    let r = h
+        .http
+        .post(url("/v1/swap"))
+        .header("content-type", "application/json")
+        .body(vec![b' '; (1 << 20) + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    let k15 = h.epochs.keyset_for(15).unwrap();
+    let outputs = |tih: u64| {
+        PreMintSecrets::random(
+            k15.id,
+            Amount::from(tih),
+            &SplitTarget::default(),
+            &(0, denoms()).into(),
+        )
+        .unwrap()
+    };
+    let mut paid = false;
+    for _ in 0..50 {
+        let q = h.get(&format!("/v1/mint/quote/bolt11/{qid}")).await;
+        if q["state"] == "PAID" {
+            paid = true;
+            break;
+        }
+        // Before the fake node pays, issuing is refused as unpaid.
+        let (s, e) = post(
+            url(&format!("/v1/hashu/epochs/mint/{qid}")),
+            serde_json::json!({ "outputs": outputs(2048).blinded_messages() }),
+        )
+        .await;
+        if s == 409 {
+            assert!(e.contains("not paid yet"), "{e}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(paid, "future-epoch quote never paid");
+    let short = outputs(1024);
+    let (s, e) = post(
+        url(&format!("/v1/hashu/epochs/mint/{qid}")),
+        serde_json::json!({ "outputs": short.blinded_messages() }),
+    )
+    .await;
+    if s != 200 {
+        // Unless the loop above already issued it.
+        assert_eq!((s, e.contains("add up to 1024 TiH")), (400, true), "{e}");
+        // The right outputs are signed, and asking again (a retry after a
+        // lost answer) gives the same signatures back.
+        let full = outputs(2048);
+        let sign = || {
+            post(
+                url(&format!("/v1/hashu/epochs/mint/{qid}")),
+                serde_json::json!({ "outputs": full.blinded_messages() }),
+            )
+        };
+        let (s, first) = sign().await;
+        assert_eq!(s, 200, "{first}");
+        let (s, again) = sign().await;
+        assert_eq!(s, 200, "{again}");
+        assert_eq!(first, again);
+        // Other outputs for an issued quote are refused.
+        let (s, e) = post(
+            url(&format!("/v1/hashu/epochs/mint/{qid}")),
+            serde_json::json!({ "outputs": outputs(2048).blinded_messages() }),
+        )
+        .await;
+        assert_eq!((s, e.contains("already issued")), (400, true), "{e}");
+    }
+
+    // The chain follower: a reservation whose quote expired unpaid goes,
+    // one with a live quote stays.
+    h.epochs.reserve_purchase("expired", 14, 1024, 1).unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(Some(tip_in(13)));
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = ticks.clone();
+    let follower = tokio::spawn(hashu_cli::epochs::run(
+        h.epochs.clone(),
+        h.mint.clone(),
+        h.keys.clone(),
+        rx,
+        Arc::new(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+        Arc::new(|| {}),
+    ));
+    for _ in 0..50 {
+        if h.epochs.purchase("expired").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(h.epochs.purchase("expired").is_none());
+    assert!(h.epochs.purchase(&qid).is_some());
+    assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    // A new reading wakes it at once.
+    tx.send(Some(tip_in(13))).unwrap();
+    for _ in 0..50 {
+        if ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    follower.abort();
+}
+
+/// What the epoch routes answer for epochs and quotes they can't serve.
+#[tokio::test]
+async fn epoch_routes_refuse_unknown_epochs_and_quotes() {
+    let h = harness().await;
+    h.sync().await;
+    let status = |path: String| {
+        let http = h.http.clone();
+        let url = format!("{}{path}", h.url);
+        async move {
+            let r = http.get(url).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    // Past the horizon, and an epoch that never had a keyset.
+    let (s, e) = status("/v1/hashu/epochs/99999/keys".into()).await;
+    assert_eq!((s, e.contains("beyond the horizon")), (404, true), "{e}");
+    let (s, e) = status("/v1/hashu/epochs/1/keys".into()).await;
+    assert_eq!((s, e.contains("no keyset")), (404, true), "{e}");
+
+    // A conversion quote that is unknown, or not yet melted.
+    let (s, _) = status("/v1/hashu/epochs/convert/nobody".into()).await;
+    assert_eq!(s, 404);
+    let wallet = h.wallet().await;
+    let request = serde_json::json!({ "epoch": "auto", "amount_tih": 1024 }).to_string();
+    let quote = wallet
+        .melt_quote(PaymentMethod::Custom(EPOCH.into()), request, None, None)
+        .await
+        .unwrap();
+    let (s, e) = status(format!("/v1/hashu/epochs/convert/{}", quote.id)).await;
+    assert_eq!((s, e.contains("melt the quote first")), (409, true), "{e}");
+    let r = h
+        .http
+        .post(format!("{}/v1/hashu/epochs/convert/{}", h.url, quote.id))
+        .json(&serde_json::json!({ "outputs": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+
+    // A bolt11 melt quote is no conversion.
+    let (s, _) = status(format!("/v1/hashu/epochs/convert/{}", "0".repeat(8))).await;
+    assert_eq!(s, 404);
+
+    // Converted and signed: other outputs are refused.
+    buy(&wallet, 1024).await;
+    h.convert(&wallet, serde_json::json!("auto"), 1024).await;
+    let done = h
+        .mint
+        .melt_quotes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.state == MeltQuoteState::Paid)
+        .unwrap();
+    let r = h
+        .http
+        .post(format!("{}/v1/hashu/epochs/convert/{}", h.url, done.id))
+        .json(&serde_json::json!({ "outputs": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(r.text().await.unwrap().contains("other outputs"));
+}
+
+/// A redemption open when the next epoch starts doesn't hold the keyset
+/// back: the mine rotates on schedule, sells the new epoch at once, and
+/// the redemption keeps mining. Its change comes back on the keyset its
+/// blanks named (the wallet unblinds it with that keyset's keys), and
+/// converts 1:1 into the current epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epochs_switch_on_schedule_while_a_redemption_is_open() {
+    let h = harness().await;
+    h.sync().await;
+    let k10 = h.active();
+    let wallet = h.wallet().await;
+    let bought = buy(&wallet, 10).await;
+    assert!(bought.iter().all(|p| p.keyset_id == k10));
+
+    // Redeem all 10 TiH; the stock cdk wallet sends blanks on epoch 10.
+    let request = serde_json::json!({
+        "pool_url": "stratum+tcp://pool.example:3333",
+        "worker_name": "bob.rig1",
+        "amount_tih": 10,
+    })
+    .to_string();
+    let rid = redemption_id_for(&request);
+    let quote = wallet
+        .melt_quote(PaymentMethod::Custom(HASHRATE.into()), request, None, None)
+        .await
+        .unwrap();
+    let prepared = wallet
+        .prepare_melt(&quote.id, HashMap::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        prepared.confirm_prefer_async().await.unwrap(),
+        MeltOutcome::Pending(_)
+    ));
+    let mut open = false;
+    for _ in 0..100 {
+        if h.ledger.get(&rid).is_some() {
+            open = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(open, "redemption never opened");
+    let share = |tih: u128| (HASHES_PER_TIH * tih) as f64 / (1u64 << 32) as f64;
+    h.ledger.credit_share(&rid, share(2)).unwrap();
+
+    // Epoch 11 starts with the redemption still pending: the mine rotates
+    // at once.
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    let k11 = h.active();
+    assert_eq!(k11, h.epochs.keyset_for(11).unwrap().id);
+    let index = h.get("/v1/hashu/epochs").await;
+    assert_eq!(index["epoch"], 11);
+    // New buys are the new epoch's, and epoch 12 is listed ahead of time.
+    let other = h.wallet().await;
+    assert!(buy(&other, 4).await.iter().all(|p| p.keyset_id == k11));
+    let keysets = h.get("/v1/keysets").await;
+    let listed: Vec<String> = keysets["keysets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["id"].as_str().unwrap().to_string())
+        .collect();
+    let k12 = h.epochs.keyset_for(12).unwrap().id.to_string();
+    assert!(listed.contains(&k12), "epoch 12 listed: {listed:?}");
+
+    // The redemption keeps mining in epoch 11, then settles.
+    h.ledger.credit_share(&rid, share(3)).unwrap();
+    let s = h.ledger.settle(&rid).unwrap();
+    assert_eq!((s.spent_tih, s.change_tih), (5, 5));
+    let mut state = MeltQuoteState::Unknown;
+    for _ in 0..3 {
+        state = wallet
+            .check_melt_quote_status(&quote.id)
+            .await
+            .unwrap()
+            .state;
+        if state == MeltQuoteState::Paid {
+            break;
+        }
+    }
+    assert_eq!(state, MeltQuoteState::Paid);
+    // The wallet unblinded 5 TiH of change from its epoch-10 blanks.
+    assert_eq!(u64::from(wallet.total_balance().await.unwrap()), 5);
+    let change = wallet.get_unspent_proofs().await.unwrap();
+    assert!(change.iter().all(|p| p.keyset_id == k10));
+    h.mint.verify_proofs(change).await.unwrap();
+
+    // Expired vouchers like any other: 1:1 into the current epoch.
+    wallet
+        .keysets(cdk::wallet::types::KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
+    let (epoch, converted) = h.convert(&wallet, "auto".into(), 5).await;
+    assert_eq!(epoch, 11);
+    assert_eq!(
+        converted.iter().map(|p| u64::from(p.amount)).sum::<u64>(),
+        5
+    );
+    assert!(converted.iter().all(|p| p.keyset_id == k11));
+    h.mint.verify_proofs(converted).await.unwrap();
 }

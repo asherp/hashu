@@ -136,3 +136,25 @@ fn unreachable_pool_is_an_error() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("connect upstream"));
 }
+
+/// A pool that takes the connection but never answers the subscribe: the
+/// miner gives up after five seconds.
+#[tokio::test]
+async fn a_silent_pool_is_an_error() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let child = mine(&["--upstream", &addr.to_string(), "--user", "u"])
+        .spawn()
+        .unwrap();
+    let (_sock, _) = timeout(Duration::from_secs(30), l.accept())
+        .await
+        .expect("miner connects")
+        .unwrap();
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no subscribe response"), "{stderr}");
+}

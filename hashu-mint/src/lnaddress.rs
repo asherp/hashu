@@ -508,6 +508,7 @@ impl MintPayment for LnAddressRail {
                 invoice_description: false,
             }),
             bolt12: None,
+            onchain: None,
             custom: HashMap::new(),
         })
     }
@@ -621,11 +622,11 @@ impl MintPayment for LnAddressRail {
         )
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    fn cancel_wait_invoice(&self) {
+    fn cancel_payment_event_stream(&self) {
         if let Some(cancel) = self.cancel.lock().expect("cancel lock").as_ref() {
             let _ = cancel.send(true);
         }
@@ -785,6 +786,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn never_pays_out() {
+        let server = MockServer::start().await;
+        let rail = LnAddressRail::at(url(&server), None).unwrap();
+        let pay = || {
+            OutgoingPaymentOptions::Custom(Box::new(
+                cdk::cdk_payment::CustomOutgoingPaymentOptions {
+                    method: "bolt11".into(),
+                    request: "lnbc1".into(),
+                    amount: None,
+                    max_fee_amount: None,
+                    timeout_secs: None,
+                    melt_options: None,
+                    extra_json: None,
+                    quote_id: cdk::mint::QuoteId::new(),
+                },
+            ))
+        };
+        let unit = CurrencyUnit::Sat;
+        assert!(rail.get_payment_quote(&unit, pay()).await.is_err());
+        assert!(rail.make_payment(&unit, pay()).await.is_err());
+        let id = PaymentIdentifier::PaymentHash([0; 32]);
+        assert!(rail.check_outgoing_payment(&id).await.is_err());
+    }
+
+    #[tokio::test]
     async fn invoices_the_suppliers_wallet_and_sees_it_settle() {
         let server = MockServer::start().await;
         let hash = wallet(&server, true, 21_000).await;
@@ -817,9 +843,60 @@ mod tests {
         let Event::PaymentReceived(p) = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_identifier, PaymentIdentifier::PaymentHash(hash));
         assert_eq!(p.payment_amount, Amount::new(21_000, CurrencyUnit::Msat));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_preimage_or_a_failing_verify_is_not_a_payment() {
+        let server = MockServer::start().await;
+        let hash = wallet(&server, true, 21_000).await;
+        let rail = LnAddressRail::at(url(&server), None)
+            .unwrap()
+            .with_poll_interval(Duration::from_millis(20));
+        assert!(format!("{rail:?}").contains("lnurlp_url"));
+        let r = rail
+            .create_incoming_payment_request(bolt11(21))
+            .await
+            .unwrap();
+        // "Settled", with a preimage that isn't this invoice's.
+        Mock::given(method("GET"))
+            .and(path(format!("/verify/{}", hex::encode(hash))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "OK", "settled": true, "preimage": "00".repeat(32), "pr": "",
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        assert!(rail
+            .check_incoming_payment_status(&r.request_lookup_id)
+            .await
+            .unwrap()
+            .is_empty());
+        // The verify URL breaks: still not paid.
+        Mock::given(method("GET"))
+            .and(path(format!("/verify/{}", hex::encode(hash))))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        assert!(rail
+            .check_incoming_payment_status(&r.request_lookup_id)
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        // Waiting can be cancelled, and the stream ends.
+        let mut events = rail.wait_payment_event().await.unwrap();
+        assert!(rail.is_payment_event_stream_active());
+        rail.cancel_payment_event_stream();
+        let end = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap();
+        assert!(end.is_none());
+        assert!(!rail.is_payment_event_stream_active());
     }
 
     #[tokio::test]
@@ -855,5 +932,80 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("accepts"), "{e}");
+    }
+
+    /// Wallets that answer with an LNURL error, a non-pay endpoint, or
+    /// something that isn't JSON; a callback with its own query; a saved
+    /// invoice list that can't be read; and LNURLs of another kind.
+    #[tokio::test]
+    async fn wallet_answers_it_cannot_use() {
+        let server = MockServer::start().await;
+        let at = |p: &str| format!("{}{p}", server.uri());
+        for (p, body) in [
+            (
+                "/err",
+                serde_json::json!({ "status": "ERROR", "reason": "nope" }),
+            ),
+            (
+                "/withdraw",
+                serde_json::json!({ "tag": "withdrawRequest", "callback": "x", "minSendable": 1, "maxSendable": 2 }),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/html"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&server)
+            .await;
+        let client = http_client().unwrap();
+        assert_eq!(probe_at(&client, &at("/err")).await.unwrap_err(), "nope");
+        let e = probe_at(&client, &at("/withdraw")).await.unwrap_err();
+        assert!(e.contains("not an LNURL-pay endpoint"), "{e}");
+        let e = probe_at(&client, &at("/html")).await.unwrap_err();
+        assert!(e.contains("unexpected answer"), "{e}");
+        assert!(probe_at(&client, "http://127.0.0.1:9/x").await.is_err());
+
+        // A callback that already has a query gets `&amount=`.
+        let params = PayParams {
+            tag: "payRequest".into(),
+            callback: at("/cb2?k=v"),
+            min_sendable: 1000,
+            max_sendable: 1_000_000,
+        };
+        Mock::given(method("GET"))
+            .and(path("/cb2"))
+            .and(query_param("k", "v"))
+            .and(query_param("amount", "2000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "ERROR", "reason": "seen"
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            request_invoice(&client, &params, 2000).await.unwrap_err(),
+            "seen"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("open.json");
+        std::fs::write(&saved, "{").unwrap();
+        assert!(LnAddressRail::at(url(&server), Some(saved)).is_err());
+        assert!(parse_hash("zz").is_err());
+
+        // An LNURL whose prefix is right but that encodes another kind.
+        let other = bech32::encode::<bech32::Bech32>(
+            bech32::Hrp::parse("lnurl1x").unwrap(),
+            b"https://x.example",
+        )
+        .unwrap();
+        let e = other.parse::<PayEndpoint>().unwrap_err();
+        assert!(e.contains("not an LNURL"), "{e}");
+        let a: LightningAddress = "a@wallet.example".parse().unwrap();
+        assert!(matches!(PayEndpoint::from(a), PayEndpoint::Address(_)));
     }
 }

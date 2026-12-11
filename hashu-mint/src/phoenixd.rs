@@ -634,6 +634,7 @@ impl MintPayment for Phoenixd {
                 invoice_description: true,
             }),
             bolt12: None,
+            onchain: None,
             custom: HashMap::new(),
         })
     }
@@ -732,11 +733,11 @@ impl MintPayment for Phoenixd {
         )
     }
 
-    fn is_wait_invoice_active(&self) -> bool {
+    fn is_payment_event_stream_active(&self) -> bool {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    fn cancel_wait_invoice(&self) {
+    fn cancel_payment_event_stream(&self) {
         if let Some(cancel) = self.cancel.lock().expect("cancel lock").as_ref() {
             let _ = cancel.send(true);
         }
@@ -817,6 +818,95 @@ mod tests {
             })))
             .mount(server)
             .await;
+    }
+
+    #[test]
+    fn reads_its_settings_from_the_environment() {
+        // The only test in this binary that touches PHOENIXD_*.
+        let set = |k: &str, v: &str| std::env::set_var(k, v);
+        let clear = || {
+            for k in [
+                "PHOENIXD_URL",
+                "PHOENIXD_HOSTPORT",
+                "PHOENIXD_PASSWORD",
+                "PHOENIXD_POLL_SECS",
+                "PHOENIXD_CHAIN",
+                "PHOENIXD_WEBSOCKET",
+            ] {
+                std::env::remove_var(k);
+            }
+        };
+        clear();
+        assert!(PhoenixdConfig::from_env().is_err(), "no URL");
+        set("PHOENIXD_HOSTPORT", "127.0.0.1:9740");
+        assert!(PhoenixdConfig::from_env().is_err(), "no password");
+        set("PHOENIXD_PASSWORD", "pw");
+        set("PHOENIXD_POLL_SECS", "0");
+        set("PHOENIXD_CHAIN", "any");
+        set("PHOENIXD_WEBSOCKET", "off");
+        let c = PhoenixdConfig::from_env().unwrap();
+        assert_eq!(c.url, "http://127.0.0.1:9740");
+        assert_eq!(c.poll_interval, Duration::from_secs(1));
+        assert_eq!(c.expect_chain, None);
+        assert_eq!(c.websocket_url, None);
+        set("PHOENIXD_URL", "https://node.example");
+        set("PHOENIXD_CHAIN", "testnet");
+        set("PHOENIXD_WEBSOCKET", "wss://node.example/ws");
+        let c = PhoenixdConfig::from_env().unwrap();
+        assert_eq!(c.url, "https://node.example");
+        assert_eq!(c.expect_chain.as_deref(), Some("testnet"));
+        assert_eq!(c.websocket_url.as_deref(), Some("wss://node.example/ws"));
+        set("PHOENIXD_POLL_SECS", "soon");
+        assert!(PhoenixdConfig::from_env().is_err());
+        clear();
+    }
+
+    #[tokio::test]
+    async fn tip_jar_invoices_commit_to_the_description_hash() {
+        use crate::tips::TipNode;
+        let server = MockServer::start().await;
+        let (inv, hash) = fake_invoice(21_000);
+        Mock::given(method("POST"))
+            .and(path("/createinvoice"))
+            .and(header("authorization", AUTH))
+            .and(body_string_contains("amountSat=21"))
+            .and(body_string_contains(format!(
+                "descriptionHash={}",
+                hex::encode([7u8; 32])
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "amountSat": 21,
+                "paymentHash": hex::encode(hash),
+                "serialized": inv.to_string(),
+            })))
+            .mount(&server)
+            .await;
+        let tips = PhoenixdTips::new(&PhoenixdConfig::new(server.uri(), PASSWORD)).unwrap();
+        let (bolt11, h) = tips.invoice(21_000, [7; 32], 600).await.unwrap();
+        assert_eq!((bolt11, h), (inv.to_string(), hash));
+        // Unpaid, then paid with a preimage.
+        mock_incoming(&server, &hash, serde_json::json!({ "isPaid": false })).await;
+        assert_eq!(tips.paid(&hash).await.unwrap(), None);
+        server.reset().await;
+        mock_incoming(
+            &server,
+            &hash,
+            serde_json::json!({ "isPaid": true, "receivedSat": 21, "preimage": "ab" }),
+        )
+        .await;
+        assert_eq!(tips.paid(&hash).await.unwrap(), Some(Some("ab".into())));
+        // A node that refuses is an error, not a tip.
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        assert!(tips.invoice(21_000, [7; 32], 600).await.is_err());
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        assert!(tips.paid(&hash).await.is_err());
     }
 
     async fn mock_incoming(server: &MockServer, hash: &[u8; 32], body: serde_json::Value) {
@@ -967,15 +1057,17 @@ mod tests {
         let n = node(&server).await;
         n.create_incoming_payment_request(bolt11(20)).await.unwrap();
         let mut events = n.wait_payment_event().await.unwrap();
-        assert!(n.is_wait_invoice_active());
-        let Event::PaymentReceived(p) = events.next().await.unwrap();
+        assert!(n.is_payment_event_stream_active());
+        let Event::PaymentReceived(p) = events.next().await.unwrap() else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_identifier, PaymentIdentifier::PaymentHash(hash));
         assert_eq!(p.payment_amount, Amount::new(20_000, CurrencyUnit::Msat));
 
         // Settled invoices are no longer polled, and cancel ends the stream.
-        n.cancel_wait_invoice();
+        n.cancel_payment_event_stream();
         assert!(events.next().await.is_none());
-        assert!(!n.is_wait_invoice_active());
+        assert!(!n.is_payment_event_stream_active());
     }
 
     #[test]
@@ -1068,14 +1160,16 @@ mod tests {
             .await
             .expect("push should arrive without waiting for a poll")
             .unwrap();
-        let Event::PaymentReceived(p) = got;
+        let Event::PaymentReceived(p) = got else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_identifier, PaymentIdentifier::PaymentHash(hash));
         assert_eq!(p.payment_amount, Amount::new(20_000, CurrencyUnit::Msat));
         assert_eq!(auth.recv().await.unwrap().as_deref(), Some(AUTH));
         // Settled: no longer open, so a later poll can't credit it again.
         assert!(n.open.lock().unwrap().is_empty());
 
-        n.cancel_wait_invoice();
+        n.cancel_payment_event_stream();
         let end = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
         assert!(matches!(end, Ok(None)));
     }
@@ -1096,11 +1190,13 @@ mod tests {
             .await
             .expect("reconnect should deliver the payment")
             .unwrap();
-        let Event::PaymentReceived(p) = got;
+        let Event::PaymentReceived(p) = got else {
+            panic!("expected a received payment")
+        };
         assert_eq!(p.payment_identifier, PaymentIdentifier::PaymentHash(hash));
         assert!(auth.recv().await.is_some());
         assert!(auth.recv().await.is_some());
-        n.cancel_wait_invoice();
+        n.cancel_payment_event_stream();
     }
 
     #[test]
@@ -1151,5 +1247,25 @@ mod tests {
         let b12 = IncomingPaymentOptions::Bolt12(Box::default());
         assert!(n.create_incoming_payment_request(b12).await.is_err());
         assert!(n.get_settings().await.unwrap().bolt12.is_none());
+        let pay = || {
+            OutgoingPaymentOptions::Custom(Box::new(
+                cdk::cdk_payment::CustomOutgoingPaymentOptions {
+                    method: "bolt11".into(),
+                    request: "lnbc1".into(),
+                    amount: None,
+                    max_fee_amount: None,
+                    timeout_secs: None,
+                    melt_options: None,
+                    extra_json: None,
+                    quote_id: cdk::mint::QuoteId::new(),
+                },
+            ))
+        };
+        assert!(n
+            .get_payment_quote(&CurrencyUnit::Sat, pay())
+            .await
+            .is_err());
+        assert!(n.make_payment(&CurrencyUnit::Sat, pay()).await.is_err());
+        assert!(format!("{n:?}").contains("Phoenixd"));
     }
 }

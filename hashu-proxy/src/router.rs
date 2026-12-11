@@ -116,9 +116,10 @@ pub const TARGET_RUN: Duration = Duration::from_secs(60);
 /// small order is not left waiting behind big ones forever.
 pub const STARVE_AFTER: Duration = Duration::from_secs(120);
 
-/// Time constant of the per-connection hashrate EWMA. Long enough to
-/// smooth share noise, short enough to notice a rig going offline.
-pub const RIG_RATE_TAU: Duration = Duration::from_secs(120);
+/// Time constant of the per-connection hashrate EWMA: the mine's reported
+/// hashrate is a 5 minute average. Long enough to smooth share noise on
+/// small rigs, short enough to notice a rig going offline.
+pub const RIG_RATE_TAU: Duration = Duration::from_secs(300);
 
 /// Accepted shares a connection needs before its hashrate is trusted.
 pub const MIN_RATE_SHARES: u32 = 4;
@@ -462,6 +463,10 @@ struct Inner {
     /// When a rig last stopped filling each mint's orders (Unix ms), by
     /// mint (`None` = the operator's), for [`Router::down_since`].
     served_until: HashMap<Option<String>, u64>,
+    /// Most hashrate (hashes/s) some redemptions may take, set by
+    /// [`Router::set_rate_cap`]: the mine's own redemptions of expired
+    /// epochs ramp up under one.
+    rate_caps: HashMap<RedemptionId, f64>,
 }
 
 /// Hosts of the mints whose orders this proxy fills, so a redeemer's pool
@@ -487,25 +492,23 @@ impl MintHosts {
     }
 }
 
-/// Worker name to authorize with on a redeemer's pool: the redeemer's
-/// account (everything before the first `.`) with the mint's host as the
-/// worker label, so `bc1q…` or `bc1q….hashu` becomes `bc1q….mint.hashu.io`
-/// and `acct.rig` becomes `acct.alice.hashu.io`. The redeemer's own label is
-/// replaced. Left as typed when there is no host, or when the name looks
-/// like an email or Lightning address (`@`), whose dots are not a label.
+/// Worker name to authorize with on a redeemer's pool: the name as the
+/// redeemer typed it when it has a label (anything after the first `.`),
+/// so `acct.rig` stays `acct.rig` and Rigly Block Party's
+/// `<Rigly's address>.<payout address>` reaches the pool intact. A bare
+/// account gets the mint's host as its label: `bc1q…` becomes
+/// `bc1q….mint.hashu.io`, `acct` becomes `acct.alice.hashu.io`. Left as
+/// typed when there is no host, or when the name looks like an email or
+/// Lightning address (`@`).
 pub fn delivery_worker(redeemer: &str, host: Option<&str>) -> String {
     let redeemer = redeemer.trim();
     let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
         return redeemer.to_string();
     };
-    if redeemer.contains('@') {
+    if redeemer.is_empty() || redeemer.contains('@') || redeemer.contains('.') {
         return redeemer.to_string();
     }
-    let account = redeemer.split('.').next().unwrap_or_default();
-    if account.is_empty() {
-        return redeemer.to_string();
-    }
-    format!("{account}.{host}")
+    format!("{redeemer}.{host}")
 }
 
 /// One rig's accepted work since the proxy started.
@@ -543,6 +546,10 @@ pub struct Router {
     mode: SwitchMode,
     home: HomeConfig,
     registry: Arc<SupplierRegistry>,
+    /// Which addresses redeemers' pools may be on (see
+    /// [`crate::upstream::Reach`]). Public only unless the operator allows
+    /// private pools (local testing).
+    pool_reach: crate::upstream::Reach,
     inner: Mutex<Inner>,
     /// When each rig was connected (see [`crate::sessions`]). Locked
     /// after `inner` when both are needed.
@@ -570,9 +577,32 @@ impl Router {
             mode: SwitchMode::default(),
             home: HomeConfig::off(),
             registry: Arc::new(SupplierRegistry::empty()),
+            pool_reach: crate::upstream::Reach::PublicOnly,
             inner: Mutex::new(Inner::default()),
             sessions: Mutex::new(SessionLog::new(unix_ms())),
             started_ms: unix_ms(),
+        }
+    }
+
+    /// Let redeemers' pools be on private addresses (loopback, LAN,
+    /// container networks). Off by default: a buyer names the pool, so
+    /// without this the mine would connect wherever a buyer points it.
+    pub fn with_private_pools(mut self, allow: bool) -> Self {
+        self.pool_reach = if allow {
+            crate::upstream::Reach::Any
+        } else {
+            crate::upstream::Reach::PublicOnly
+        };
+        self
+    }
+
+    /// Which addresses a dial for `route` may reach: a redeemer's pool is
+    /// limited by [`Self::with_private_pools`]; the operator's own
+    /// upstreams (default and home pools) may be anywhere.
+    pub fn reach_for(&self, route: &Route) -> crate::upstream::Reach {
+        match route {
+            Route::Redemption { .. } => self.pool_reach,
+            Route::Default { .. } | Route::Home { .. } => crate::upstream::Reach::Any,
         }
     }
 
@@ -615,6 +645,33 @@ impl Router {
 
     pub fn switch_mode(&self) -> SwitchMode {
         self.mode
+    }
+
+    /// Cap redemption `id` at `hps` hashes per second (`None`: no cap).
+    /// Rigs stay where they are; a new rig joins a capped order only if it
+    /// fits under the cap, unless the order has no rig at all.
+    pub fn set_rate_cap(&self, id: RedemptionId, hps: Option<f64>) {
+        let mut inner = self.lock();
+        match hps {
+            Some(h) => inner.rate_caps.insert(id, h.max(0.0)),
+            None => inner.rate_caps.remove(&id),
+        };
+    }
+
+    /// The cap [`Self::set_rate_cap`] put on `id`.
+    pub fn rate_cap(&self, id: &RedemptionId) -> Option<f64> {
+        self.lock().rate_caps.get(id).copied()
+    }
+
+    /// Summed hashrate estimate of the rigs heading to redemption `id`.
+    pub fn hashrate_to(&self, id: &RedemptionId) -> f64 {
+        let now = Instant::now();
+        self.lock()
+            .conns
+            .values()
+            .filter(|b| b.effective().redemption_id() == Some(*id))
+            .filter_map(|b| b.rate.rate(now))
+            .sum()
     }
 
     pub fn ledger(&self) -> &Arc<RedemptionLedger> {
@@ -1040,7 +1097,9 @@ impl Router {
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, SessionLog> {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record an accepted share of bdiff `difficulty` from `conn`, on any
@@ -1437,7 +1496,9 @@ impl Router {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1454,6 +1515,10 @@ impl RedemptionBinding for Router {
 
     fn observe_share(&self, conn: ConnectionId, difficulty: f64, bound_to: Option<RedemptionId>) {
         Router::observe_share(self, conn, difficulty, bound_to);
+    }
+
+    fn hashrate_of(&self, conn: ConnectionId) -> Option<f64> {
+        Router::hashrate_of(self, conn)
     }
 }
 
@@ -1790,6 +1855,17 @@ fn pick_route(
                 assigned += b.rate.rate(now).unwrap_or(0.0);
             }
             let remaining = r.target_hashes.saturating_sub(r.accumulated_hashes) as f64;
+            let cap = inner.rate_caps.get(&r.id).copied();
+            let mut room = remaining / target_run;
+            if let Some(c) = cap {
+                room = room.min(c);
+            }
+            let room = room - assigned;
+            // Under a cap a rig must fit, unless the order has none yet.
+            let room = match (cap, rig) {
+                (Some(_), Some(h)) if load > 0 && h > room => 0.0,
+                _ => room,
+            };
             let starving = load == 0
                 && inner
                     .unserved_since
@@ -1799,7 +1875,7 @@ fn pick_route(
                 route,
                 age,
                 load,
-                room: remaining / target_run - assigned,
+                room,
                 starving,
                 first_half: in_first_half(r),
             }
@@ -1848,6 +1924,36 @@ pub struct SupplierView {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_redeemers_pools_are_limited_to_public_addresses() {
+        use crate::upstream::Reach;
+        let r = Router::new("pool:1", Arc::new(RedemptionLedger::new()));
+        let redemption = Route::Redemption {
+            id: RedemptionId::from_bytes([7; 16]),
+            pool: 0,
+            upstream: "10.0.0.5:3333".into(),
+            worker_name: "w".into(),
+            worker_password: "x".into(),
+        };
+        let default = Route::Default {
+            upstream: "10.0.0.6:3333".into(),
+        };
+        assert_eq!(r.reach_for(&redemption), Reach::PublicOnly);
+        assert_eq!(r.reach_for(&default), Reach::Any);
+        let r = r.with_private_pools(true);
+        assert_eq!(r.reach_for(&redemption), Reach::Any);
+        let r = r.with_private_pools(false);
+        assert_eq!(r.reach_for(&redemption), Reach::PublicOnly);
+    }
+
+    #[test]
+    fn a_new_router_has_no_rigs_and_no_home_pools() {
+        let r = Router::new("pool:1", Arc::new(RedemptionLedger::new()));
+        assert!(r.home_config().allowed_hosts.is_empty());
+        assert_eq!(r.down_since(None), None);
+        let _ = r.rig_queue(None);
+    }
     use super::*;
 
     fn rid(n: u8) -> RedemptionId {
@@ -2507,6 +2613,49 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_cap_takes_the_first_rig_then_only_rigs_that_fit() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let now = Instant::now();
+        // A big order: room for every rig without a cap.
+        open_thh(&ledger, 1, 1_000);
+        router.set_rate_cap(rid(1), Some(70.0 * TH));
+        assert_eq!(router.rate_cap(&rid(1)), Some(70.0 * TH));
+        let rigs: Vec<_> = (0..3)
+            .map(|_| router.assign(ConnectionId::next()))
+            .collect();
+        // Rates 100, 60, 10 TH/s: placed biggest first.
+        for (a, th) in rigs.iter().zip([100.0, 60.0, 10.0]) {
+            warm(&router, a.conn, th, now);
+            router.switched(
+                a.conn,
+                Route::Default {
+                    upstream: "default:3333".into(),
+                },
+            );
+        }
+        router.reconcile_at(now);
+        let on = |i: usize| matches!(&*rigs[i].signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(1)));
+        // The 100 TH/s rig is over the cap but the order had none: it goes.
+        // Then nothing fits under 70 TH/s.
+        assert!(on(0));
+        assert!(!on(1));
+        assert!(!on(2));
+        // Raise the cap: the 60 fits under 170 − 100 = 70.
+        router.set_rate_cap(rid(1), Some(170.0 * TH));
+        let to = match &*rigs[0].signal.borrow() {
+            Signal::Switch(r) => r.clone(),
+            _ => unreachable!("switched above"),
+        };
+        router.switched(rigs[0].conn, to);
+        router.reconcile_at(now);
+        assert!(on(1));
+        assert!(router.hashrate_to(&rid(1)) >= 100.0 * TH * 0.9);
+        router.set_rate_cap(rid(1), None);
+        assert_eq!(router.rate_cap(&rid(1)), None);
+    }
+
+    #[test]
     fn capped_orders_send_new_connections_nowhere_once_rates_are_known() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
@@ -3011,22 +3160,30 @@ mod tests {
     }
 
     #[test]
-    fn delivery_worker_takes_the_mint_host_as_its_label() {
+    fn delivery_worker_keeps_a_typed_label_else_adds_the_mint_host() {
         let h = Some("mint.hashu.io");
+        // A bare account gets the mint's host as its label.
         assert_eq!(delivery_worker("bc1qabc", h), "bc1qabc.mint.hashu.io");
-        assert_eq!(delivery_worker("bc1qabc.hashu", h), "bc1qabc.mint.hashu.io");
         assert_eq!(
-            delivery_worker(" acct.rig.7 ", Some("alice.hashu.io")),
+            delivery_worker(" acct ", Some("alice.hashu.io")),
             "acct.alice.hashu.io"
         );
-        // Already named: unchanged.
+        // A typed label wins.
+        assert_eq!(delivery_worker("bc1qabc.hashu", h), "bc1qabc.hashu");
+        assert_eq!(delivery_worker(" acct.rig.7 ", h), "acct.rig.7");
         assert_eq!(
             delivery_worker("bc1qabc.mint.hashu.io", h),
             "bc1qabc.mint.hashu.io"
         );
-        // No host, or an address whose dots are not a label: as typed.
-        assert_eq!(delivery_worker("bc1qabc.hashu", None), "bc1qabc.hashu");
+        // Rigly Block Party: Rigly's address, then the payout address.
+        let rigly = "3Gk1GfP3bHA6M2ZzK5mHdqbWN1iNsqAenH.bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+        assert_eq!(delivery_worker(rigly, h), rigly);
+        // No host, an email or Lightning address, or nothing: as typed.
+        assert_eq!(delivery_worker("bc1qabc", None), "bc1qabc");
+        assert_eq!(delivery_worker("bc1qabc", Some(" ")), "bc1qabc");
         assert_eq!(delivery_worker("me@getalby.com", h), "me@getalby.com");
+        assert_eq!(delivery_worker("me@x", h), "me@x");
+        assert_eq!(delivery_worker(" ", h), "");
         assert_eq!(delivery_worker(".x", h), ".x");
     }
 
@@ -3037,8 +3194,22 @@ mod tests {
             operator: Some("mint.hashu.io".into()),
             suppliers: Some("hashu.io".into()),
         });
-        open_for(&ledger, 1, Some("alice"));
-        open_for(&ledger, 2, None);
+        // Buyers who typed only their account: the mint's host is the label.
+        let open_bare = |n: u8, supplier: Option<&str>| {
+            ledger
+                .open(
+                    Redemption::new(
+                        rid(n),
+                        1,
+                        format!("stratum+tcp://buyer{n}:3333"),
+                        format!("buyer{n}"),
+                    )
+                    .with_supplier(supplier.map(str::to_string)),
+                )
+                .unwrap();
+        };
+        open_bare(1, Some("alice"));
+        open_bare(2, None);
         let worker = |a: &Assignment| a.route.credentials().map(|(w, _)| w.to_string());
 
         // Alice's rig fills Alice's order: Bob's pool sees alice.hashu.io.
