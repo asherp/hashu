@@ -6,7 +6,7 @@ This is a Hashu mine: a Cashu mint fused with a Stratum mining proxy. It sells h
 
 - Mine URL for Cashu wallets: {{MINT_URL}} (unit `tih`).
 - Units: 1 TiH (tebihash) = 2^40 hashes = 256 difficulty-1 shares. 1 PiH = 1,024 TiH. 1 TH/s for one hour is about 3,274 TiH. Prices are quoted in msat per PiH.
-- Ways in: the payment methods this mine turns on are listed live in `/checkout/api/info` and in `/v1/info` (NUT-04). Hashu supports Lightning (`bolt11`), USDT (`usdt`), USDC (`usdc`) and on-chain bitcoin (`onchain`); each mine chooses its own.
+- Ways in: the payment methods this mine turns on are listed live in `/checkout/api/info` and in `/v1/info` (NUT-04). Hashu supports Lightning (`bolt11`), USDT (`usdt`), USDC (`usdc`) and on-chain bitcoin (`btc`); each mine chooses its own.
 - Way out: the custom NUT-05 melt method `hashrate`. Its request is JSON `{"pool_url", "worker_name", "amount_tih"}`; the proofs stay pending while shares are delivered, and an early stop returns the undelivered part as change (NUT-08 blank outputs). There is no sats melt.
 - Smallest purchase and smallest redemption: 1 PiH, then any whole TiH above it. Redeem to any Stratum V1 (`stratum+tcp://`, `stratum+ssl://`) or Stratum V2 (`stratum2+tcp://`) pool that gives you a worker name.
 - Blind signatures mean the mine cannot link who paid to which pool the work went to.
