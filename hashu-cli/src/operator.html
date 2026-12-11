@@ -454,6 +454,27 @@ td.num, th.num { text-align: right; }
       </form>
     </section>
 
+    <section class="card" aria-labelledby="h-nh" id="nh-card">
+      <div class="card-head">
+        <h2 id="h-nh">NiceHash</h2>
+        <span class="pill rail" id="nh-pill">not set</span>
+      </div>
+      <dl class="kv" id="nh"></dl>
+      <p class="note" id="nh-note"></p>
+      <form id="nh-form" autocomplete="off" onsubmit="return false">
+        <div class="row">
+          <input type="text" id="nh-key" placeholder="API key" aria-label="NiceHash API key" autocomplete="off" spellcheck="false">
+          <input type="password" id="nh-secret" placeholder="API secret" aria-label="NiceHash API secret" autocomplete="new-password">
+        </div>
+        <div class="row">
+          <input type="text" id="nh-org" placeholder="Organization ID" aria-label="NiceHash organization ID" autocomplete="off" spellcheck="false">
+          <button class="act primary" id="btn-nh" type="button">Save</button>
+          <button class="act" id="btn-nh-check" type="button" hidden>Check balance</button>
+          <button class="act danger" id="btn-nh-off" type="button" hidden>Clear</button>
+        </div>
+      </form>
+    </section>
+
     <section class="card" aria-labelledby="h-heat">
       <div class="card-head">
         <h2 id="h-heat">Heat produced</h2>
@@ -548,6 +569,7 @@ const fmtDur = (s) => {
 }
 const fmtTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const kv = (rows) => rows.map(([k, v, cls]) => `<dt class="${cls || ''}">${k}</dt><dd class="${cls || ''}">${v}</dd>`).join('')
 const shortId = (id) => (id || '').slice(0, 8)
 const hostOf = (u) => (u || '').replace(/^stratum\+tcp:\/\//, '')
 
@@ -1014,7 +1036,6 @@ function render () {
     return `<div class="capbar" role="img" aria-label="${fmtN(allocated)} TiH allocated, ${fmtN(available)} TiH available of ${fmtN(total)} TiH total"><span class="alloc" style="width:${pa}%"></span><span class="avail" style="width:${pv}%"></span></div>` +
       `<div class="caplegend"><span><i style="background:var(--target)"></i>Allocated ${fmtN(allocated)} TiH</span><span><i style="background:var(--brand)"></i>Available ${fmtN(available)} TiH</span><span>Total ${fmtN(total)} TiH</span></div>`
   }
-  const kv = (rows) => rows.map(([k, v, cls]) => `<dt class="${cls || ''}">${k}</dt><dd class="${cls || ''}">${v}</dd>`).join('')
   $('obl').innerHTML = kv([
     ['TiH vouchers held by users', fmtTih(o.tih_in_circulation, 0)],
     ['Paid, not yet minted', fmtTih(o.paid_not_minted_tih, 0)],
@@ -1101,6 +1122,7 @@ function render () {
     $('btn-mrr-off').hidden = !acct.connected
     if (!state.mrrDirty && document.activeElement !== $('mrr-ids')) $('mrr-ids').value = (acct.rental_ids || []).join(', ')
   }
+  renderNicehash(op)
 
   const h = op.heat
   if (h) {
@@ -1396,6 +1418,40 @@ $('manual-rows').addEventListener('click', (ev) => {
 })
 $('live-hours').addEventListener('input', () => { state.liveDirty = true })
 $('mrr-ids').addEventListener('input', () => { state.mrrDirty = true })
+function renderNicehash (op) {
+  const nh = op.nicehash || {}, c = nh.last_check
+  $('nh-pill').textContent = !nh.connected ? 'not set' : c && c.error ? 'check failed' : 'set'
+  $('nh').innerHTML = nh.connected ? kv([
+    ['API key', `<span class="mono">${esc(nh.key_hint || '')}</span> <span class="sub">${nh.source === 'gui' ? 'set here' : 'from NICEHASH_API_KEY'}</span>`],
+    ['Organization ID', `<span class="mono">${esc(nh.org_id || '')}</span>`],
+    ['BTC balance', !c ? 'not checked yet' : c.error ? `<span style="color:var(--bad)">${esc(c.error)}</span>`
+      : `${esc(String(c.balance.available))} BTC available <span class="sub">${esc(String(c.balance.total))} total · checked ${fmtDur(Math.max(0, op.now_ms - c.at_ms) / 1000)} ago</span>`]
+  ]) : ''
+  $('nh-note').innerHTML = nh.connected
+    ? 'The secret is saved on the mine and never shown again. Paste a new key, secret and organization ID to switch accounts.'
+    : 'Not set. Paste a NiceHash API key, secret and organization ID (NiceHash → Settings → API keys; the key needs to view balances, and to place orders once the mine buys hashrate). They are checked by reading the BTC balance, then saved on the mine (<span class="mono">nicehash.json</span>), never shown again.'
+  $('nh').style.display = nh.connected ? '' : 'none'
+  $('btn-nh-check').hidden = !nh.connected
+  $('btn-nh-off').hidden = !nh.connected
+}
+async function setNicehash (body, btn) {
+  btn.disabled = true
+  try {
+    await api('api/nicehash', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    if (!body.check) { $('nh-key').value = ''; $('nh-secret').value = ''; $('nh-org').value = '' }
+    alertMsg('')
+  } catch (e) { alertMsg(e.message) } finally { btn.disabled = false; poll() }
+}
+$('btn-nh').addEventListener('click', () => {
+  const key = $('nh-key').value.trim(), secret = $('nh-secret').value.trim(), orgId = $('nh-org').value.trim()
+  if (!key || !secret || !orgId) return alertMsg('Enter the NiceHash API key, secret and organization ID')
+  setNicehash({ key, secret, org_id: orgId }, $('btn-nh'))
+})
+$('btn-nh-check').addEventListener('click', () => setNicehash({ check: true }, $('btn-nh-check')))
+$('btn-nh-off').addEventListener('click', () => {
+  if (!confirm('Clear the NiceHash API key? It stays cleared after a restart even if NICEHASH_API_KEY is set.')) return
+  setNicehash({ clear: true }, $('btn-nh-off'))
+})
 async function setMrr (body, btn) {
   btn.disabled = true
   try {

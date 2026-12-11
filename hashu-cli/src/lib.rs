@@ -23,6 +23,7 @@ pub mod mine;
 pub mod mint;
 pub mod mrr_sync;
 pub mod network;
+pub mod nicehash_settings;
 pub mod operator;
 pub mod operator_auth;
 pub mod oracle;

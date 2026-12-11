@@ -48,6 +48,13 @@
 //!   connects after one test call to MRR, `{ "rental_ids" }` changes the
 //!   filter, `{ "disconnect": true }` stops. Saved to `mrr.json` (0600) and
 //!   preferred over `MRR_API_KEY` on restart (see `crate::mrr_sync`).
+//! - `GET /api/nicehash`: whether a NiceHash API key is set, from env or
+//!   the GUI, the key's last 4 characters, the organization id and the
+//!   last balance check (never the secret). `POST /api/nicehash`:
+//!   `{ "key", "secret", "org_id" }` saves them after NiceHash accepts
+//!   them (a balance read), `{ "check": true }` reads the balance again,
+//!   `{ "clear": true }` forgets them. Saved to `nicehash.json` (0600) and
+//!   preferred over `NICEHASH_API_KEY` on restart.
 //! - `POST /api/capacity`: `{ "rentals": [{ "ths", "hours" | "end_ms",
 //!   "label"?, "id"? }], "limit": bool | null, "live_horizon_hours":
 //!   hours | null }`, every field optional. `rentals` replaces the
@@ -816,6 +823,8 @@ pub struct OperatorState {
     pub waitlist: Option<Arc<crate::waitlist::Waitlist>>,
     /// MRR rental sync, whose credentials the GUI can change.
     pub mrr: Arc<crate::mrr_sync::MrrSync>,
+    /// NiceHash API key, which the GUI can set, check and clear.
+    pub nicehash: Arc<crate::nicehash_settings::NiceHashSettings>,
     /// Operator login and cross-site request checks.
     pub auth: Arc<crate::operator_auth::OperatorAuth>,
     /// Hashrate planner, with epochs on (#126).
@@ -851,6 +860,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/api/test-redeem", post(test_redeem))
         .route("/api/capacity", get(capacity).post(set_capacity))
         .route("/api/mrr", get(mrr_status).post(set_mrr))
+        .route("/api/nicehash", get(nicehash_status).post(set_nicehash))
         .route("/api/plan", get(plan_status).post(set_plan))
         .route("/api/supply", get(supply_status))
         .route("/api/sat-mints", get(sat_mints).post(set_sat_mints))
@@ -1669,6 +1679,42 @@ async fn set_mrr(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     Json(json!(st)).into_response()
 }
 
+async fn nicehash_status(State(s): State<Arc<OperatorState>>) -> Json<Value> {
+    Json(json!(s.nicehash.status()))
+}
+
+/// `{ "key", "secret", "org_id" }` saves (checked with NiceHash first),
+/// `{ "check": true }` reads the balance again, `{ "clear": true }`
+/// forgets the key.
+async fn set_nicehash(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    use crate::nicehash_settings::NiceHashCredentials;
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    if flag("clear") {
+        return match s.nicehash.clear() {
+            Ok(st) => Json(json!(st)).into_response(),
+            Err(e) => server_error(e.to_string()),
+        };
+    }
+    if flag("check") {
+        return match s.nicehash.check().await {
+            Ok(st) => Json(json!(st)).into_response(),
+            Err(e) => bad(e),
+        };
+    }
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    let Some(creds) = NiceHashCredentials::new(text("key"), text("secret"), text("org_id")) else {
+        return bad("enter the NiceHash API key, secret and organization id".into());
+    };
+    match s.nicehash.connect(creds).await {
+        Ok(st) => Json(json!(st)).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
 fn server_error(msg: String) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -2107,6 +2153,7 @@ async fn operator_json(s: &OperatorState) -> anyhow::Result<Value> {
         },
         "capacity": capacity,
         "mrr": s.mrr.status(),
+        "nicehash": s.nicehash.status(),
         "heat": heat,
         "proxy": {
             "stratum_bind": s.info.stratum_bind,
