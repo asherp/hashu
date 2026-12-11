@@ -226,12 +226,13 @@ pub const TERMS: &[TermsQuestion] = &[
     TermsQuestion {
         key: "exit",
         topic: "Exit",
-        draft: "You can pause sales or redemptions at any time. To leave, you give notice so holders can redeem; then your outstanding vouchers are mined out right away into a set ecash pool such as Hashpool, and their holders claim the pool's ecash pro rata, so nobody's hashes are lost.",
+        draft: "You can pause sales or redemptions at any time. To leave, you give notice so holders can redeem; then your outstanding vouchers are mined out right away into a set ecash pool such as Hashpool, and their holders claim the pool's ecash pro rata, so nobody's hashes are lost. Instead of mining out, you may post a bond in other mines' vouchers, paid to holders 1:1 if you leave or go dark and returned once everything is delivered.",
         question: "How much notice would you give before leaving?",
         options: &[
             ("7d", "7 days"),
             ("30d", "30 days"),
             ("none", "None, mine them out right away"),
+            ("bond", "I'd rather post a bond instead of mining out"),
             ("handoff", "I'd rather hand my outstanding vouchers to another mine"),
         ],
     },
