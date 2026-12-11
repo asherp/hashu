@@ -157,6 +157,17 @@ pub const TERMS: &[TermsQuestion] = &[
         ],
     },
     TermsQuestion {
+        key: "future",
+        topic: "Future epochs",
+        draft: "Your mine can sell vouchers for future epochs (hashes delivered from a later difficulty epoch, about two weeks each), within your horizon.",
+        question: "How would you like future epochs to be sold?",
+        options: &[
+            ("auction", "At auction"),
+            ("fixed", "At a fixed price I set"),
+            ("private", "Private sales to buyers I choose"),
+        ],
+    },
+    TermsQuestion {
         key: "offline",
         topic: "Offline",
         draft: "If your rigs go offline, redemptions pause and your reputation score drops. Failed spot checks become public record. You never refund buyers or make them whole, and you may point rented hashrate at your mine to cover gaps.",
