@@ -215,12 +215,13 @@ pub const TERMS: &[TermsQuestion] = &[
     TermsQuestion {
         key: "exit",
         topic: "Exit",
-        draft: "You can pause or stop sales and redemptions at any time. When you leave, your outstanding vouchers are mined out right away into a set ecash pool such as Hashpool, and their holders claim the pool's ecash pro rata.",
-        question: "Would you be on board with that?",
+        draft: "You can pause sales or redemptions at any time. To leave, you give notice so holders can redeem; then your outstanding vouchers are mined out right away into a set ecash pool such as Hashpool, and their holders claim the pool's ecash pro rata, so nobody's hashes are lost.",
+        question: "How much notice would you give before leaving?",
         options: &[
-            ("ok", "Yes"),
-            ("deliver", "I'd rather keep delivering them as holders redeem"),
-            ("handoff", "I'd want to hand my outstanding vouchers to another mine"),
+            ("7d", "7 days"),
+            ("30d", "30 days"),
+            ("none", "None, mine them out right away"),
+            ("handoff", "I'd rather hand my outstanding vouchers to another mine"),
         ],
     },
     TermsQuestion {
