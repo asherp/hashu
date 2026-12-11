@@ -180,13 +180,13 @@ pub const TERMS: &[TermsQuestion] = &[
     },
     TermsQuestion {
         key: "fungibility",
-        topic: "Other mines",
-        draft: "Your vouchers are yours alone unless you choose to accept other mines' vouchers.",
-        question: "Would you accept other mines' vouchers?",
+        topic: "Backup mines",
+        draft: "You may pair with other mines that accept each other's vouchers, so if one has an outage the other handles its redemptions. Buyers always get 1:1; the mines settle between themselves at an agreed swap ratio, so the covering mine can earn extra TiH.",
+        question: "Would you pair with other mines?",
         options: &[
             ("no", "No, my vouchers only"),
-            ("picked", "Yes, from mines I pick, at swap ratios I set"),
-            ("any", "Yes, any mine with a good record, 1:1"),
+            ("premium", "Yes, with mines I pick, at a premium I set"),
+            ("even", "Yes, at 1:1 with no premium"),
         ],
     },
     TermsQuestion {
