@@ -19,6 +19,7 @@ pub mod inbox;
 pub mod init;
 pub mod landing;
 pub mod manifest;
+pub mod melt_change;
 pub mod mine;
 pub mod mint;
 pub mod mrr_sync;

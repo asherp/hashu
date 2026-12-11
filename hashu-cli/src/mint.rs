@@ -1821,6 +1821,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .await
         .context("build mint HTTP router")?
         .layer(axum::middleware::from_fn(crate::refusals::restore))
+        .layer(axum::middleware::from_fn_with_state(
+            mint.clone(),
+            crate::melt_change::fill,
+        ))
         .merge(checkout::router(checkout.clone()))
         .merge(crate::terms::router(terms_page.clone()))
         .merge(crate::reliability::router(reliability.clone(), ""))
