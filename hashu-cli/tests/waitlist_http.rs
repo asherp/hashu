@@ -77,6 +77,10 @@ async fn public_form_routes() {
     let page = site.get("/waitlist/").await.text().await.unwrap();
     assert!(page.contains("hashu.example"));
     assert!(!page.contains("{{SUPPLIER_DOMAIN}}"));
+    // The supplier terms questionnaire is filled in, with the domain.
+    assert!(!page.contains("{{TERMS}}"));
+    assert!(page.contains("name=\"terms.fee\""));
+    assert!(page.contains("&lt;name&gt;.hashu.example"));
     let open: Value = site.get("/waitlist/api").await.json().await.unwrap();
     assert_eq!(open["open"], true);
 
@@ -132,6 +136,7 @@ async fn sign_ups_are_listed_exported_and_removed() {
         "payout": ["lightning", "other"],
         "payout_other": "=HYPERLINK(\"x\")",
         "note": "say \"hi\"",
+        "terms": { "fee": { "choice": "le1" }, "exit": { "choice": "other", "other": "90 days" } },
     });
     let (code, v) = site.sign_up("2.2.2.2", miner.clone()).await;
     assert_eq!(code, StatusCode::OK, "{v}");
@@ -143,6 +148,9 @@ async fn sign_ups_are_listed_exported_and_removed() {
     let list: Value = site.op("/api/waitlist").await.json().await.unwrap();
     assert_eq!(list["count"], 1);
     let id = list["entries"][0]["id"].as_str().unwrap().to_string();
+    // Answers come back with the questions the operator page labels them by.
+    assert_eq!(list["entries"][0]["terms"]["fee"]["choice"], "le1");
+    assert_eq!(list["terms"][0]["key"], "fee");
 
     let r = site.op("/api/waitlist.csv").await;
     assert!(r.headers()["content-type"]
@@ -151,13 +159,22 @@ async fn sign_ups_are_listed_exported_and_removed() {
         .starts_with("text/csv"));
     let csv = r.text().await.unwrap();
     let mut lines = csv.lines();
-    assert!(lines.next().unwrap().starts_with("id,at,email"));
+    let head = lines.next().unwrap();
+    assert!(head.starts_with("id,at,email"));
+    assert!(
+        head.contains(",terms_fee,") && head.ends_with(",terms_compliance"),
+        "{head}"
+    );
     let row = lines.next().unwrap();
     assert!(row.contains("\"miner@example.com\""), "{row}");
     assert!(row.contains("\"bigrig\""), "{row}");
     // Spreadsheet formulas are neutralised and quotes doubled.
     assert!(row.contains("\"'=HYPERLINK(\"\"x\"\")\""), "{row}");
     assert!(row.contains("\"say \"\"hi\"\"\""), "{row}");
+    assert!(
+        row.contains("\"1% or less\"") && row.contains("\"90 days\""),
+        "{row}"
+    );
 
     let page = site.op("/waitlist").await;
     assert_eq!(page.status(), StatusCode::OK);
