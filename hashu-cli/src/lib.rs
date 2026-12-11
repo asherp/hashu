@@ -18,6 +18,7 @@ pub mod expired;
 pub mod inbox;
 pub mod init;
 pub mod landing;
+pub mod llms;
 pub mod manifest;
 pub mod melt_change;
 pub mod mine;
