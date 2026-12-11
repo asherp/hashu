@@ -104,9 +104,57 @@ pub fn password_with_difficulty(password: &str, difficulty: u64) -> String {
     }
 }
 
+/// A pool's `mining.set_difficulty` as the miner should see it when the
+/// miner has a floor (`mindiff=`, see [`crate::home::min_difficulty`]):
+/// raised to `floor` if the pool asks for less. `None` if the line is
+/// something else or already at or above the floor (forward it as is).
+///
+/// Only the miner's copy changes. The proxy's session keeps the pool's
+/// own difficulty, so shares are credited and metered at what the pool
+/// accepts them for.
+pub fn floor_set_difficulty(line: &str, floor: f64) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("method")?.as_str()? != "mining.set_difficulty" {
+        return None;
+    }
+    let p = v.get_mut("params")?.as_array_mut()?;
+    let d = p.first()?.as_f64()?;
+    if d.is_nan() || d >= floor {
+        return None;
+    }
+    p[0] = serde_json::json!(floor);
+    let mut out = serde_json::to_string(&v).ok()?;
+    out.push('\n');
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_difficulty_below_the_floor_is_raised() {
+        let low = r#"{"id":null,"method":"mining.set_difficulty","params":[8192]}"#;
+        let out = floor_set_difficulty(low, 1_048_576.0).unwrap();
+        assert!(out.ends_with('\n'));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["params"][0].as_f64(), Some(1_048_576.0));
+        assert_eq!(v["method"], "mining.set_difficulty");
+
+        let high = r#"{"id":null,"method":"mining.set_difficulty","params":[2097152]}"#;
+        assert_eq!(floor_set_difficulty(high, 1_048_576.0), None);
+        let equal = r#"{"id":null,"method":"mining.set_difficulty","params":[1048576]}"#;
+        assert_eq!(floor_set_difficulty(equal, 1_048_576.0), None);
+        for other in [
+            r#"{"id":null,"method":"mining.notify","params":[1]}"#,
+            r#"{"id":null,"method":"mining.set_difficulty","params":[]}"#,
+            r#"{"id":null,"method":"mining.set_difficulty","params":["8"]}"#,
+            r#"{"id":3,"result":true,"error":null}"#,
+            "not json",
+        ] {
+            assert_eq!(floor_set_difficulty(other, 1_048_576.0), None, "{other}");
+        }
+    }
 
     #[test]
     fn difficulty_rounds_down_to_a_power_of_two() {

@@ -24,9 +24,15 @@
 //! hashrate, the router borrows such a rig (worker name rewritten to the
 //! redeemer's), then sends it back to where it idles.
 //!
+//! `mindiff=N` sets a floor on the difficulty the proxy hands the miner
+//! (see [`min_difficulty`]): hashrate bought on a marketplace such as
+//! NiceHash arrives as one large connection that refuses work below a
+//! minimum difficulty.
+//!
 //! Other password options (`d=512`, `x`) are kept and passed on; the
-//! `pool=` and `pw=` options are removed before any pool sees the
-//! password.
+//! `pool=`, `pw=` and `mindiff=` options are removed before any pool sees
+//! the password. A `mindiff=N` becomes `d=N` for the pool, unless the
+//! password already gives a `d=`, so pools that read it start there.
 //!
 //! `pool=` only accepts hosts on an allow-list so a miner can't make the
 //! proxy dial arbitrary addresses (such as services on its private
@@ -206,15 +212,11 @@ impl MinerIdentity {
                 pool = pool.or(Some(p));
             } else if let Some(pw) = opt.strip_prefix("pw=") {
                 secret = secret.or_else(|| Some(pw.to_string()));
-            } else {
+            } else if !opt.starts_with(MIN_DIFF_OPTION) {
                 rest.push(opt);
             }
         }
-        let worker_password = if rest.is_empty() {
-            "x".to_string()
-        } else {
-            rest.join(",")
-        };
+        let worker_password = pool_password(rest, min_difficulty(password));
 
         let mut refused_pool = None;
         let upstream = match pool {
@@ -258,25 +260,69 @@ impl MinerIdentity {
     }
 }
 
+/// Password option that sets the miner's minimum difficulty.
+const MIN_DIFF_OPTION: &str = "mindiff=";
+
+/// The `mindiff=N` option of a miner's password: the lowest difficulty
+/// the proxy hands that miner, whatever its pool asks for. `None` if
+/// absent or not a positive number.
+///
+/// A marketplace connection (NiceHash, Braiins Hashpower) carries
+/// hundreds of TH/s and refuses a pool whose difficulty starts too low
+/// (NiceHash wants 500,000 at the start). A share mined at the floor
+/// also meets any lower pool difficulty, so every one is still valid
+/// upstream; the pool credits it at its own difficulty until its vardiff
+/// (helped by `d=` and `mining.suggest_difficulty`) catches up.
+pub fn min_difficulty(password: &str) -> Option<f64> {
+    password
+        .split(',')
+        .map(str::trim)
+        .find_map(|o| o.strip_prefix(MIN_DIFF_OPTION))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// A difficulty as a Stratum number: whole values without a fraction.
+pub fn format_difficulty(d: f64) -> String {
+    if d.fract() == 0.0 && d.abs() < 1e15 {
+        format!("{}", d as u64)
+    } else {
+        format!("{d}")
+    }
+}
+
+/// The options left for the pool, `x` if none, with `d=` added from
+/// the miner's floor when it gave no `d=` of its own.
+fn pool_password(rest: Vec<&str>, min: Option<f64>) -> String {
+    let mut rest: Vec<String> = rest.into_iter().map(str::to_string).collect();
+    if let Some(d) = min.filter(|_| !rest.iter().any(|o| o.starts_with("d="))) {
+        rest.retain(|o| !o.eq_ignore_ascii_case("x"));
+        rest.push(format!("d={}", format_difficulty(d)));
+    }
+    if rest.is_empty() {
+        "x".to_string()
+    } else {
+        rest.join(",")
+    }
+}
+
 /// The password a pool should see: `password` without the proxy's own
-/// `pool=` and `pw=` options (`x` if nothing is left), or `None` if it
-/// has neither and passes through unchanged.
+/// `pool=`, `pw=` and `mindiff=` options (`x` if nothing is left; a
+/// `mindiff=N` becomes `d=N`), or `None` if it has none of them and
+/// passes through unchanged.
 pub fn strip_proxy_options(password: &str) -> Option<String> {
     let opts: Vec<&str> = password
         .split(',')
         .map(str::trim)
         .filter(|o| !o.is_empty())
         .collect();
-    let ours = |o: &&str| o.starts_with("pool=") || o.starts_with("pw=");
+    let ours =
+        |o: &&str| o.starts_with("pool=") || o.starts_with("pw=") || o.starts_with(MIN_DIFF_OPTION);
     if !opts.iter().any(ours) {
         return None;
     }
     let rest: Vec<&str> = opts.into_iter().filter(|o| !ours(o)).collect();
-    Some(if rest.is_empty() {
-        "x".to_string()
-    } else {
-        rest.join(",")
-    })
+    Some(pool_password(rest, min_difficulty(password)))
 }
 
 /// `params` of a `mining.authorize` with [`strip_proxy_options`] applied
@@ -501,6 +547,48 @@ mod tests {
             strip_authorize_params(&serde_json::json!(["u.1"])),
             serde_json::json!(["u.1"])
         );
+    }
+
+    #[test]
+    fn mindiff_option_sets_a_floor_and_becomes_d_for_the_pool() {
+        assert_eq!(min_difficulty("x,mindiff=1048576"), Some(1_048_576.0));
+        assert_eq!(
+            min_difficulty(" mindiff = 2 "),
+            None,
+            "option names are exact"
+        );
+        assert_eq!(min_difficulty("mindiff= 500000.5"), Some(500_000.5));
+        for bad in [
+            "x",
+            "mindiff=",
+            "mindiff=0",
+            "mindiff=-5",
+            "mindiff=nan",
+            "mindiff=inf",
+        ] {
+            assert_eq!(min_difficulty(bad), None, "{bad}");
+        }
+        assert_eq!(
+            strip_proxy_options("x,mindiff=1048576"),
+            Some("d=1048576".into())
+        );
+        assert_eq!(strip_proxy_options("mindiff=4"), Some("d=4".into()));
+        assert_eq!(
+            strip_proxy_options("pw=s,d=8,mindiff=4"),
+            Some("d=8".into()),
+            "the miner's own d= wins"
+        );
+        assert_eq!(strip_proxy_options("mindiff=junk"), Some("x".into()));
+        assert_eq!(format_difficulty(1.5), "1.5");
+        assert_eq!(format_difficulty(1e20), "100000000000000000000");
+
+        let cfg = HomeConfig::default();
+        let id = MinerIdentity::from_authorize(
+            "nh.rig",
+            "pw=s,pool=public-pool.io:21496,mindiff=1048576",
+            &cfg,
+        );
+        assert_eq!(id.home.unwrap().worker_password, "d=1048576");
     }
 
     #[test]
