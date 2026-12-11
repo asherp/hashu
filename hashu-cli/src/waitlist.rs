@@ -215,11 +215,11 @@ pub const TERMS: &[TermsQuestion] = &[
     TermsQuestion {
         key: "exit",
         topic: "Exit",
-        draft: "You can pause or stop sales and redemptions at any time. Vouchers still outstanding stay owed, so a stopped mine still delivers them when their holders redeem.",
+        draft: "You can pause or stop sales and redemptions at any time. When you leave, your outstanding vouchers are mined out right away into a set ecash pool such as Hashpool, and their holders claim the pool's ecash pro rata.",
         question: "Would you be on board with that?",
         options: &[
             ("ok", "Yes"),
-            ("window", "I'd want a fixed window for redeeming after I stop"),
+            ("deliver", "I'd rather keep delivering them as holders redeem"),
             ("handoff", "I'd want to hand my outstanding vouchers to another mine"),
         ],
     },
