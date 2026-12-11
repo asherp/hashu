@@ -204,22 +204,22 @@ pub const TERMS: &[TermsQuestion] = &[
     TermsQuestion {
         key: "expiry",
         topic: "Expiry",
-        draft: "Vouchers are dated to a difficulty epoch (about two weeks). Ones nobody redeemed by the epoch's end are mined into an ecash pool such as Hashpool, and their holders claim the pool's ecash pro rata.",
+        draft: "Vouchers never expire: your mine owes the hashes until they are redeemed, however long that takes.",
         question: "Would you be on board with that?",
         options: &[
             ("ok", "Yes"),
-            ("rollover", "I'd rather they roll over to the next epoch 1:1"),
-            ("never", "I'd rather vouchers never expire"),
+            ("pool", "I'd rather unredeemed vouchers be mined into an ecash pool such as Hashpool after their epoch"),
+            ("limit", "I'd rather they expire after a fixed time"),
         ],
     },
     TermsQuestion {
         key: "exit",
         topic: "Exit",
-        draft: "You can pause or stop sales and redemptions at any time. Vouchers still outstanding are covered by mining them out after their epoch ends.",
+        draft: "You can pause or stop sales and redemptions at any time. Vouchers still outstanding stay owed, so a stopped mine still delivers them when their holders redeem.",
         question: "Would you be on board with that?",
         options: &[
             ("ok", "Yes"),
-            ("notice", "I'd rather give a fixed notice period"),
+            ("window", "I'd want a fixed window for redeeming after I stop"),
             ("handoff", "I'd want to hand my outstanding vouchers to another mine"),
         ],
     },
