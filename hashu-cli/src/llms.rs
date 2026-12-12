@@ -131,6 +131,7 @@ mod tests {
         assert!(t.contains("Mine URL for Cashu wallets: https://mint.example.com (unit `tih`)"));
         assert!(t.contains("[Checkout](https://example.org/checkout/)"));
         assert!(t.contains("(https://example.org/v1/hashu/hashprice)"));
+        assert!(t.contains("(https://example.org/v1/hashu/efficiency)"));
         assert!(!t.contains("{{"), "placeholder left: {t}");
         assert!(!t.contains("hashu.io"));
     }

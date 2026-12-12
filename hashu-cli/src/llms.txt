@@ -33,6 +33,7 @@ Standard Cashu NUT endpoints, so any Cashu wallet that handles a custom unit can
 
 - [Checkout info]({{ORIGIN}}/checkout/api/info): price, payment methods, limits, whether sales are open
 - [Hash price]({{ORIGIN}}/v1/hashu/hashprice): what the mine sells hashes for, per epoch it sells
+- [Efficiency]({{ORIGIN}}/v1/hashu/efficiency): the mine's J/TH and watts now, as the operator states them per rig (null unless every rig has one); unredeemed hashes are energy at this rate. A redemption's `delivered_efficiency` gives J/TH and kWh of the work its rigs mined
 - `POST /checkout/api/redeem-request`: for wallets without the `hashrate` melt. Send `{pool_url, worker_name, amount_tih, outputs?, stop_hash?}`, get a NUT-18 payment request (`creqA…`); paying it from any Cashu wallet opens the redemption
 - `POST /api/redeem` `{pool_url, worker_name, amount_tih?}`: the same redemption paid over HTTP 402 (NUT-24) with a `cashuB` token in the `X-Cashu` header
 - `GET /checkout/api/redemption/{id}`: a redemption's progress and delivered work; `/shares` and `/shares/rejected` list the shares mined for it, `/shares/ws` streams them as they happen
