@@ -398,6 +398,8 @@ async fn small_routes_answer() {
     let (code, info) = shop.get("/checkout/api/info").await;
     assert_eq!(code, StatusCode::OK);
     assert!(info.is_object(), "{info}");
+    // The mine's Stratum intake stays between it and its suppliers.
+    assert!(info.get("stratum").is_none(), "{info}");
 
     // A token that isn't one.
     let (code, _) = shop

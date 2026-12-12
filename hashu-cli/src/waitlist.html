@@ -139,7 +139,7 @@ button.btn[disabled] { opacity: 0.6; cursor: wait; }
   <header class="hero">
     <p class="kicker">For miners · waitlist</p>
     <h1>Want a <span>hosted mine</span>?</h1>
-    <p>Sell your hashrate as Chaumian hash vouchers from a mine of your own, without running a server. Point your rigs at one Stratum endpoint<span id="stratum-at" hidden> (<b class="mono" id="stratum-url"></b>)</span> and get a mine at <b class="mono" id="example-host">yourname.{{SUPPLIER_DOMAIN}}</b>. Hosted mines aren't open yet: leave one way to reach you and you'll hear when they are.</p>
+    <p>Sell your hashrate as Chaumian hash vouchers from a mine of your own, without running a server. Point your rigs at one Stratum endpoint, given to you when you sign up, and get a mine at <b class="mono" id="example-host">yourname.{{SUPPLIER_DOMAIN}}</b>. Hosted mines aren't open yet: leave one way to reach you and you'll hear when they are.</p>
   </header>
 
   <section>
@@ -222,19 +222,9 @@ button.btn[disabled] { opacity: 0.6; cursor: wait; }
   </footer>
 </div>
 <script>
-// Show the Stratum address rigs will use (HASHU_STRATUM_URL). The
+// The Stratum address rigs use (HASHU_STRATUM_URL) is not shown here: it
+// stays between the mine and its suppliers, given at sign-up. The
 // supplier domain in the name field is filled in by the server.
-let stratumUrl = '';
-fetch('/checkout/api/info', { cache: 'no-store' })
-  .then((r) => (r.ok ? r.json() : null))
-  .then((i) => {
-    if (i && i.stratum && i.stratum.url) {
-      stratumUrl = i.stratum.url;
-      document.getElementById('stratum-url').textContent = stratumUrl;
-      document.getElementById('stratum-at').hidden = false;
-    }
-  })
-  .catch(() => {});
 
 const form = document.getElementById('join');
 // TiH for sale = TH/s × hours × 3,274.18 TiH per TH-hour (TiH = 2^40 hashes);
@@ -311,8 +301,7 @@ form.addEventListener('submit', async (ev) => {
     const r = await fetch('/waitlist/api', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
     const j = await r.json().catch(() => ({}));
     if (r.ok) {
-      const point = stratumUrl ? ` When yours opens, your rigs point at ${stratumUrl}.` : '';
-      say((j.already ? "You're already on the list. Thanks!" : "You're on the list. We'll be in touch when hosted mines open.") + point, true);
+      say(j.already ? "You're already on the list. Thanks!" : "You're on the list. We'll be in touch when hosted mines open.", true);
       form.reset();
       other.hidden = true;
       for (const box of form.querySelectorAll('.q-other')) box.hidden = true;
