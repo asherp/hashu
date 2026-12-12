@@ -68,6 +68,8 @@ struct Api {
     /// The mine's ehash store and its wallets at other mints.
     ehash: Arc<hashu_cli::ehash_swap::EhashInbox>,
     wallets: Arc<hashu_cli::sat_mints::SatInbox>,
+    /// The checkout's state, to give it a proxy router.
+    checkout: Arc<CheckoutState>,
 }
 
 impl Api {
@@ -285,7 +287,7 @@ async fn start_full(
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64,
-        checkout,
+        checkout: checkout.clone(),
         waitlist: None,
         mrr,
         nicehash: Arc::new(NiceHashSettings::load(mrr_base.into(), None, None).unwrap()),
@@ -310,6 +312,7 @@ async fn start_full(
         token: None,
         ehash,
         wallets,
+        checkout,
     }
 }
 
@@ -766,6 +769,7 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
             "heat_j_per_th": -1.0,
             "fixed_msat_per_pih": -3.0,
             "price_source": "astrology",
+            "rig_j_per_th": { "ok.rig": 18.0, "typo.rig": 0.0 },
         })
         .to_string(),
     )
@@ -773,12 +777,115 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
     let api = start(false, Some(&path)).await;
     assert!(api.controls.issuance_paused());
     assert_eq!(api.controls.fixed_msat_per_pih(), None);
+    // A saved efficiency out of range is dropped; the rest stays.
+    assert_eq!(api.controls.rig_efficiency.get("ok.rig"), Some(18.0));
+    assert_eq!(api.controls.rig_efficiency.get("typo.rig"), None);
 
     // Unreadable or unparsable settings are an error at startup.
     let controls = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
     std::fs::write(&path, "not json").unwrap();
     assert!(controls.persist_to(path.clone()).is_err());
     assert!(controls.persist_to(tmp.path().to_path_buf()).is_err());
+}
+
+/// Rig efficiency: stated per worker, checked, cleared with null, saved
+/// with the settings; with none stated the mine reports none.
+#[tokio::test]
+async fn rig_efficiency_is_stated_per_worker_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+
+    let (code, v) = api.get("/api/rig-efficiency").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["rigs"], json!([]));
+    assert!(v["current"]["j_per_th"].is_null());
+    assert_eq!(v["current"]["basis"], "operator_stated");
+
+    let (code, v) = api
+        .post(
+            "/api/rig-efficiency",
+            json!({ "set": { "hashu.bitaxe": 17.5, "hashu.s19": 29.5 } }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["rigs"].as_array().unwrap().len(), 2);
+    assert_eq!(v["rigs"][0]["worker"], "hashu.bitaxe");
+    assert_eq!(v["rigs"][0]["j_per_th"], 17.5);
+    assert!(v["rigs"][0]["hashrate_hs"].is_null());
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["rig_j_per_th"]["hashu.s19"], 29.5);
+
+    // Bad input changes nothing.
+    for body in [
+        json!({ "set": { "hashu.bitaxe": 0 } }),
+        json!({ "set": { "hashu.bitaxe": "fast" } }),
+        json!({ "set": { "": 20 } }),
+        json!({ "hashu.bitaxe": 20 }),
+    ] {
+        let (code, v) = api.post("/api/rig-efficiency", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+    }
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/rig-efficiency")
+            .header("content-type", "application/json")
+            .body("{"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(api.controls.rig_efficiency.get("hashu.bitaxe"), Some(17.5));
+
+    // Rigs the proxy has seen get a row too, stated or not.
+    let proxy = Arc::new(
+        hashu_proxy::router::Router::new("pool:3333", api.ledger.clone())
+            .with_efficiency(api.controls.rig_efficiency.clone()),
+    );
+    let _ = api.checkout.router.set(proxy.clone());
+    let conn = proxy.assign_with(
+        hashu_proxy::credit::ConnectionId::next(),
+        Some(&json!(["hashu.new", "x"])),
+    );
+    proxy.observe_share(conn.conn, 1.0, None);
+    let (_, v) = api.get("/api/rig-efficiency").await;
+    let workers: Vec<_> = v["rigs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["worker"].as_str().unwrap().to_string(),
+                r["j_per_th"].as_f64(),
+            )
+        })
+        .collect();
+    assert!(workers.contains(&("hashu.new".into(), None)), "{workers:?}");
+    // Not measured long enough for a rate: still no mine efficiency.
+    assert!(v["current"]["j_per_th"].is_null());
+
+    // Null stops stating one; a restart reads the rest back.
+    let (code, v) = api
+        .post(
+            "/api/rig-efficiency",
+            json!({ "set": { "hashu.s19": null } }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(!v["rigs"].to_string().contains("hashu.s19"), "{v}");
+    let restarted = MintControls::new(0);
+    restarted.persist_to(path.clone()).unwrap();
+    assert_eq!(restarted.rig_efficiency.get("hashu.bitaxe"), Some(17.5));
+    assert_eq!(restarted.rig_efficiency.get("hashu.s19"), None);
+
+    // Nothing stated: the key leaves the file.
+    let (code, _) = api
+        .post(
+            "/api/rig-efficiency",
+            json!({ "set": { "hashu.bitaxe": null } }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.get("rig_j_per_th").is_none());
 }
 
 /// Keys MRR accepts replace the running ones; a filter change then keeps

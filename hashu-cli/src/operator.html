@@ -489,6 +489,25 @@ td.num, th.num { text-align: right; }
       <p class="note">Miners turn almost all their power into heat, so heat ≈ work × J/TH; 1 TiH is 2<sup>40</sup> hashes ≈ 1.1 TH, so 1 TiH at <i>E</i> J/TH is about <i>E</i> × 1.1 J, and an hour of 1 TH/s (≈ 3,274 TiH) is <i>E</i> ÷ 1000 kWh. J/TH comes from each rental's rig name: a model (S21+, S21XP Hydro, S19j Pro…), else a make (Whatsminer, Antminer/ANT, Avalon) at a typical current machine, else the default above; weighted by TH/s.</p>
     </section>
 
+    <section class="card" aria-labelledby="h-eff" id="eff-card">
+      <div class="card-head">
+        <h2 id="h-eff">Rig efficiency</h2>
+        <span class="pill rail" id="eff-pill">not stated</span>
+      </div>
+      <dl class="kv" id="eff"></dl>
+      <div class="scroll"><table>
+        <thead><tr><th>Worker</th><th>Hashrate</th><th>J/TH</th></tr></thead>
+        <tbody id="eff-rigs"></tbody>
+      </table></div>
+      <div class="row" style="margin-top:8px">
+        <input type="text" id="eff-add-worker" placeholder="Other worker name" aria-label="Worker name" spellcheck="false" autocomplete="off" style="flex:1;min-width:0">
+        <input type="number" id="eff-add-j" step="0.1" min="0.1" max="1000" placeholder="J/TH" aria-label="J/TH">
+        <button class="act" id="btn-eff-add" type="button">Add</button>
+        <button class="act primary" id="btn-eff" type="button">Save</button>
+      </div>
+      <p class="note" id="eff-note">The mine measures hashrate, not power. State each rig's efficiency and the mine publishes its own (at <span class="mono">/v1/hashu/efficiency</span>, weighted by hashrate) so wallets can show hashes as energy and hashrate as watts. A blank rig has no efficiency: nothing is assumed, and the mine reports none until every rig filling its orders has one. Delivered work keeps the efficiency of the rigs that mined it, as stated when each share came in.</p>
+    </section>
+
     <section class="card" aria-labelledby="h-test">
       <h2 id="h-test">Test redemption</h2>
       <p class="note">Issue TiH without a payment to rehearse a redemption. They are real vouchers: they count as owed until redeemed.</p>
@@ -1725,6 +1744,63 @@ $('ehash-pools').addEventListener('click', (ev) => {
 })
 pollEhash()
 setInterval(pollEhash, 60000)
+
+// ---- rig efficiency (operator-stated J/TH per worker) -----------------
+const effState = { data: null, busy: false, dirty: false }
+const fmtJ = (j) => j == null ? '—' : `${Number(j.toPrecision(4))} J/TH`
+const fmtW = (w) => w == null ? '—' : w >= 1000 ? `${(w / 1000).toFixed(2)} kW` : `${w.toFixed(0)} W`
+function renderEff () {
+  const d = effState.data
+  if (!d) return
+  const c = d.current || {}
+  $('eff-pill').textContent = c.j_per_th != null ? 'stated' : c.rigs_stated > 0 ? 'incomplete' : 'not stated'
+  $('eff').innerHTML = kv([
+    ['Mine efficiency now', c.j_per_th != null ? fmtJ(c.j_per_th) : c.rigs ? `— (${c.rigs_stated} of ${c.rigs} rigs stated)` : '— (no rig measured)'],
+    ['Power now', fmtW(c.watts)],
+  ])
+  // Don't overwrite what the operator is typing.
+  if (effState.dirty || $('eff-rigs').contains(document.activeElement)) return
+  $('eff-rigs').innerHTML = (d.rigs || []).map((r) =>
+    `<tr><td class="mono" style="word-break:break-all">${esc(r.worker)}</td><td style="white-space:nowrap">${r.hashrate_hs == null ? '—' : fmtRate(r.hashrate_hs)}</td>` +
+    `<td><input type="number" step="0.1" min="${d.j_per_th_min}" max="${d.j_per_th_max}" data-eff-worker="${esc(r.worker)}" value="${r.j_per_th ?? ''}" placeholder="none" aria-label="J/TH for ${esc(r.worker)}"></td></tr>`
+  ).join('') || '<tr><td colspan="3" class="note">No rigs seen yet. Add a worker by name below.</td></tr>'
+}
+async function pollEff () {
+  try { effState.data = await api('api/rig-efficiency'); renderEff() } catch (e) { /* the next poll retries */ }
+}
+async function effPost (set, btn) {
+  if (effState.busy) return
+  effState.busy = true
+  if (btn) btn.disabled = true
+  try {
+    effState.data = await postJson('api/rig-efficiency', { set })
+    effState.dirty = false
+    alertMsg('')
+    return true
+  } catch (e) { alertMsg(e.message); return false } finally { effState.busy = false; if (btn) btn.disabled = false; renderEff() }
+}
+$('eff-rigs').addEventListener('input', () => { effState.dirty = true })
+$('btn-eff').addEventListener('click', (ev) => {
+  const stated = {}
+  for (const r of (effState.data && effState.data.rigs) || []) stated[r.worker] = r.j_per_th
+  const set = {}
+  for (const i of document.querySelectorAll('input[data-eff-worker]')) {
+    const w = i.dataset.effWorker, v = i.value.trim()
+    const j = v === '' ? null : Number(v)
+    if (j !== null && !Number.isFinite(j)) return alertMsg(`J/TH for ${w} must be a number`)
+    if (j !== (stated[w] ?? null)) set[w] = j
+  }
+  if (!Object.keys(set).length) { effState.dirty = false; return renderEff() }
+  effPost(set, ev.target)
+})
+$('btn-eff-add').addEventListener('click', (ev) => {
+  const w = $('eff-add-worker').value.trim(), j = Number($('eff-add-j').value)
+  if (!w) return alertMsg('Enter the worker name the rig authorizes with.')
+  if (!$('eff-add-j').value || !Number.isFinite(j)) return alertMsg('Enter its efficiency in J/TH.')
+  effPost({ [w]: j }, ev.target).then((ok) => { if (ok) { $('eff-add-worker').value = ''; $('eff-add-j').value = '' } })
+})
+pollEff()
+setInterval(pollEff, 10000)
 
 // ---- direct messages (NIP-17) ------------------------------------------
 const inbox = { data: null, peer: null, draftNpub: '' }
