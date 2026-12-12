@@ -1838,7 +1838,14 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .merge(crate::terms::router(terms_page.clone()))
         .merge(crate::reliability::router(reliability.clone(), ""))
         .merge(tip_routes.unwrap_or_default())
-        .merge(landing::router());
+        .merge(landing::router())
+        .merge(crate::llms::router(crate::llms::Info {
+            name: args.name.clone(),
+            description: args.description.clone(),
+            mint_url: args.mint_url.clone(),
+            terms: terms_page.is_some(),
+            epochs: epochs.is_some(),
+        }));
     if let Some(e) = &epochs {
         app = app
             .merge(crate::epochs::router(e.clone(), mint.clone()))

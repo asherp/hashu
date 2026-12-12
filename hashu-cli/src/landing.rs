@@ -29,7 +29,7 @@ fn render(headers: &HeaderMap) -> String {
 
 /// `https://host[:port]` for this request, or empty (relative URLs) when
 /// the Host is missing or holds anything but a plain host name and port.
-fn origin(headers: &HeaderMap) -> String {
+pub(crate) fn origin(headers: &HeaderMap) -> String {
     let get = |h| headers.get(h).and_then(|v| v.to_str().ok());
     let Some(host) = get(header::HOST.as_str()).filter(|h| valid_host(h)) else {
         return String::new();
