@@ -76,6 +76,16 @@ mod tests {
     }
 
     #[test]
+    fn power_card_shows_only_operator_stated_efficiency() {
+        let page = render(&HeaderMap::new());
+        // Hidden until the mine reports a stated efficiency; never a guess.
+        assert!(page.contains(r#"<div class="stat" id="s-power-card" hidden>"#));
+        assert!(page.contains("e.basis === 'operator_stated' && e.j_per_th > 0 && e.watts > 0"));
+        assert!(page.contains("stated by the operator"));
+        assert!(page.contains(r#"href="/v1/hashu/efficiency""#));
+    }
+
+    #[test]
     fn plain_http_and_ports_carry_over() {
         let h = headers(&[("host", "127.0.0.1:8085"), ("x-forwarded-proto", "http")]);
         assert_eq!(origin(&h), "http://127.0.0.1:8085");
