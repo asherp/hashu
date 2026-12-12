@@ -81,7 +81,6 @@ mod tests {
         // Hidden until the mine reports a stated efficiency; never a guess.
         assert!(page.contains(r#"<div class="stat" id="s-power-card" hidden>"#));
         assert!(page.contains("e.basis === 'operator_stated' && e.j_per_th > 0 && e.watts > 0"));
-        assert!(page.contains("stated by the operator"));
         assert!(page.contains(r#"href="/v1/hashu/efficiency""#));
     }
 

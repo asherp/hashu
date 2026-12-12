@@ -297,8 +297,8 @@ function showPower(i) {
   if (!ok) return;
   const w = fmtWatts(e.watts);
   const eff = `${fmt(e.j_per_th, 1)} J/TH` + (e.j_per_tih > 0 ? `</div><div class="sub">${fmt(e.j_per_tih, 1)} J/TiH` : '');
-  $('s-power').innerHTML = `${w.v} <small>${w.u}</small><div class="sub">${eff}</div><div class="sub">stated by the operator</div>`;
-  $('s-power').title = `${fmt(e.watts, 1)} W at ${fmt(e.j_per_th, 2)} J/TH, from the efficiency the operator states for each rig (not measured by the mine)`;
+  $('s-power').innerHTML = `${w.v} <small>${w.u}</small><div class="sub">${eff}</div>`;
+  $('s-power').title = `${fmt(e.watts, 1)} W at ${fmt(e.j_per_th, 2)} J/TH`;
 }
 
 async function load() {
