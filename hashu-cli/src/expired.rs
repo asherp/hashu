@@ -392,6 +392,12 @@ pub fn sealed_unclaimed_tih() -> u64 {
     operator().map(|p| p.pots.unclaimed_tih()).unwrap_or(0)
 }
 
+/// Whether the vouchers from `ids` include sealed ones and every sealed
+/// one is from a short pot whose ehash ran out: they convert 1:1.
+pub fn rolling_forward<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
+    operator().is_some_and(|p| p.pots.all_rolling(ids))
+}
+
 /// Why spending vouchers from `ids` is refused, if one is sealed.
 pub fn sealed_refusal<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<(u64, String)> {
     let p = operator()?;
@@ -450,7 +456,18 @@ impl ExpiredPool {
 
     /// Why spending vouchers from `ids` is refused, if one is sealed.
     pub fn refusal<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Option<(u64, String)> {
-        let epoch = ids.into_iter().find_map(|id| self.sealed_epoch(id))?;
+        let (id, epoch) = ids
+            .into_iter()
+            .find_map(|id| self.sealed_epoch(id).map(|e| (id, e)))?;
+        if self.pots.get(id).is_some_and(|p| p.rolling()) {
+            return Some((
+                epoch,
+                format!(
+                    "epoch {epoch} has ended and the ehash mined for it is used up: \
+                     convert its vouchers 1:1 into the current epoch (method epoch)."
+                ),
+            ));
+        }
         Some((
             epoch,
             format!(
@@ -580,10 +597,24 @@ impl ExpiredPool {
                     self.pots.open_epoch(&id, epoch, unspent);
                     tracing::info!(epoch, keyset = %id, unspent_tih = unspent, "epoch ended: sealed, mining its unspent TiH into the designated pool");
                 }
-                Some(p) => self
-                    .pots
-                    .set_owed(&id, unspent + p.claimed_tih)
-                    .map_err(anyhow::Error::msg)?,
+                Some(p) => {
+                    // A short pot whose ehash ran out: what left holders'
+                    // hands since was converted forward 1:1.
+                    let rolled = self
+                        .pots
+                        .count_rolled(&id, unspent)
+                        .map_err(anyhow::Error::msg)?;
+                    if rolled > p.rolled_tih {
+                        tracing::info!(
+                            epoch,
+                            rolled_tih = rolled,
+                            "expired vouchers rolled forward 1:1 after the pot's ehash ran out"
+                        );
+                    }
+                    self.pots
+                        .set_owed(&id, unspent + p.claimed_tih + rolled)
+                        .map_err(anyhow::Error::msg)?
+                }
             }
         }
 
@@ -674,13 +705,14 @@ impl ExpiredPool {
         // Mined and collected: settle once the pool's pay covers what is
         // owed. Work it didn't pay for (a new key's entry fee, rejected
         // shares) is mined again first, into the same key.
-        let earned = match self.earned_tih(&pot).await {
-            Ok(e) => e,
+        let rates = match self.rates(&pot).await {
+            Ok(r) => r,
             Err(e) => {
                 tracing::warn!(epoch = pot.epoch, error = %e, "designated pool: reading its share scale failed; settling waits");
                 return Ok(());
             }
         };
+        let earned = rates.as_ref().and_then(|r| earned_value(&pot, r));
         match coverage(pot.owed_tih, pot.topup_tih, earned) {
             Coverage::TopUp(short) => {
                 let rid = self.open_tranche(ledger, &id, &pot, short)?;
@@ -691,7 +723,11 @@ impl ExpiredPool {
                 return Ok(());
             }
             Coverage::GiveUp(short) => {
-                tracing::warn!(epoch = pot.epoch, short_tih = short, topup_tih = pot.topup_tih, "the pool still pays less than the epoch's owed work after top-ups; settling short");
+                tracing::warn!(epoch = pot.epoch, short_tih = short, topup_tih = pot.topup_tih, "the pool still pays less than the epoch's owed work after top-ups; settling short: claims get full value until the ehash runs out, then the rest converts 1:1");
+                self.pots
+                    .settle_short(&id, rates.unwrap_or_default())
+                    .map_err(anyhow::Error::msg)?;
+                return Ok(());
             }
             Coverage::Unknown => {
                 tracing::warn!(epoch = pot.epoch, "the pool's pay can't be counted as work (no ehash, or no share scale); settling on the work sent");
@@ -736,14 +772,16 @@ impl ExpiredPool {
         Ok(rid)
     }
 
-    /// The TiH `pot`'s pay stands for at each pool's share scale, and the
-    /// TiH in its largest ehash. `None` when it pays nothing yet or a unit
-    /// has no share scale at its pool.
-    async fn earned_tih(&self, pot: &Pot) -> Result<Option<(u64, u64)>, String> {
+    /// TiH per ehash of each unit `pot` was paid in, at its pool's share
+    /// scale. `None` when a unit has no share scale there.
+    async fn rates(
+        &self,
+        pot: &Pot,
+    ) -> Result<Option<std::collections::BTreeMap<String, u64>>, String> {
         let mut scales: std::collections::BTreeMap<String, Vec<hashpool::Epoch>> =
             std::collections::BTreeMap::new();
-        let (mut sum, mut per) = (0u64, 0u64);
-        for (unit, n) in &pot.earned {
+        let mut out = std::collections::BTreeMap::new();
+        for unit in pot.earned.keys() {
             let mint = self.unit_mint(pot, unit);
             if !scales.contains_key(&mint) {
                 let epochs = self.client_at(&mint).epochs().await?;
@@ -754,10 +792,9 @@ impl ExpiredPool {
                 .find(|e| e.unit == *unit)
                 .and_then(|e| hashpool::tih_per_ehash(e.share_scale));
             let Some(rate) = rate else { return Ok(None) };
-            sum = sum.saturating_add(rate.saturating_mul(*n));
-            per = per.max(rate);
+            out.insert(unit.clone(), rate);
         }
-        Ok((per > 0).then_some((sum, per)))
+        Ok(Some(out))
     }
 
     /// The pool mint a tranche's hashrate goes to now: the pool at index
@@ -883,6 +920,18 @@ impl ExpiredPool {
     }
 }
 
+/// The TiH `pot`'s pay stands for at `rates`, and the TiH in its largest
+/// ehash. `None` when it was paid nothing.
+fn earned_value(pot: &Pot, rates: &std::collections::BTreeMap<String, u64>) -> Option<(u64, u64)> {
+    let (mut sum, mut per) = (0u64, 0u64);
+    for (unit, n) in &pot.earned {
+        let rate = *rates.get(unit)?;
+        sum = sum.saturating_add(rate.saturating_mul(*n));
+        per = per.max(rate);
+    }
+    (per > 0).then_some((sum, per))
+}
+
 fn pot_json(p: &Pot) -> Value {
     json!({
         "epoch": p.epoch,
@@ -890,6 +939,10 @@ fn pot_json(p: &Pot) -> Value {
         "claimed_tih": p.claimed_tih,
         "mining_tih": p.opened_tih,
         "topup_tih": p.topup_tih,
+        "short": p.short,
+        "claimable_tih": p.claimable_tih(),
+        "rolling": p.rolling(),
+        "rolled_tih": p.rolled_tih,
         "earned": p.earned,
         "mined": p.mined_ms.is_some(),
         "settled": p.settled,

@@ -679,6 +679,9 @@ async fn claim_inputs_ok(mint: &Mint, v: &Value) -> Result<(), String> {
 /// pay (#228): the one way to spend a sealed epoch's vouchers.
 pub const CLAIM_PATH: &str = "/v1/melt/expired";
 
+/// Where a conversion between epochs is paid.
+pub const CONVERT_PATH: &str = "/v1/melt/epoch";
+
 /// Why inputs from keysets `ids` can't be spent yet, if any of them is
 /// dated to an epoch that hasn't started: the earliest such epoch and the
 /// message for the wallet.
@@ -926,7 +929,11 @@ pub async fn guard(
                             .into_response(),
                     );
                 }
-            } else {
+            } else if !(parts.uri.path() == CONVERT_PATH
+                && crate::expired::rolling_forward(ids.iter().copied()))
+            {
+                // A short pot whose ehash ran out rolls its vouchers forward
+                // 1:1: only a conversion spends them then.
                 if let Some((epoch, detail)) = crate::expired::sealed_refusal(ids.iter().copied()) {
                     tracing::debug!(epoch, path = %parts.uri.path(), "refused sealed-epoch inputs");
                     return with_cors(

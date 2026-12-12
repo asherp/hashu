@@ -252,6 +252,10 @@ async fn buy(wallet: &Wallet, tih: u64) -> cdk::nuts::Proofs {
     panic!("mint quote never paid")
 }
 
+/// Tests that make their pool the mine's operator pool (a global) run one
+/// at a time.
+static OPERATOR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const UNIT: &str = "hash_02abc_1883908330235373";
 const POOL_PUB: &str = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -463,6 +467,7 @@ async fn expired_vouchers_are_mined_into_the_designated_pool() {
     let mut p = hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap();
     p.settle_after = Duration::ZERO;
     let p = Arc::new(p);
+    let _one = OPERATOR_LOCK.lock().await;
     hashu_cli::expired::set_operator(p.clone());
     let h = harness(p.clone()).await;
     h.sync().await;
@@ -984,4 +989,144 @@ async fn a_pot_settles_only_once_the_pools_pay_covers_what_is_owed() {
     let pot = q.pots.get(&k10).unwrap();
     assert!(pot.settled && pot.covered);
     drop(a);
+}
+
+/// A pot the pool never pays in full settles short: claims get full value
+/// (TiH ÷ TiH per ehash) until its ehash runs out, then the epoch's other
+/// vouchers convert 1:1 into the current epoch and are counted as rolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_pot_pays_full_value_then_rolls_forward() {
+    let pool = Pool::new();
+    let server = pool_server(pool.clone()).await;
+    let cfg = hashu_cli::expired::config(
+        Some(&server.uri()),
+        Some("stratum+tcp://pool.example:3333"),
+        "hashu",
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap();
+    p.settle_after = Duration::ZERO;
+    let p = Arc::new(p);
+    let _one = OPERATOR_LOCK.lock().await;
+    hashu_cli::expired::set_operator(p.clone());
+    let h = harness(p.clone()).await;
+    h.sync().await;
+    let k10 = h.active().to_string();
+    let router = Router::new("default:3333", h.ledger.clone());
+    let a = h.wallet().await;
+    let b = h.wallet().await;
+    let a_claim = buy(&a, 2048).await;
+    buy(&a, 1024).await;
+    let b_held = buy(&b, 1024).await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+
+    // Epoch 11: 4,096 TiH mined, the pool pays 64 ehash (2,048 TiH); the
+    // 2,048 TiH top-up earns nothing: top-ups are spent, settled short.
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let r1 = p.pots.get(&k10).unwrap().tranches[0].parse().unwrap();
+    h.ledger.credit_share(&r1, 4096.0 * 256.0).unwrap();
+    pool.pays("q1", 64);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10).unwrap();
+    assert_eq!(pot.topup_tih, 2048);
+    let r2 = pot.tranches[1].parse().unwrap();
+    h.ledger.credit_share(&r2, 2048.0 * 256.0).unwrap();
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10).unwrap();
+    assert!(pot.settled && pot.short, "{pot:?}");
+    assert_eq!(pot.tih_per[UNIT], 32);
+    assert_eq!(pot.claimable_tih(), 2048);
+    assert!(!pot.rolling());
+    // Full value: 1,024 TiH is 32 ehash, not a quarter of 64.
+    assert_eq!(pot.share_of(1024)[UNIT], 32);
+    assert!(hashu_mint::expired_pot::check_claim(&pot, 3072).is_err());
+    let summary = p.summary();
+    assert_eq!(summary["sealed"][&k10]["claimable_tih"], 2048);
+    assert_eq!(summary["sealed"][&k10]["short"], true);
+
+    // Still ehash left: the vouchers don't convert yet.
+    let conv = |amount: u64| json!({"epoch": "auto", "amount_tih": amount}).to_string();
+    let q = b
+        .melt_quote(PaymentMethod::Custom(EPOCH.into()), conv(1024), None, None)
+        .await
+        .unwrap();
+    let r = h
+        .http
+        .post(format!("{}/v1/melt/epoch", h.url))
+        .json(&json!({"quote": q.id.to_string(), "inputs": b_held}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+
+    // Holder a claims 2,048 TiH: all 64 ehash. The ehash is used up.
+    let claim = json!({"epoch": 10, "amount_tih": 2048, "nonce": "a"}).to_string();
+    let q = a
+        .melt_quote(PaymentMethod::Custom("expired".into()), claim, None, None)
+        .await
+        .unwrap();
+    let r = h
+        .http
+        .post(format!("{}/v1/melt/expired", h.url))
+        .json(&json!({"quote": q.id.to_string(), "inputs": a_claim}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let pot = p.pots.get(&k10).unwrap();
+    assert!(pot.rolling());
+    assert_eq!(pot.unclaimed_tih(), 2048);
+    assert!(hashu_mint::expired_pot::check_claim(&pot, 1024)
+        .unwrap_err()
+        .contains("convert"));
+    // A swap is still refused, and says to convert.
+    let r = h
+        .http
+        .post(format!("{}/v1/swap", h.url))
+        .json(&json!({"inputs": b_held, "outputs": []}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = r.json().await.unwrap();
+    assert!(
+        body["detail"].as_str().unwrap().contains("convert"),
+        "{body}"
+    );
+
+    // Holder b converts its 1,024 TiH 1:1; the next pass counts it rolled.
+    let q = b
+        .melt_quote(PaymentMethod::Custom(EPOCH.into()), conv(1024), None, None)
+        .await
+        .unwrap();
+    let r = h
+        .http
+        .post(format!("{}/v1/melt/epoch", h.url))
+        .json(&json!({"quote": q.id.to_string(), "inputs": b_held}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10).unwrap();
+    assert_eq!((pot.rolled_tih, pot.owed_tih), (1024, 4096));
+    assert_eq!(pot.unclaimed_tih(), 1024, "a's other 1,024 TiH");
+    assert!(pot.settled);
 }
