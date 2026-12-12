@@ -160,6 +160,27 @@ inbound Stratum connections it is authorized to direct.
   is updated whenever (a) a share is accepted or (b) the hashprice
   oracle posts a new tick — whichever is finer.
 
+#### 4.3.1 Stated rig efficiency
+
+The proxy measures work, never power. The operator may state each rig's
+efficiency (J/TH, TH = 10^12 hashes) per worker name in the operator GUI
+(`/api/rig-efficiency`, saved in `operator-settings.json`); a rig left out
+has none and nothing is assumed for it (`hashu_proxy::efficiency`).
+
+- **Now** (`GET /v1/hashu/efficiency`, also `efficiency` in
+  `/checkout/api/info`): hashrate-weighted J/TH of the rigs filling the
+  mine's orders, and the watts they draw. Null unless every measured rig
+  has a stated value. Unredeemed vouchers are not mined yet, so this is
+  the energy they would take at today's rigs.
+- **Delivered** (`delivered_efficiency` in a redemption's progress): each
+  credited share counts at its rig's stated J/TH when it was credited, so
+  the work at the pool keeps the efficiency of the rigs that mined it.
+  Null if any share came from a rig with none. Journaled in
+  `rig-efficiency.jsonl`.
+
+Both are labelled `basis: "operator_stated"`: the operator's word, not a
+measurement.
+
 ### 4.4 Hashprice oracle adapter
 
 - **Default v0: self-derived from Bitcoin chain data via the Blockstream

@@ -1196,6 +1196,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     }
     // Settings changed in the operator GUI survive a restart.
     controls.persist_to(args.data_dir.join("operator-settings.json"))?;
+    // Energy delivered per redemption, from stated rig efficiencies.
+    let eff_path = args.data_dir.join("rig-efficiency.jsonl");
+    controls
+        .rig_efficiency
+        .persist_to(&eff_path)
+        .with_context(|| format!("open {}", eff_path.display()))?;
     if controls.price_mode() == operator::PriceMode::Fixed
         && controls.fixed_msat_per_pih().is_none()
     {
@@ -1636,6 +1642,9 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             .with_private_pools(args.allow_private_pools)
             .with_home_pools(args.home.config()?)
             .with_suppliers(registry.clone())
+            // Energy behind each delivered share, from the operator's
+            // stated rig efficiencies.
+            .with_efficiency(controls.rig_efficiency.clone())
             // A redeemer's pool sees the rig as <account>.<mint host>.
             .with_mint_hosts(hashu_proxy::router::MintHosts {
                 operator: mint_host(&args),

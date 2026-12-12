@@ -490,6 +490,10 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
             "/v1/hashu/hashprice",
             get(hashprice).layer(from_fn(allow_any_origin)),
         )
+        .route(
+            "/v1/hashu/efficiency",
+            get(efficiency).layer(from_fn(allow_any_origin)),
+        )
         .route("/checkout/api/buy", post(buy))
         .route("/checkout/api/buy/{id}", get(buy_status))
         .route("/checkout/api/token", post(check_token))
@@ -732,6 +736,71 @@ fn method_of(name: &str) -> PaymentMethod {
     }
 }
 
+/// Joules in one kWh.
+const J_PER_KWH: f64 = 3.6e6;
+
+/// J/TiH at `j_per_th` (1 TiH = 2^40 hashes ≈ 1.0995 TH).
+fn j_per_tih(j_per_th: f64) -> f64 {
+    j_per_th * HASHES_PER_TIH as f64 / 1e12
+}
+
+/// `GET /v1/hashu/efficiency`: the mine's efficiency now, as its operator
+/// states it per rig (see [`hashu_proxy::efficiency`]). The mine measures
+/// hashrate, never power, so this is the operator's word, not a
+/// measurement. `j_per_th` is the hashrate-weighted J/TH of the rigs
+/// filling this mine's orders (TH = 10^12 hashes); it is null unless every
+/// one of them has a stated efficiency, and the mine assumes none.
+/// Vouchers not yet redeemed are not mined yet: this is the energy they
+/// would take at today's rigs (`j_per_tih` × TiH; `/ 3.6e6` for kWh).
+async fn efficiency(State(s): State<Arc<CheckoutState>>) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(efficiency_json(&s)),
+    )
+        .into_response()
+}
+
+pub(crate) fn efficiency_json(s: &CheckoutState) -> Value {
+    let rigs = s
+        .router
+        .get()
+        .map(|r| r.operator_rig_rates())
+        .unwrap_or_default();
+    let c = s.controls.rig_efficiency.current(&rigs);
+    json!({
+        // Who the figure comes from: the operator's statement per rig.
+        "basis": "operator_stated",
+        "j_per_th": c.j_per_th,
+        "j_per_tih": c.j_per_th.map(j_per_tih),
+        // Power the rigs draw now at that efficiency.
+        "watts": c.watts,
+        "hashrate_hs": c.hashrate_hs,
+        // Rigs with a measured rate, and how many have a stated J/TH.
+        "rigs": c.rigs,
+        "rigs_stated": c.rigs_stated,
+    })
+}
+
+/// Energy behind a redemption's delivered work: each share at the
+/// efficiency stated for the rig that mined it, when it was credited.
+/// Null unless every credited share came from a rig with one.
+fn delivered_efficiency_json(s: &CheckoutState, rid: &RedemptionId, filled_tih: f64) -> Value {
+    let Some(j) = s
+        .controls
+        .rig_efficiency
+        .delivered(rid)
+        .and_then(|d| d.j_per_th())
+    else {
+        return Value::Null;
+    };
+    json!({
+        "basis": "operator_stated",
+        "j_per_th": j,
+        "j_per_tih": j_per_tih(j),
+        "kwh": j_per_tih(j) * filled_tih / J_PER_KWH,
+    })
+}
+
 /// `GET /v1/hashu/hashprice`: the rate the mine sells hashes at, per epoch
 /// it sells. Each row is what a purchase of that epoch's hashes is billed
 /// now: future-epoch quotes go through the same pricer as current ones,
@@ -859,6 +928,10 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         // port}` (HASHU_STRATUM_URL); null when not known.
         "stratum": s.stratum,
         "hashes_per_tih": HASHES_PER_TIH as f64,
+        // The operator-stated efficiency of the rigs now (see
+        // GET /v1/hashu/efficiency); its j_per_th is null unless every rig
+        // has one.
+        "efficiency": efficiency_json(&s),
         "delivery": delivery_json(&s, &cap.live),
     }))
 }
@@ -2402,6 +2475,10 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
             "spent_tih": r.is_finished().then(|| r.spent_tih()),
             "change_tih": r.is_finished().then(|| r.change_tih()),
             "track": track,
+            // `{basis, j_per_th, j_per_tih, kwh}` of the work delivered so
+            // far, from the efficiency stated for each share's rig; null
+            // unless every share's rig had one.
+            "delivered_efficiency": delivered_efficiency_json(s, rid, filled),
             "now_ms": now_ms(),
     }))
 }
@@ -2905,6 +2982,67 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(s.share_streams.available_permits(), before + 1);
+        }
+
+        #[tokio::test]
+        async fn efficiency_is_null_until_every_rig_is_stated() {
+            use hashu_core::redemption::Redemption;
+            use hashu_proxy::credit::ConnectionId;
+            let s = start().await;
+            // No router yet: nothing measured, nothing stated.
+            let v = efficiency_json(&s);
+            assert_eq!(v["basis"], "operator_stated");
+            assert!(v["j_per_th"].is_null());
+            assert_eq!(v["rigs"], 0);
+            let r = efficiency(State(s.clone())).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let Json(info) = info(State(s.clone())).await;
+            assert!(info["efficiency"]["j_per_th"].is_null());
+
+            let router = Arc::new(
+                hashu_proxy::router::Router::new("pool:3333", s.ledger.clone())
+                    .with_efficiency(s.controls.rig_efficiency.clone()),
+            );
+            let _ = s.router.set(router.clone());
+            let rid = RedemptionId::from_bytes([4; 16]);
+            s.ledger
+                .open(Redemption::new(
+                    rid,
+                    8,
+                    "stratum+tcp://p:3333".into(),
+                    "w".into(),
+                ))
+                .unwrap();
+            // A redemption with no share yet, and a share from a rig with
+            // no stated efficiency: null, never a guess.
+            assert!(redemption_json(&s, &rid).unwrap()["delivered_efficiency"].is_null());
+            let a = router.assign_with(ConnectionId::next(), Some(&json!(["hashu.bitaxe", "x"])));
+            router.observe_share(a.conn, 1.0, Some(rid));
+            assert!(redemption_json(&s, &rid).unwrap()["delivered_efficiency"].is_null());
+
+            // Stated from then on, on a fresh redemption.
+            s.controls
+                .set_rig_efficiency(&[("hashu.bitaxe".into(), Some(20.0))])
+                .unwrap();
+            let rid2 = RedemptionId::from_bytes([5; 16]);
+            s.ledger
+                .open(Redemption::new(
+                    rid2,
+                    8,
+                    "stratum+tcp://p:3333".into(),
+                    "w".into(),
+                ))
+                .unwrap();
+            router.observe_share(a.conn, 1024.0, Some(rid2));
+            s.ledger.credit_share(&rid2, 1024.0).unwrap();
+            let d = redemption_json(&s, &rid2).unwrap()["delivered_efficiency"].clone();
+            assert_eq!(d["j_per_th"], 20.0);
+            let j_per_tih = 20.0 * HASHES_PER_TIH as f64 / 1e12;
+            assert_eq!(d["j_per_tih"], j_per_tih);
+            let filled = redemption_json(&s, &rid2).unwrap()["filled_tih"]
+                .as_f64()
+                .unwrap();
+            assert!((d["kwh"].as_f64().unwrap() - j_per_tih * filled / 3.6e6).abs() < 1e-12);
         }
 
         #[tokio::test]

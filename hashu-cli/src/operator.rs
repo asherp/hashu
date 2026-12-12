@@ -80,6 +80,13 @@
 //!   `/v1/ehash/epochs`) and trusts it; `{ "remove": url }` stops. Saved
 //!   with the settings below.
 //!
+//! - `GET /api/rig-efficiency`: the J/TH the operator states per worker,
+//!   the rigs seen lately with their measured hashrate, and the mine's
+//!   current efficiency. `POST /api/rig-efficiency`
+//!   `{ "set": { "<worker>": J/TH | null } }` states or clears them (see
+//!   [`hashu_proxy::efficiency`]); a rig with none has no efficiency and
+//!   the mine assumes nothing for it. Saved with the settings below.
+//!
 //! `POST /api/controls` settings are saved to `operator-settings.json` in the
 //! data dir and capacity to `capacity.json`, so both survive a restart; a
 //! saved value wins over its command-line flag.
@@ -110,6 +117,7 @@ use hashu_mint::heat;
 use hashu_mint::payment::tih_unit;
 use hashu_mint::pricing::{PricingError, TihPricer};
 use hashu_proxy::control::{route as control_route, ControlState};
+use hashu_proxy::efficiency::RigEfficiency;
 use hashu_proxy::meter::HashrateMeter;
 use serde_json::{json, Value};
 
@@ -200,6 +208,10 @@ pub struct MintControls {
     /// the mine's node once it holds this many sats (see
     /// [`crate::sat_mints`]). Unset: every payment melts at once.
     sat_melt_at_sats: Mutex<Option<u64>>,
+    /// J/TH the operator states per worker (see
+    /// [`hashu_proxy::efficiency`]): what the mine reports as its
+    /// efficiency. A rig not listed has none, and nothing is assumed.
+    pub rig_efficiency: Arc<RigEfficiency>,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
@@ -243,6 +255,9 @@ struct SavedSettings {
     /// Held sats per trusted mint that start a batch melt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sat_melt_at_sats: Option<u64>,
+    /// Operator-stated J/TH per worker name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rig_j_per_th: Option<BTreeMap<String, f64>>,
 }
 
 impl MintControls {
@@ -262,6 +277,7 @@ impl MintControls {
             trusted_ehash_mints: Mutex::new(Vec::new()),
             ehash_mints_off: Mutex::new(Vec::new()),
             sat_melt_at_sats: Mutex::new(None),
+            rig_efficiency: Arc::new(RigEfficiency::new()),
             settings_path: Mutex::new(None),
         }
     }
@@ -322,6 +338,11 @@ impl MintControls {
                 tracing::warn!(path = %path.display(), "ignoring saved sat melt threshold: {e}");
             }
         }
+        for (worker, j) in saved.rig_j_per_th.unwrap_or_default() {
+            if let Err(e) = self.rig_efficiency.set(&worker, Some(j)) {
+                tracing::warn!(path = %path.display(), "ignoring saved rig efficiency: {e}");
+            }
+        }
         match saved.price_source.as_deref().map(PriceMode::parse) {
             None => {}
             Some(Some(mode)) => {
@@ -343,6 +364,7 @@ impl MintControls {
             trusted_sat_mints = ?self.trusted_sat_mints(),
             trusted_ehash_mints = ?self.trusted_ehash_mints(),
             sat_melt_at_sats = ?self.sat_melt_at_sats(),
+            rigs_with_efficiency = self.rig_efficiency.stated().len(),
             "operator settings"
         );
         *self.settings_path.lock().unwrap() = Some(path);
@@ -363,6 +385,7 @@ impl MintControls {
             trusted_ehash_mints: Some(self.trusted_ehash_mints()),
             ehash_mints_off: Some(self.ehash_mints_off()),
             sat_melt_at_sats: self.sat_melt_at_sats(),
+            rig_j_per_th: Some(self.rig_efficiency.stated()).filter(|m| !m.is_empty()),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -372,6 +395,13 @@ impl MintControls {
         if let Err(e) = r {
             tracing::warn!(path = %path.display(), error = %e, "could not save operator settings");
         }
+    }
+    /// State (or with `None` clear) J/TH for several workers at once, and
+    /// save. All or nothing.
+    pub fn set_rig_efficiency(&self, changes: &[(String, Option<f64>)]) -> Result<(), String> {
+        self.rig_efficiency.set_many(changes)?;
+        self.save();
+        Ok(())
     }
     pub fn issuance_paused(&self) -> bool {
         self.issuance_paused.load(Ordering::Relaxed)
@@ -865,6 +895,10 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/api/supply", get(supply_status))
         .route("/api/sat-mints", get(sat_mints).post(set_sat_mints))
         .route("/api/ehash-mints", get(ehash_mints).post(set_ehash_mints))
+        .route(
+            "/api/rig-efficiency",
+            get(rig_efficiency).post(set_rig_efficiency),
+        )
         .fallback(proxy_control)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
@@ -1030,6 +1064,74 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         );
     }
     Json(controls_json(&s)).into_response()
+}
+
+/// `GET /api/rig-efficiency`: the J/TH the operator states per worker,
+/// each rig the proxy has seen lately (with its measured hashrate when it
+/// fills the operator's orders), and the mine's current efficiency as
+/// the public `/v1/hashu/efficiency` reports it.
+async fn rig_efficiency(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(rig_efficiency_json(&s)).into_response()
+}
+
+fn rig_efficiency_json(s: &OperatorState) -> Value {
+    let eff = &s.controls.rig_efficiency;
+    let stated = eff.stated();
+    let router = s.checkout.router.get();
+    let rates: BTreeMap<String, f64> = router
+        .map(|r| r.operator_rig_rates().into_iter().collect())
+        .unwrap_or_default();
+    // Every rig worth a row: stated, measured now, or seen lately.
+    let mut names: std::collections::BTreeSet<String> = stated.keys().cloned().collect();
+    names.extend(rates.keys().cloned());
+    if let Some(r) = router {
+        names.extend(r.rig_work().into_iter().map(|(n, _)| n));
+    }
+    let rigs: Vec<Value> = names
+        .into_iter()
+        .map(|w| {
+            json!({
+                "j_per_th": stated.get(&w),
+                "hashrate_hs": rates.get(&w),
+                "worker": w,
+            })
+        })
+        .collect();
+    json!({
+        "rigs": rigs,
+        "current": crate::checkout::efficiency_json(&s.checkout),
+        "j_per_th_min": hashu_proxy::efficiency::J_PER_TH_RANGE.start(),
+        "j_per_th_max": hashu_proxy::efficiency::J_PER_TH_RANGE.end(),
+    })
+}
+
+/// `POST /api/rig-efficiency` `{ "set": { "<worker>": J/TH | null } }`:
+/// state each worker's efficiency, or stop stating it with null. All or
+/// nothing. Saved with the operator settings.
+async fn set_rig_efficiency(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let Some(set) = v.get("set").and_then(Value::as_object) else {
+        return bad("expected { \"set\": { \"<worker>\": J/TH or null } }".into());
+    };
+    let mut changes = Vec::with_capacity(set.len());
+    for (worker, j) in set {
+        let j = match j {
+            Value::Null => None,
+            j => match j.as_f64() {
+                Some(j) => Some(j),
+                None => return bad(format!("efficiency for {worker} must be a number or null")),
+            },
+        };
+        changes.push((worker.clone(), j));
+    }
+    if let Err(e) = s.controls.set_rig_efficiency(&changes) {
+        return bad(e);
+    }
+    tracing::info!(changes = changes.len(), "operator changed rig efficiency");
+    Json(rig_efficiency_json(&s)).into_response()
 }
 
 /// `GET /api/sat-mints`: the sat mints whose ecash the mine takes as

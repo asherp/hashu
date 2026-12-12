@@ -72,6 +72,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
 use crate::credit::{ConnectionId, RedemptionBinding};
+use crate::efficiency::RigEfficiency;
 use crate::home::{HomeConfig, MinerIdentity, REFUSE_NO_HOME};
 use crate::sessions::{Session, SessionLog};
 use crate::suppliers::{Check, SupplierRegistry};
@@ -557,6 +558,10 @@ pub struct Router {
     /// When this router started (Unix ms): before any rig, every mint has
     /// been without rigs since then.
     started_ms: u64,
+    /// Operator-stated rig efficiency: each share credited to a
+    /// redemption is recorded there with its rig (see
+    /// [`crate::efficiency`]).
+    efficiency: Option<Arc<RigEfficiency>>,
 }
 
 /// What a new connection gets from [`Router::assign`].
@@ -581,7 +586,15 @@ impl Router {
             inner: Mutex::new(Inner::default()),
             sessions: Mutex::new(SessionLog::new(unix_ms())),
             started_ms: unix_ms(),
+            efficiency: None,
         }
+    }
+
+    /// Record the energy behind each share credited to a redemption,
+    /// from the operator's stated rig efficiencies.
+    pub fn with_efficiency(mut self, efficiency: Arc<RigEfficiency>) -> Self {
+        self.efficiency = Some(efficiency);
+        self
     }
 
     /// Let redeemers' pools be on private addresses (loopback, LAN,
@@ -1133,12 +1146,35 @@ impl Router {
         if let Some(k) = supplier {
             *inner.delivered.entry(k).or_default() += hashes;
         }
-        let w = inner.rig_work.entry(rig).or_insert(RigWork {
+        let w = inner.rig_work.entry(rig.clone()).or_insert(RigWork {
             hashes: 0.0,
             last: at,
         });
         w.hashes += hashes;
         w.last = w.last.max(at);
+        drop(inner);
+        if let (Some(id), Some(e)) = (bound_to, &self.efficiency) {
+            e.record(id, &rig, hashes);
+        }
+    }
+
+    /// Measured hashrate (H/s) of each rig filling the operator's own
+    /// mint's orders (the rigs [`Self::operator_hashrate`] sums), by rig
+    /// label. Rigs without enough shares for a rate are left out.
+    pub fn operator_rig_rates(&self) -> Vec<(String, f64)> {
+        let now = Instant::now();
+        let inner = self.lock();
+        let mut v: Vec<(String, f64)> = inner
+            .conns
+            .iter()
+            .filter(|(_, b)| b.serves == Serves::Operator)
+            .filter_map(|(conn, b)| {
+                let rate = b.rate.rate(now)?;
+                Some((b.rig.clone().unwrap_or_else(|| conn.to_string()), rate))
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
     }
 
     /// Accepted work (hashes) of each rig since the proxy started, keyed
@@ -2533,6 +2569,43 @@ mod tests {
         router.identify(c.conn, &serde_json::json!(["bob.rig2", "x"]));
         router.observe_share(c.conn, 1.0, None);
         assert!(router.rig_work().contains(&("bob.rig2".to_string(), one)));
+    }
+
+    #[test]
+    fn credited_shares_feed_the_stated_efficiency() {
+        let eff = Arc::new(RigEfficiency::new());
+        eff.set("alice.rig1", Some(20.0)).unwrap();
+        let router = Router::new("pool:3333", Arc::new(RedemptionLedger::new()))
+            .with_efficiency(eff.clone());
+        let a = router.assign_with(
+            ConnectionId::next(),
+            Some(&serde_json::json!(["alice.rig1", "x"])),
+        );
+        let b = router.assign(ConnectionId::next());
+        // Shares on the default pool aren't delivered work.
+        router.observe_share(a.conn, 1.0, None);
+        assert_eq!(eff.delivered(&rid(1)), None);
+        router.observe_share(a.conn, 1.0, Some(rid(1)));
+        let d = eff.delivered(&rid(1)).unwrap();
+        assert_eq!(d.j_per_th(), Some(20.0));
+        // A rig with no authorize (so no stated efficiency) nulls it.
+        router.observe_share(b.conn, 1.0, Some(rid(1)));
+        assert_eq!(eff.delivered(&rid(1)).unwrap().j_per_th(), None);
+
+        // Current rates: only rigs with a measured rate, by label.
+        let now = Instant::now();
+        warm(&router, a.conn, 2.0, now);
+        let rates = router.operator_rig_rates();
+        assert_eq!(rates.len(), 1);
+        assert_eq!(rates[0].0, "alice.rig1");
+        assert!((rates[0].1 / TH - 2.0).abs() < 0.2, "{rates:?}");
+        warm(&router, b.conn, 1.0, now);
+        let labels: Vec<_> = router
+            .operator_rig_rates()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(labels, vec!["alice.rig1".to_string(), b.conn.to_string()]);
     }
 
     #[test]
