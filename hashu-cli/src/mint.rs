@@ -149,14 +149,16 @@ pub struct RunArgs {
     /// keeps working. Unset or empty: `<name>.<mint host>`.
     #[arg(long, env = "HASHU_SUPPLIER_DOMAIN")]
     pub supplier_domain: Option<String>,
-    /// Earlier host names of this mine (e.g. `mint.example.com` after a
-    /// move to `mine.example.com`), space or comma separated. Tokens,
-    /// wallets and payment requests that name them keep working: they are
-    /// listed in the mine's info (NUT-06 `urls`) and Nostr listing after
-    /// `--mint-url`, which stays first (the primary), and supplier mints
-    /// stay reachable at `<name>.<old host>`. Unset or empty: none.
-    #[arg(long, env = "HASHU_OLD_DOMAINS")]
-    pub old_domains: Option<String>,
+    /// Other host names of this mine (e.g. `mint.example.com` next to the
+    /// primary `mine.example.com`), space or comma separated. They serve
+    /// the same mine with the same keysets, so tokens, wallets and payment
+    /// requests that name them work. They are listed in the mine's info
+    /// (NUT-06 `urls`) and Nostr listing after `--mint-url`, which stays
+    /// first (the primary; wallets that saved an alias fold it into the
+    /// primary), and supplier mints answer at `<name>.<alias>` too. Unset
+    /// or empty: none.
+    #[arg(long, env = "HASHU_MINE_ALIASES")]
+    pub mine_aliases: Option<String>,
     /// Directory for the mint database and seed (created if missing).
     #[arg(long, env = "HASHU_DATA_DIR", default_value = "hashu-data")]
     pub data_dir: PathBuf,
@@ -1271,7 +1273,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .iter()
         .cloned()
         .chain(
-            old_domains(&args)
+            mine_aliases(&args)
                 .into_iter()
                 .map(|h| format!("https://{h}")),
         )
@@ -2144,7 +2146,7 @@ fn supplier_mints(
     Some(Tenants::new(
         TenantConfig {
             base,
-            old_bases: old_domains(args),
+            alias_bases: mine_aliases(args),
             domain,
             dir: args.data_dir.join("mints"),
             ledger: ledger.clone(),
@@ -2192,13 +2194,13 @@ fn mint_host(args: &RunArgs) -> Option<String> {
         })
 }
 
-/// `--old-domains`: bare host names, lowercased, without trailing dots,
+/// `--mine-aliases`: bare host names, lowercased, without trailing dots,
 /// in the order given, minus empties, duplicates and the mine's own host.
-pub(crate) fn old_domains(args: &RunArgs) -> Vec<String> {
+pub(crate) fn mine_aliases(args: &RunArgs) -> Vec<String> {
     let own = mint_host(args);
     let mut out: Vec<String> = Vec::new();
     for h in args
-        .old_domains
+        .mine_aliases
         .as_deref()
         .unwrap_or("")
         .split(|c: char| c == ',' || c.is_whitespace())

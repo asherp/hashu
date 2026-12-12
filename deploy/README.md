@@ -154,7 +154,7 @@ again at startup, so running them without compose fails the same way.
 | `OPERATOR_PASSWORD_HASH` | **yes** | bcrypt hash for the operator login at `/operator/` (`caddy hash-password`). The mint checks it: five wrong passwords per address lock that address out for 15 minutes, sessions last 12 hours, and cross-site POSTs are refused. |
 | `OPS_DB_PASSWORD` | **yes** | Password of the `ops-db` Postgres service (compose network only, volume `ops_data`) that keeps the operator dashboard's live feed across restarts: hashrate chart, per-rig work, proxy counters, redemption times. `openssl rand -hex 32` (hex: it goes in a URL). |
 | `OPERATOR_USER` | no | Operator GUI user, default `operator`. |
-| `HASHU_OLD_DOMAINS` | no | This mine's earlier host names after a move, space separated (e.g. `mint.example.com` once `HASHU_DOMAIN=mine.example.com`). Each keeps serving the mine exactly like `HASHU_DOMAIN` (never redirected: tokens, wallets and payment requests name it), is listed after `https://$HASHU_DOMAIN` in `/v1/info` `urls` and in the mine's signed Nostr listing (`u` tags, primary first) so Hashu.me moves saved mines, and keeps `<name>.<old domain>` supplier hosts. Keep its A records (and wildcard) pointing here. See [Moving the mine to a new name](#moving-the-mine-to-a-new-name). Default none. |
+| `HASHU_MINE_ALIASES` | no | Other host names of this mine, space separated (e.g. `mint.example.com` next to `HASHU_DOMAIN=mine.example.com`). Each serves the same mine with the same keysets exactly like `HASHU_DOMAIN` (never redirected: tokens, wallets and payment requests may name it), is listed after `https://$HASHU_DOMAIN` (the primary) in `/v1/info` `urls` and in the mine's signed Nostr listing (`u` tags, primary first), so Hashu.me folds a mine saved under an alias into the primary, and answers for `<name>.<alias>` supplier hosts. Needs A records (and a wildcard for suppliers) pointing here. See [Moving the mine to a new name](#moving-the-mine-to-a-new-name). Default none. |
 | `HASHU_EXTRA_DOMAINS` | no | More host names for the same site, with the splash page (`site/`) at `/`. The first one is the splash page's link preview URL (`og:url`, `og:image`). Default none. |
 | `HASHU_MINT_NAME`, `HASHU_MINT_DESCRIPTION` | no | NUT-06 name and description (defaults: `Hashu` and a generic description). |
 | `HASHU_MINT_ICON_URL` | no | NUT-06 logo wallets show beside the mint (default: Hashu's mark at `<mint url>/nostr/avatar.png`; empty: none). |
@@ -670,19 +670,22 @@ without stranding anyone who holds vouchers from the old name:
 
 1. Add an A record for the new name (and `*.<new name>` if suppliers
    live under it) pointing here. Keep the old records.
-2. In `.env`: `HASHU_DOMAIN=mine.example.com` and
-   `HASHU_OLD_DOMAINS=mint.example.com`. If `HASHU_STRATUM_URL` is set,
+2. In `.env`: `HASHU_DOMAIN=mine.example.com` (the primary) and
+   `HASHU_MINE_ALIASES=mint.example.com`. If `HASHU_STRATUM_URL` is set,
    change its host too (rigs on the old name keep working: same machine).
 3. Deploy (`deploy/deploy.sh`, or wait for the timer).
 
 Both names then serve the same mine with the same keys, so every voucher
-works at either. Cashu wallets treat a different URL as a different mint,
-so a stock wallet keeps using the name it saved (keep serving it). Hashu.me
-moves a saved mine to the new name once the mine's signed Nostr listing
-(kind 38172, from the key its `/v1/info` names) lists the new URL first and
-the saved one after it, and both hosts report the same mine key and
-keysets. Leave the old name in `HASHU_OLD_DOMAINS` for as long as any
-voucher naming it may be out there.
+works at either. There is no "old" in what the mine publishes: its info
+and Nostr listing name the primary first and its aliases after, and any
+number of aliases can serve at once. Cashu wallets treat a different URL
+as a different mint, so a stock wallet keeps using the name it saved
+(keep serving it). Hashu.me folds a mine saved under an alias into the
+primary once the mine's signed Nostr listing (kind 38172, from the key its
+`/v1/info` names) lists the primary first and the saved name after it, and
+both hosts report the same mine key and keysets. Keep a name in
+`HASHU_MINE_ALIASES` for as long as any voucher naming it may be out
+there.
 
 ## Operations
 

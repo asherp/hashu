@@ -104,10 +104,10 @@ pub struct Announcement {
     /// key in the profile.
     #[serde(default)]
     pub onions: Vec<String>,
-    /// The mint's other clearnet addresses from NUT-06 `urls` (earlier
-    /// hosts it still answers on), in order: a `u` tag each right after
-    /// the primary one. Wallets that saved one of them can see, signed by
-    /// the mint's key, that the first `u` tag is where it lives now.
+    /// The mint's other clearnet addresses (aliases) from NUT-06 `urls`,
+    /// in order: a `u` tag each right after the primary one. Wallets that
+    /// saved an alias can see, signed by the mint's key, that the first
+    /// `u` tag is the primary to fold it into.
     #[serde(default)]
     pub aliases: Vec<String>,
 }
@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn old_hosts_follow_the_primary_u_tag_in_order() {
+    fn aliases_follow_the_primary_u_tag_in_order() {
         let info: MintInfo = serde_json::from_value(json!({
             "pubkey": "02".to_string() + &"ab".repeat(32),
             "urls": [

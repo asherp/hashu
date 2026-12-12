@@ -537,7 +537,7 @@ fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
         "https://mint.hashu.example",
         "--supplier-domain",
         "Hashu.Example.",
-        "--old-domains",
+        "--mine-aliases",
         "Mint.Old.Example. mint.hashu.example,, older.example mint.old.example",
         "--suppliers-file",
         &suppliers,
@@ -612,8 +612,8 @@ fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
     let (status, info) = at_alice("/v1/info");
     assert_eq!(status, 200, "{info}");
     assert!(info.contains("alice"), "{info}");
-    // The mine's earlier hosts: listed after its own URL, which stays
-    // first, and Alice's mine still answers under them.
+    // The mine's aliases: listed after its own URL, which stays first
+    // (the primary), and Alice's mine answers under them too.
     let own: serde_json::Value =
         serde_json::from_str(&get(&format!("http://{listen}/v1/info")).unwrap()).unwrap();
     assert_eq!(
