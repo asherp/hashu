@@ -537,6 +537,8 @@ fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
         "https://mint.hashu.example",
         "--supplier-domain",
         "Hashu.Example.",
+        "--old-domains",
+        "Mint.Old.Example. mint.hashu.example,, older.example mint.old.example",
         "--suppliers-file",
         &suppliers,
         "--waitlist",
@@ -610,6 +612,34 @@ fn a_public_mine_serves_suppliers_terms_and_the_waitlist() {
     let (status, info) = at_alice("/v1/info");
     assert_eq!(status, 200, "{info}");
     assert!(info.contains("alice"), "{info}");
+    // The mine's earlier hosts: listed after its own URL, which stays
+    // first, and Alice's mine still answers under them.
+    let own: serde_json::Value =
+        serde_json::from_str(&get(&format!("http://{listen}/v1/info")).unwrap()).unwrap();
+    assert_eq!(
+        own["urls"],
+        serde_json::json!([
+            "https://mint.hashu.example",
+            "https://mint.old.example",
+            "https://older.example"
+        ])
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let old_alice = rt.block_on(async {
+        reqwest::Client::new()
+            .get(format!("http://{listen}/v1/info"))
+            .header("host", "alice.mint.old.example")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    });
+    assert!(old_alice.contains("alice"), "{old_alice}");
     let (status, plan) = at_alice("/v1/hashu/plan");
     assert_eq!(status, 200, "{plan}");
     let (status, keysets) = at_alice("/v1/keysets");

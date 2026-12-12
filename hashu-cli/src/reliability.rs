@@ -964,6 +964,7 @@ mod tests {
             description: None,
             icon_url: None,
             onions: vec![],
+            aliases: vec![],
         }
     }
 

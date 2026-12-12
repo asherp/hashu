@@ -112,4 +112,30 @@ else
   echo "# supplier domain off (HASHU_SUPPLIER_DOMAIN unset)" > "$GEN/supplier-site.caddy"
 fi
 
+# The mine's earlier names (HASHU_OLD_DOMAINS): the Caddyfile serves each
+# like $HASHU_DOMAIN; here, supplier mints under each (<name>.<old>), as
+# *.$HASHU_DOMAIN is for the current name.
+: > "$GEN/old-site.caddy"
+for old in ${HASHU_OLD_DOMAINS:-}; do
+  case "$old" in
+    *[!A-Za-z0-9.-]*|.*|*..*) fail "HASHU_OLD_DOMAINS must be bare host names like mint.example.com, space separated (got $old)" ;;
+  esac
+  [ "$old" = "$HASHU_DOMAIN" ] && fail "HASHU_OLD_DOMAINS lists HASHU_DOMAIN ($old): list only the mine's earlier names"
+  cat >> "$GEN/old-site.caddy" <<SITE
+*.$old {
+	tls {
+		on_demand
+	}
+	import security_headers
+	encode gzip
+	import units_page
+	import preview_image
+	handle {
+		reverse_proxy hashu:8085
+	}
+}
+SITE
+done
+[ -s "$GEN/old-site.caddy" ] || echo "# no old mine names (HASHU_OLD_DOMAINS unset)" > "$GEN/old-site.caddy"
+
 exec "$@"

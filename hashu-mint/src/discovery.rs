@@ -104,6 +104,12 @@ pub struct Announcement {
     /// key in the profile.
     #[serde(default)]
     pub onions: Vec<String>,
+    /// The mint's other clearnet addresses from NUT-06 `urls` (earlier
+    /// hosts it still answers on), in order: a `u` tag each right after
+    /// the primary one. Wallets that saved one of them can see, signed by
+    /// the mint's key, that the first `u` tag is where it lives now.
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 /// `url` is a v3 onion address (56 base32 characters + `.onion`), with an
@@ -126,6 +132,29 @@ pub fn is_onion_url(url: &str) -> bool {
             })
 }
 
+/// NUT-06 `urls` other than `primary` and any `.onion` (valid ones go in
+/// [`Announcement::onions`]), without trailing
+/// slashes or repeats, in the order the mint lists them.
+fn alias_urls(info: &MintInfo, primary: &str) -> Vec<String> {
+    let primary = primary.trim().trim_end_matches('/');
+    let mut out: Vec<String> = Vec::new();
+    for u in info.urls.iter().flatten() {
+        let u = u.trim().trim_end_matches('/').to_string();
+        let host = u
+            .split_once("://")
+            .map_or(u.as_str(), |(_, rest)| rest)
+            .split(['/', ':'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if host.is_empty() || u == primary || host.ends_with(".onion") || out.contains(&u) {
+            continue;
+        }
+        out.push(u);
+    }
+    out
+}
+
 impl Announcement {
     /// From the mint's NUT-06 info as served at `/v1/info`.
     pub fn from_info(info: &MintInfo, url: &str, network: &str) -> Self {
@@ -146,6 +175,7 @@ impl Announcement {
                 .map(|u| u.trim_end_matches('/').to_string())
                 .filter(|u| is_onion_url(u))
                 .collect(),
+            aliases: alias_urls(info, url),
         }
     }
 
@@ -167,6 +197,9 @@ impl Announcement {
             Tag::parse(["d", self.d().as_str()])?,
             Tag::parse(["u", self.url.as_str()])?,
         ];
+        for a in &self.aliases {
+            tags.push(Tag::parse(["u", a.as_str()])?);
+        }
         for o in &self.onions {
             tags.push(Tag::parse(["u", o.as_str()])?);
         }
@@ -380,6 +413,7 @@ mod tests {
             description: None,
             icon_url: None,
             onions: vec![],
+            aliases: vec![],
         }
     }
 
@@ -434,6 +468,46 @@ mod tests {
     }
 
     #[test]
+    fn old_hosts_follow_the_primary_u_tag_in_order() {
+        let info: MintInfo = serde_json::from_value(json!({
+            "pubkey": "02".to_string() + &"ab".repeat(32),
+            "urls": [
+                "https://mine.example/",
+                "https://mint.example/",
+                "https://older.example",
+                "https://mint.example",
+                format!("{ONION}/"),
+                " "
+            ],
+            "nuts": {}
+        }))
+        .unwrap();
+        let a = Announcement::from_info(&info, "https://mine.example/", "mainnet");
+        assert_eq!(
+            a.aliases,
+            vec!["https://mint.example", "https://older.example"]
+        );
+        let tags: Vec<Vec<String>> = a.tags().unwrap().into_iter().map(|t| t.to_vec()).collect();
+        let us: Vec<&str> = tags
+            .iter()
+            .filter(|t| t[0] == "u")
+            .map(|t| t[1].as_str())
+            .collect();
+        assert_eq!(
+            us,
+            vec![
+                "https://mine.example",
+                "https://mint.example",
+                "https://older.example",
+                ONION
+            ]
+        );
+        // The profile's website and NIP-05 stay on the primary host.
+        let c: serde_json::Value = serde_json::from_str(&a.profile_content(None, None)).unwrap();
+        assert_eq!(c["website"], "https://mine.example");
+    }
+
+    #[test]
     fn onion_from_info_goes_in_a_second_u_tag_and_the_profile() {
         let info: MintInfo = serde_json::from_value(json!({
             "name": "Hashu",
@@ -463,6 +537,7 @@ mod tests {
         old.as_object_mut().unwrap().remove("onions");
         let back: Announcement = serde_json::from_value(old).unwrap();
         assert!(back.onions.is_empty());
+        assert!(back.aliases.is_empty());
         let c: serde_json::Value =
             serde_json::from_str(&sample().profile_content(None, None)).unwrap();
         assert!(c.get("onion").is_none());

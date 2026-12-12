@@ -905,6 +905,7 @@ mod tests {
             description: None,
             icon_url: None,
             onions: vec![],
+            aliases: vec![],
         };
         store.ensure_announcement(&a, 100).await.unwrap();
         let first = Event::from_json(store.announcement_json().unwrap()).unwrap();
@@ -942,6 +943,7 @@ mod tests {
             description: None,
             icon_url: None,
             onions: vec![],
+            aliases: vec![],
         };
         store.ensure_profile(&a, None, None, 500).await.unwrap();
         let first = Event::from_json(store.profile_json().unwrap()).unwrap();

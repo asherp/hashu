@@ -6,6 +6,12 @@
 # same site, with the project splash page at /; Caddy only gets their
 # certificates once their A records point here, and $HASHU_DOMAIN keeps
 # working either way.
+# HASHU_OLD_DOMAINS (optional, space separated, default none) are this
+# mine's earlier names, e.g. mint.example.com after a move to
+# mine.example.com: they serve the mine exactly like $HASHU_DOMAIN (its
+# landing page at /, the Cashu API, checkout), never redirected, because
+# tokens, wallets and payment requests name them. Supplier mints stay at
+# <name>.<old domain> too (blocks written by the entrypoint).
 {
 	# Supplier mints (<name>.$HASHU_DOMAIN or
 	# <name>.$HASHU_SUPPLIER_DOMAIN, see below) get their
@@ -54,16 +60,16 @@
 # profile "tor") forwards http://<key>.onion here over the compose network.
 # Port 8080 is never published on the host. Onion hosts get the mine's
 # landing page at / and no operator GUI.
-{$HASHU_DOMAIN} {$HASHU_EXTRA_DOMAINS} http://:8080 {
+{$HASHU_DOMAIN} {$HASHU_OLD_DOMAINS} {$HASHU_EXTRA_DOMAINS} http://:8080 {
 	import security_headers
 	encode gzip
 
 	# Hashu project splash page (site/, built into the caddy image) at / on
-	# the extra domains. The mint's own host keeps the mint
+	# the extra domains. The mint's own hosts (old ones too) keep the mint
 	# landing page at /; every other path behaves the same on all hosts.
 	@splash {
 		path /
-		not host {$HASHU_DOMAIN} *.onion
+		not host {$HASHU_DOMAIN} {$HASHU_OLD_DOMAINS} *.onion
 	}
 	handle @splash {
 		root * /srv/site
@@ -181,3 +187,7 @@ import /etc/caddy/generated/operator-app-site.caddy
 # Supplier mints on HASHU_SUPPLIER_DOMAIN (optional): written by the
 # entrypoint, or nothing.
 import /etc/caddy/generated/supplier-site.caddy
+
+# Supplier mints under the mine's old names (*.<each HASHU_OLD_DOMAINS>):
+# written by the entrypoint, or nothing.
+import /etc/caddy/generated/old-site.caddy
