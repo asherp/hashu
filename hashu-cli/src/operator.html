@@ -562,6 +562,10 @@ td.num, th.num { text-align: right; }
         <span class="pill off" id="xp-pill">off</span>
       </div>
       <dl class="kv" id="xp"></dl>
+      <div class="scroll" id="xp-pots-wrap" hidden><table>
+        <thead><tr><th>Epoch</th><th>Unredeemed</th><th>Claimed</th><th>Ehash held</th></tr></thead>
+        <tbody id="xp-pots"></tbody>
+      </table></div>
       <div class="row">
         <label for="xp-mint" style="min-width:5.5em">Pool mint</label>
         <input type="text" id="xp-mint" style="flex:1;min-width:0" placeholder="https://mint.hashpool.dev" spellcheck="false" autocomplete="off">
@@ -1831,6 +1835,8 @@ function renderXp () {
     ['Sealed', sealed.length ? `${sealed.length} epoch${sealed.length === 1 ? '' : 's'}${open ? `, ${open} still mining` : ''}` : 'None'],
     d.user ? ['Username', `<span class="mono" style="word-break:break-all">${esc(d.user)}</span>`] : null,
   ].filter(Boolean))
+  $('xp-pots-wrap').hidden = !sealed.length
+  $('xp-pots').innerHTML = xpPotRows(sealed, d.mint)
   if (!xpState.dirty && !$('xp-card').contains(document.activeElement)) {
     $('xp-mint').value = d.mint || ''
     $('xp-stratum').value = d.stratum || ''
@@ -1859,6 +1865,31 @@ async function xpPost (body, btn) {
     xpState.dirty = false
     alertMsg('')
   } catch (e) { alertMsg(e.message) } finally { xpState.busy = false; if (btn) btn.disabled = false; renderXp() }
+}
+// One row per sealed epoch: TiH left unredeemed (what is mined into the
+// pool), TiH holders have claimed, the ehash the mine holds for it by pool,
+// and where the epoch is (mining, collecting, claims open). Units not in `pools` are at the main pool's mint.
+const xpHost = (u) => { try { return new URL(u).host } catch (e) { return u || '—' } }
+function xpEhashByPool (p, main) {
+  const by = {}
+  for (const [unit, n] of Object.entries(p.ehash || {})) {
+    const m = (p.pools || {})[unit] || main
+    by[m] = (by[m] || 0) + n
+  }
+  return Object.entries(by)
+}
+function xpStatus (p) {
+  if (p.settled) return 'Claims open'
+  return p.mined ? 'Collecting ehash' : 'Mining'
+}
+function xpPotRows (sealed, main) {
+  return [...sealed].sort((a, b) => b.epoch - a.epoch).map((p) => {
+    const held = xpEhashByPool(p, main)
+    const ehash = held.length
+      ? held.map(([m, n]) => `${n.toLocaleString()} ehash <span class="note" style="word-break:break-all">at ${esc(xpHost(m))}</span>`).join('<br>')
+      : '—'
+    return `<tr><td>${p.epoch}<br><span class="note">${esc(xpStatus(p))}</span></td><td>${fmtTih(p.owed_tih, 0)} TiH</td><td>${fmtTih(p.claimed_tih, 0)} TiH</td><td>${ehash}</td></tr>`
+  }).join('')
 }
 // Backup pools: one row each (pool mint, stratum, remove).
 function renderXpBackups (list) {
