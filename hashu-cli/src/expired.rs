@@ -1,9 +1,9 @@
 //! Expired epochs mined into a designated pool (#228).
 //!
 //! Hashu promises an epoch voucher's hashrate if its redemption starts in
-//! the voucher's epoch. With a designated pool configured
-//! (`HASHU_EXPIRED_POOL_MINT` + `HASHU_EXPIRED_POOL_STRATUM`, Hashpool
-//! first), what holders left unredeemed when an epoch ends is mined into
+//! the voucher's epoch. With a designated pool configured (Hashpool first;
+//! set by the operator at runtime, see [`apply`], or first from
+//! `HASHU_EXPIRED_POOL_MINT` + `HASHU_EXPIRED_POOL_STRATUM`), what holders left unredeemed when an epoch ends is mined into
 //! that pool on their behalf, and what the pool pays for it (Hashpool
 //! ehash) is kept for them:
 //!
@@ -11,7 +11,9 @@
 //!   1:1 or redeems as hashrate ([`sealed_refusal`]): its unspent TiH are
 //!   the pool work now, and the same work is never delivered twice.
 //!   Epochs that ended before the pool was configured keep the 1:1
-//!   conversion they were sold with.
+//!   conversion they were sold with, and so do epochs that end while the
+//!   operator has the pool turned off. Turning it off never unseals an
+//!   epoch already sealed: those are still mined and claimed.
 //! - **Owed.** The keyset's unspent TiH: what the mine signed on it (and
 //!   signed outside cdk, #126), minus every proof cdk recorded on it,
 //!   spent or pending. A redemption that started in the epoch and stops
@@ -40,7 +42,8 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -71,6 +74,9 @@ pub const SETTLE_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Refusal code for spending a sealed epoch's vouchers.
 pub const EXPIRED_EPOCH_CODE: u32 = 11098;
 
+/// Most backup pools after the main one (a redemption's fallbacks).
+pub const MAX_BACKUPS: usize = hashu_core::redemption::MAX_FALLBACK_POOLS;
+
 /// The designated pool, as configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -80,6 +86,91 @@ pub struct Config {
     pub stratum_url: String,
     /// Worker suffix after the key.
     pub worker: String,
+    /// Backup ehash pools, in order: the mine's own redemption moves to
+    /// the next healthy one while the one before is down (as wallets'
+    /// backup pools do), with its own key at each pool's mint.
+    pub backups: Vec<Backup>,
+}
+
+/// A backup ehash pool for expired epochs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backup {
+    pub mint_url: String,
+    pub stratum_url: String,
+}
+
+/// Check one pool's mint (http(s)) and stratum endpoint; the mint as
+/// stored (no trailing slash).
+fn check_pool(mint_url: &str, stratum_url: &str) -> Result<(String, String), String> {
+    let mint_url = mint_url.trim();
+    let stratum_url = stratum_url.trim();
+    if mint_url.is_empty() || stratum_url.is_empty() {
+        return Err("a designated pool needs both its mint URL and its stratum URL".into());
+    }
+    let http = mint_url.starts_with("https://") || mint_url.starts_with("http://");
+    if !http || hashpool::normalize_mint_url(mint_url).is_err() {
+        return Err(format!(
+            "the pool's mint must be an http(s) URL, got {mint_url:?}"
+        ));
+    }
+    if !hashu_mint::melt::is_routable_pool_url(stratum_url) {
+        return Err(format!(
+            "the pool's stratum must be stratum+tcp://host:port or stratum+ssl://host:port, got {stratum_url:?}"
+        ));
+    }
+    Ok((
+        mint_url.trim_end_matches('/').to_string(),
+        stratum_url.to_string(),
+    ))
+}
+
+/// Check backup pools as the operator gives them (`(mint, stratum)`, in
+/// order): at most [`MAX_BACKUPS`], each an ehash pool other than `main`
+/// and the others.
+pub fn check_backups(main: &Config, backups: &[(String, String)]) -> Result<Config, String> {
+    if backups.len() > MAX_BACKUPS {
+        return Err(format!("at most {MAX_BACKUPS} backup pools"));
+    }
+    let mut out: Vec<Backup> = Vec::new();
+    for (m, st) in backups {
+        let (mint_url, stratum_url) = check_pool(m, st)?;
+        if mint_url == main.mint_url || out.iter().any(|b| b.mint_url == mint_url) {
+            return Err(format!("{mint_url} is listed twice: each pool once"));
+        }
+        out.push(Backup {
+            mint_url,
+            stratum_url,
+        });
+    }
+    Ok(Config {
+        backups: out,
+        ..main.clone()
+    })
+}
+
+/// Check a designated pool as the operator gives it: the pool's mint
+/// (http(s)) and its stratum endpoint. The worker suffix is cut to what a
+/// stratum username takes, [`hashpool::DEFAULT_WORKER`] if nothing is
+/// left.
+pub fn check(mint_url: &str, stratum_url: &str, worker: &str) -> Result<Config, String> {
+    let (mint_url, stratum_url) = check_pool(mint_url, stratum_url)?;
+    let worker: String = worker
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let worker = if worker.is_empty() {
+        hashpool::DEFAULT_WORKER.to_string()
+    } else {
+        worker
+    };
+    Ok(Config {
+        mint_url,
+        stratum_url,
+        worker,
+        backups: Vec::new(),
+    })
 }
 
 /// Read the designated pool from the mine's settings: both URLs or
@@ -105,18 +196,9 @@ pub fn config(
     if !epochs {
         bail!("a designated pool for expired epochs (HASHU_EXPIRED_POOL_*) needs epochs on (HASHU_EPOCHS=true)");
     }
-    let http = mint_url.starts_with("https://") || mint_url.starts_with("http://");
-    if !http || hashpool::normalize_mint_url(mint_url).is_err() {
-        bail!("HASHU_EXPIRED_POOL_MINT must be an http(s) URL, got {mint_url:?}");
-    }
-    if !hashu_mint::melt::is_routable_pool_url(stratum_url) {
-        bail!("HASHU_EXPIRED_POOL_STRATUM must be stratum+tcp://host:port or stratum+ssl://host:port, got {stratum_url:?}");
-    }
-    Ok(Some(Config {
-        mint_url: mint_url.trim_end_matches('/').to_string(),
-        stratum_url: stratum_url.to_string(),
-        worker: worker.trim().to_string(),
-    }))
+    check(mint_url, stratum_url, worker)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("HASHU_EXPIRED_POOL_*: {e}"))
 }
 
 /// The hashrate the mine's own redemptions have held, for the pool's
@@ -160,14 +242,23 @@ pub struct ExpiredPool {
     /// Stratum username: `<pubkey>.<worker>`.
     pub user: String,
     key: SecretKey,
+    /// The mine's seed: its key at each pool's mint derives from it.
+    seed: Vec<u8>,
     pub pots: Arc<Pots>,
-    mint_pubkey: Mutex<Option<String>>,
-    ramp: Mutex<Ramp>,
+    /// Each pool mint's own public key, once asked.
+    mint_pubkeys: Mutex<std::collections::BTreeMap<String, String>>,
+    /// The rate held, and the pool mint it was held at.
+    ramp: Mutex<(Option<String>, Ramp)>,
     /// How long after the last redemption finished a pot settles
     /// ([`SETTLE_AFTER`]).
     pub settle_after: Duration,
     /// One claim payout at a time: each takes a unit's proofs out of a pot.
-    paying: tokio::sync::Mutex<()>,
+    /// Shared with the pool this one replaced, if the operator changed it.
+    paying: Arc<tokio::sync::Mutex<()>>,
+    /// Whether epochs that end are sealed into the pool. Off: the operator
+    /// turned the pool off, and only epochs sealed before are still mined
+    /// and claimed.
+    sealing: AtomicBool,
 }
 
 impl std::fmt::Debug for ExpiredPool {
@@ -179,16 +270,113 @@ impl std::fmt::Debug for ExpiredPool {
     }
 }
 
-static OPERATOR: OnceLock<Arc<ExpiredPool>> = OnceLock::new();
+static OPERATOR: RwLock<Option<Arc<ExpiredPool>>> = RwLock::new(None);
 
 /// Make `p` the operator mine's designated pool.
 pub fn set_operator(p: Arc<ExpiredPool>) {
-    let _ = OPERATOR.set(p);
+    *OPERATOR.write().unwrap() = Some(p);
 }
 
 /// The operator mine's designated pool, when configured.
 pub fn operator() -> Option<Arc<ExpiredPool>> {
-    OPERATOR.get().cloned()
+    OPERATOR.read().unwrap().clone()
+}
+
+/// What the mine needs to set up a designated pool while it runs: its
+/// seed (for the pool key) and its pots. Set once at startup, with epochs
+/// on ([`init`]).
+struct Runtime {
+    seed: Vec<u8>,
+    pots: Arc<Pots>,
+}
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+/// Let the operator set a designated pool while the mine runs: with epochs
+/// on, the mine keeps its pots in `pots` and derives the pool key from
+/// `seed`.
+pub fn init(seed: &[u8], pots: Arc<Pots>) {
+    let _ = RUNTIME.set(Runtime {
+        seed: seed.to_vec(),
+        pots,
+    });
+}
+
+/// Whether this mine can have a designated pool (epochs on).
+pub fn available() -> bool {
+    RUNTIME.get().is_some()
+}
+
+/// The pots this mine keeps, with epochs on.
+pub fn pots() -> Option<Arc<Pots>> {
+    RUNTIME.get().map(|r| r.pots.clone())
+}
+
+/// Set the designated pool at startup: `config` as saved (or from the
+/// environment), sealing new epochs when `on`. Off with sealed epochs still
+/// owed, the pool stays set up for them, sealing nothing new.
+pub fn start(config: Option<Config>, on: bool) -> anyhow::Result<()> {
+    let Some(rt) = RUNTIME.get() else {
+        return Ok(());
+    };
+    let Some(config) = config else {
+        return Ok(());
+    };
+    if !on && rt.pots.all().is_empty() {
+        return Ok(());
+    }
+    let p = ExpiredPool::with_pots(config, &rt.seed, rt.pots.clone(), None)?;
+    p.set_sealing(on);
+    set_operator(Arc::new(p));
+    Ok(())
+}
+
+/// The operator turns the designated pool on (`Some`) or off (`None`)
+/// while the mine runs.
+///
+/// - On after off: epochs that end from now on are sealed, starting with
+///   the one running now; epochs that ended while off keep 1:1.
+/// - Pools change freely: what is mining now finishes where it started,
+///   ehash already held stays claimable at the mint it came from, and the
+///   mine still collects from every pool mint it ever mined into.
+/// - Off: nothing more is sealed. Sealed epochs still owed stay mined and
+///   claimable at the pool they were sealed into.
+pub fn apply(config: Option<Config>) -> Result<(), String> {
+    let rt = RUNTIME
+        .get()
+        .ok_or("a designated pool for expired epochs needs epochs on (HASHU_EPOCHS=true)")?;
+    let mut slot = OPERATOR.write().unwrap();
+    let cur = slot.clone();
+    let Some(config) = config else {
+        if let Some(p) = cur {
+            if rt.pots.all().is_empty() {
+                *slot = None;
+            } else {
+                p.set_sealing(false);
+            }
+        }
+        return Ok(());
+    };
+    let was_sealing = cur.as_ref().is_some_and(|p| p.sealing());
+    let p = match cur {
+        Some(p) if p.config == config => p,
+        cur => {
+            let p = ExpiredPool::with_pots(
+                config,
+                &rt.seed,
+                rt.pots.clone(),
+                cur.map(|p| p.paying.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+            Arc::new(p)
+        }
+    };
+    p.set_sealing(true);
+    if !was_sealing {
+        rt.pots.restart_since();
+    }
+    *slot = Some(p);
+    Ok(())
 }
 
 /// TiH of sealed epochs still in holders' hands (owed as pool work, so
@@ -207,20 +395,45 @@ impl ExpiredPool {
     /// Set up the pool for a mine with seed `seed` keeping its files in
     /// `data_dir`.
     pub fn open(config: Config, seed: &[u8], data_dir: &Path) -> anyhow::Result<Self> {
+        let pots = Arc::new(Pots::open(Some(data_dir.join("expired-ehash.json")))?);
+        Self::with_pots(config, seed, pots, None)
+    }
+
+    /// Set up the pool over `pots`, sharing `paying` with the pool it
+    /// replaces.
+    fn with_pots(
+        config: Config,
+        seed: &[u8],
+        pots: Arc<Pots>,
+        paying: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) -> anyhow::Result<Self> {
         let key = hashpool::derive_key(seed, &config.mint_url, 0).map_err(anyhow::Error::msg)?;
         let user = hashpool::stratum_user(&key, &config.worker);
-        let pots = Arc::new(Pots::open(Some(data_dir.join("expired-ehash.json")))?);
         Ok(Self {
             client: hashpool::Client::new(&config.mint_url),
             config,
             user,
             key,
+            seed: seed.to_vec(),
             pots,
-            mint_pubkey: Mutex::new(None),
-            ramp: Mutex::new(Ramp::default()),
+            mint_pubkeys: Mutex::default(),
+            ramp: Mutex::default(),
             settle_after: SETTLE_AFTER,
-            paying: tokio::sync::Mutex::new(()),
+            paying: paying.unwrap_or_default(),
+            sealing: AtomicBool::new(true),
         })
+    }
+
+    /// Whether epochs that end are sealed into the pool now.
+    pub fn sealing(&self) -> bool {
+        self.sealing.load(Ordering::Relaxed)
+    }
+
+    /// Seal epochs that end from now on (`true`), or stop sealing new ones.
+    /// Turning it back on is [`apply`]'s job, which also restarts the
+    /// first sealed epoch at the current one.
+    pub fn set_sealing(&self, on: bool) {
+        self.sealing.store(on, Ordering::Relaxed);
     }
 
     /// The epoch of sealed keyset `id`, if it is one.
@@ -250,19 +463,70 @@ impl ExpiredPool {
             .into_iter()
             .map(|(id, p)| (id, pot_json(&p)))
             .collect();
+        let backups: Vec<Value> = self
+            .config
+            .backups
+            .iter()
+            .map(|b| json!({ "mint": b.mint_url, "stratum": b.stratum_url }))
+            .collect();
         json!({
             "mint": self.config.mint_url,
             "stratum": self.config.stratum_url,
+            "backups": backups,
+            "sealing": self.sealing(),
+            "since_epoch": self.pots.since(),
             "sealed": pots,
         })
     }
 
-    async fn mint_pubkey(&self) -> Result<String, String> {
-        if let Some(k) = self.mint_pubkey.lock().unwrap().clone() {
+    /// The pools in order, main first: `(mint, stratum)`.
+    pub fn pools(&self) -> Vec<(String, String)> {
+        std::iter::once((
+            self.config.mint_url.clone(),
+            self.config.stratum_url.clone(),
+        ))
+        .chain(
+            self.config
+                .backups
+                .iter()
+                .map(|b| (b.mint_url.clone(), b.stratum_url.clone())),
+        )
+        .collect()
+    }
+
+    /// The mine's key at pool mint `mint`.
+    fn key_at(&self, mint: &str) -> Result<SecretKey, String> {
+        if mint == self.config.mint_url {
+            return Ok(self.key.clone());
+        }
+        hashpool::derive_key(&self.seed, mint, 0)
+    }
+
+    /// The mine's stratum username at pool mint `mint`.
+    pub fn user_at(&self, mint: &str) -> Result<String, String> {
+        Ok(hashpool::stratum_user(
+            &self.key_at(mint)?,
+            &self.config.worker,
+        ))
+    }
+
+    fn client_at(&self, mint: &str) -> hashpool::Client {
+        if mint == self.config.mint_url {
+            self.client.clone()
+        } else {
+            hashpool::Client::new(mint)
+        }
+    }
+
+    async fn mint_pubkey(&self, mint: &str) -> Result<String, String> {
+        if let Some(k) = self.mint_pubkeys.lock().unwrap().get(mint).cloned() {
             return Ok(k);
         }
-        let k = self.client.pubkey().await?;
-        *self.mint_pubkey.lock().unwrap() = Some(k.clone());
+        let k = self.client_at(mint).pubkey().await?;
+        self.mint_pubkeys
+            .lock()
+            .unwrap()
+            .insert(mint.to_string(), k.clone());
         Ok(k)
     }
 
@@ -279,14 +543,19 @@ impl ExpiredPool {
             return Ok(());
         };
         let current = clock.current();
-        let since = self.pots.since_epoch(current);
+        // Turned off: nothing new is sealed, but sealed epochs still count.
+        let since = self.sealing().then(|| self.pots.since_epoch(current));
         let now = now_ms();
 
         // Seal and count every epoch that ended since the pool was set.
         let issued = mint.total_issued().await?;
         let dated = epochs.dated();
         for (id, epoch) in epochs.keysets() {
-            if epoch >= current || epoch < since {
+            if epoch >= current {
+                continue;
+            }
+            let sealed = self.pots.get(&id).is_some();
+            if !sealed && !since.is_some_and(|s| epoch >= s) {
                 continue;
             }
             let kid: cdk::nuts::Id = id.parse().context("keyset id")?;
@@ -316,6 +585,8 @@ impl ExpiredPool {
         // waits until the one mining now has settled.
         let mut running = Vec::new();
         let mut delivered: u128 = 0;
+        // The pool mint the work goes to now (the first running tranche's).
+        let mut serving: Option<String> = None;
         let active = self.pots.take_turn();
         if let Some(id) = &active {
             let pot = self.pots.get(id).expect("the active pot exists");
@@ -325,12 +596,24 @@ impl ExpiredPool {
                     "expired-epoch:{id}:{}",
                     pot.tranches.len()
                 ));
+                let mut fallbacks = Vec::new();
+                for b in &self.config.backups {
+                    fallbacks.push(hashu_core::redemption::PoolTarget {
+                        pool_url: b.stratum_url.clone(),
+                        worker_name: self.user_at(&b.mint_url).map_err(anyhow::Error::msg)?,
+                        worker_password: None,
+                    });
+                }
+                for (m, _) in self.pools() {
+                    self.pots.add_mined_mint(&m);
+                }
                 let r = Redemption::new(
                     rid,
                     to_open,
                     self.config.stratum_url.clone(),
                     self.user.clone(),
-                );
+                )
+                .with_fallbacks(fallbacks);
                 match ledger.open(r) {
                     Ok(()) | Err(hashu_core::redemption::LedgerError::Duplicate(_)) => {}
                     Err(e) => bail!("open expired-epoch redemption: {e}"),
@@ -350,6 +633,9 @@ impl ExpiredPool {
                         if !r.is_finished() {
                             all_done = false;
                             running.push(rid);
+                            if serving.is_none() {
+                                serving = self.serving_mint(&r, ledger.serving_pool(&rid));
+                            }
                         }
                     }
                     None => all_done = false,
@@ -363,13 +649,21 @@ impl ExpiredPool {
             self.pots.set_mined(id, mined).map_err(anyhow::Error::msg)?;
         }
 
-        // Hold the pool's proven rate: cap at a multiple of what held.
+        // Hold each pool's proven rate: cap at a multiple of what held at
+        // the pool the work goes to now. A switch to another pool starts
+        // its rate afresh.
+        let serving = serving.unwrap_or_else(|| self.config.mint_url.clone());
         if !running.is_empty() {
-            if let Some(rate) = self.ramp.lock().unwrap().observe(now, delivered) {
-                self.pots.raise_proven(rate);
+            let mut ramp = self.ramp.lock().unwrap();
+            if ramp.0.as_deref() != Some(serving.as_str()) {
+                *ramp = (Some(serving.clone()), Ramp::default());
+            }
+            if let Some(rate) = ramp.1.observe(now, delivered) {
+                self.pots.raise_proven_at(&serving, rate);
             }
         }
-        let cap = cap_for(self.pots.proven_hps()).map(|c| c / running.len().max(1) as f64);
+        let cap =
+            cap_for(self.pots.proven_hps_at(&serving)).map(|c| c / running.len().max(1) as f64);
         for rid in &running {
             router.set_rate_cap(*rid, cap);
         }
@@ -380,7 +674,7 @@ impl ExpiredPool {
         };
         let collected = self.collect(&id).await;
         if let Err(e) = &collected {
-            tracing::warn!(error = %e, mint = %self.config.mint_url, "designated pool: collecting ehash failed");
+            tracing::warn!(error = %e, "designated pool: collecting ehash failed");
         }
         let pot = self.pots.get(&id).expect("the active pot exists");
         let due = pot
@@ -393,23 +687,73 @@ impl ExpiredPool {
         Ok(())
     }
 
-    /// Mint every share quote the key has at the pool and file it under
-    /// `target`, the pot being mined: one key, but each epoch's ehash moves
-    /// into its own pot as it is collected. Ehash earned while no pot is
-    /// mining waits at the pool.
+    /// The pool mint a tranche's hashrate goes to now: the pool at index
+    /// `serving` of its own pools, matched by stratum URL to the pools
+    /// configured.
+    fn serving_mint(&self, r: &Redemption, serving: Option<usize>) -> Option<String> {
+        let url = r.pools().get(serving?)?.pool_url.clone();
+        self.pools()
+            .into_iter()
+            .find(|(_, st)| *st == url)
+            .map(|(m, _)| m)
+    }
+
+    /// Mint every share quote the mine's keys have at every pool mint it
+    /// mined into, and file them under `target`, the pot being mined: one
+    /// key per pool, but each epoch's ehash moves into its own pot as it is
+    /// collected. Ehash earned while no pot is mining waits at the pool. A
+    /// configured pool that doesn't answer fails the pass (the pot waits to
+    /// settle); a pool no longer configured only logs.
     async fn collect(&self, target: &str) -> Result<u64, String> {
-        let mint_pubkey = self.mint_pubkey().await?;
-        let quotes = self.client.mintable_quotes(&self.key, &mint_pubkey).await?;
+        let configured: Vec<String> = self.pools().into_iter().map(|(m, _)| m).collect();
+        let mut mints = configured.clone();
+        for m in self.pots.mined_mints() {
+            if !mints.contains(&m) {
+                mints.push(m);
+            }
+        }
         let mut got = 0;
-        for q in quotes {
-            let proofs = self.client.mint(&q, q.mintable(), &self.key).await?;
-            got += hashpool::total(&proofs);
-            self.pots.deposit(target, &q.unit, proofs)?;
+        let mut failed = Vec::new();
+        for m in mints {
+            match self.collect_at(&m, target).await {
+                Ok(n) => got += n,
+                Err(e) if configured.contains(&m) => failed.push(format!("{m}: {e}")),
+                Err(e) => {
+                    tracing::warn!(mint = %m, error = %e, "collecting ehash from a former designated pool failed")
+                }
+            }
         }
         if got > 0 {
             tracing::info!(ehash = got, keyset = %target, "collected ehash for an expired epoch");
         }
+        if failed.is_empty() {
+            Ok(got)
+        } else {
+            Err(failed.join("; "))
+        }
+    }
+
+    async fn collect_at(&self, mint: &str, target: &str) -> Result<u64, String> {
+        let key = self.key_at(mint)?;
+        let client = self.client_at(mint);
+        let mint_pubkey = self.mint_pubkey(mint).await?;
+        let quotes = client.mintable_quotes(&key, &mint_pubkey).await?;
+        let mut got = 0;
+        for q in quotes {
+            let proofs = client.mint(&q, q.mintable(), &key).await?;
+            got += hashpool::total(&proofs);
+            self.pots
+                .deposit_from(target, Some(mint), &q.unit, proofs)?;
+        }
         Ok(got)
+    }
+
+    /// The pool mint `unit`'s ehash in `pot` is held at.
+    fn unit_mint(&self, pot: &Pot, unit: &str) -> String {
+        pot.unit_mints
+            .get(unit)
+            .cloned()
+            .unwrap_or_else(|| self.config.mint_url.clone())
     }
 }
 
@@ -422,8 +766,9 @@ impl ExpiredPool {
         let (keyset, pot) = self.pots.find_claim(id).ok_or("unknown claim")?;
         let claim = pot.claims[id].clone();
         if let Some((unit, plan)) = &claim.inflight {
-            let parts = self.client.finish_split(plan).await?;
-            self.finish(&keyset, id, unit, parts)?;
+            let mint = self.unit_mint(&pot, unit);
+            let parts = self.client_at(&mint).finish_split(plan).await?;
+            self.finish(&keyset, id, &mint, unit, parts)?;
         }
         let claim = self.pots.find_claim(id).expect("found above").1.claims[id].clone();
         for (unit, share) in &claim.share {
@@ -438,15 +783,14 @@ impl ExpiredPool {
                     "the pot holds {held} of {unit}; the claim is owed {share}"
                 ));
             }
-            let plan = self
-                .client
-                .plan_split(inputs, &[*share, held - share])
-                .await?;
+            let mint = self.unit_mint(&pot, unit);
+            let client = self.client_at(&mint);
+            let plan = client.plan_split(inputs, &[*share, held - share]).await?;
             if !self.pots.begin_split(&keyset, id, unit, plan.clone())? {
                 return Err("the pot changed; try again".into());
             }
-            let parts = self.client.finish_split(&plan).await?;
-            self.finish(&keyset, id, unit, parts)?;
+            let parts = client.finish_split(&plan).await?;
+            self.finish(&keyset, id, &mint, unit, parts)?;
         }
         Ok(self.pots.find_claim(id).expect("found above").1.claims[id].clone())
     }
@@ -455,12 +799,13 @@ impl ExpiredPool {
         &self,
         keyset: &str,
         id: &str,
+        mint: &str,
         unit: &str,
         mut parts: Vec<cdk::nuts::Proofs>,
     ) -> Result<(), String> {
         let rest = parts.pop().unwrap_or_default();
         let mine = parts.pop().unwrap_or_default();
-        let token = hashpool::token(&self.config.mint_url, unit, mine)?;
+        let token = hashpool::token(mint, unit, mine)?;
         self.pots.finish_unit(keyset, id, unit, token, rest)
     }
 }
@@ -474,12 +819,12 @@ fn pot_json(p: &Pot) -> Value {
         "mined": p.mined_ms.is_some(),
         "settled": p.settled,
         "ehash": p.held(),
+        "pools": p.unit_mints,
     })
 }
 
-/// Run [`ExpiredPool::tick`] every [`TICK`].
+/// Run the designated pool, whichever the operator has set, every [`TICK`].
 pub async fn run(
-    pool: Arc<ExpiredPool>,
     mint: Arc<Mint>,
     epochs: Arc<Epochs>,
     ledger: Arc<RedemptionLedger>,
@@ -489,6 +834,7 @@ pub async fn run(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        let Some(pool) = operator() else { continue };
         if let Err(e) = pool.tick(&mint, &epochs, &ledger, &router).await {
             tracing::error!(error = %e, "designated pool for expired epochs");
         }

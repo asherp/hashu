@@ -1592,3 +1592,201 @@ async fn operator_controls_held_ehash() {
         3000 - fee
     );
 }
+
+/// The designated pool for expired epochs, set while the mine runs: it
+/// needs epochs on, starts from the environment's, is checked, saved (and
+/// wins from then on), turns off without unsealing anything, and keeps its
+/// mint while a sealed epoch still needs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_expired_epoch_pool_is_set_checked_and_saved() {
+    use hashu_cli::operator::ExpiredPoolSetting;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start_full(false, Some(&path), None, "http://127.0.0.1:9", true).await;
+    // The only test here that sets the pool up: before it, no epochs.
+    let (code, v) = api.get("/api/expired-pool").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["available"], false);
+    let (code, v) = api.post("/api/expired-pool", json!({ "on": true })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("epochs on"), "{v}");
+    let pots = Arc::new(hashu_mint::expired_pot::Pots::open(None).unwrap());
+    hashu_cli::expired::init(&[7u8; 64], pots.clone());
+    // No pool configured: nothing to start, nothing to turn off.
+    hashu_cli::expired::start(None, true).unwrap();
+    assert!(hashu_cli::expired::operator().is_none());
+    let (code, v) = api.post("/api/expired-pool", json!({ "on": false })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["source"], Value::Null);
+
+    // The environment's pool shows until the operator saves one.
+    let pool_server = ehash_pool(true).await;
+    let pool = pool_server.uri();
+    api.controls.set_expired_pool_env(Some(ExpiredPoolSetting {
+        on: true,
+        mint: pool.clone(),
+        stratum: "stratum+tcp://pool.example:3333".into(),
+        worker: "hashu".into(),
+        backups: Vec::new(),
+    }));
+    let (_, v) = api.get("/api/expired-pool").await;
+    assert_eq!(v["available"], true);
+    assert_eq!(
+        (v["source"].as_str(), v["on"].as_bool()),
+        (Some("env"), Some(false))
+    );
+    assert_eq!(v["mint"], pool);
+    assert_eq!(v["current_epoch"], 10);
+    assert!(v["ends_at"].as_u64().unwrap() > 0);
+    assert_eq!(v["default_worker"], "hashu");
+
+    // Refused: bad input, and a mint that doesn't answer as an ehash pool.
+    for body in [
+        json!({ "on": "yes" }),
+        json!({ "on": true, "stratum": "http://pool:1" }),
+        json!({ "on": true, "mint": "ftp://x" }),
+        json!({ "on": true, "mint": "http://127.0.0.1:9" }),
+    ] {
+        let (code, v) = api.post("/api/expired-pool", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+    }
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/expired-pool")
+            .header("content-type", "application/json")
+            .body("{"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(hashu_cli::expired::operator().is_none());
+
+    // On, with the env's URLs and the operator's worker.
+    let (code, v) = api
+        .post(
+            "/api/expired-pool",
+            json!({ "on": true, "worker": " rig.1 " }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["source"].as_str(), v["on"].as_bool()),
+        (Some("settings"), Some(true))
+    );
+    assert_eq!(v["worker"], "rig1");
+    assert!(v["user"].as_str().unwrap().ends_with(".rig1"), "{v}");
+    assert_eq!(v["running_mint"], pool);
+    assert_eq!(v["backups"], json!([]));
+    assert_eq!(v["max_backups"], 3);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["expired_pool"]["on"], true);
+    assert_eq!(saved["expired_pool"]["mint"], pool);
+    let p = hashu_cli::expired::operator().unwrap();
+    assert!(p.sealing());
+    // The pass would set the first sealed epoch; say it did.
+    assert_eq!(pots.since_epoch(10), 10);
+
+    // Off: the pool goes (nothing is sealed), the setting stays.
+    let (code, v) = api.post("/api/expired-pool", json!({ "on": false })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["on"], false);
+    assert_eq!(v["mint"], pool);
+    assert!(hashu_cli::expired::operator().is_none());
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["expired_pool"]["on"], false);
+
+    // Back on: sealing starts again from the epoch running then.
+    let (code, v) = api.post("/api/expired-pool", json!({ "on": true })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["since_epoch"], Value::Null);
+    assert_eq!(v["worker"], "rig1");
+
+    // Backups: each checked, listed in order, kept when left out.
+    pots.open_epoch("ks9", 9, 0); // owing nothing: other tests share the pots
+    let other_server = ehash_pool(true).await;
+    for body in [
+        json!({ "on": true, "backups": "x" }),
+        json!({ "on": true, "backups": [{ "mint": other_server.uri() }] }),
+        json!({ "on": true, "backups": [{ "mint": pool, "stratum": "stratum+tcp://b.example:1" }] }),
+        json!({ "on": true, "backups": [{ "mint": "http://127.0.0.1:9", "stratum": "stratum+tcp://b.example:1" }] }),
+    ] {
+        let (code, v) = api.post("/api/expired-pool", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+    }
+    let (code, v) = api
+        .post(
+            "/api/expired-pool",
+            json!({ "on": true, "backups": [{ "mint": other_server.uri(), "stratum": "stratum+tcp://b.example:1" }] }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["backups"][0]["mint"], other_server.uri());
+    let p = hashu_cli::expired::operator().unwrap();
+    assert_eq!(p.pools().len(), 2);
+    // Any pool can change, even with an epoch sealed: its ehash stays
+    // where it was paid.
+    let (code, v) = api
+        .post(
+            "/api/expired-pool",
+            json!({ "on": true, "mint": other_server.uri(), "backups": [] }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["running_mint"], other_server.uri());
+    let (code, v) = api
+        .post("/api/expired-pool", json!({ "on": true, "mint": pool }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["backups"], json!([]));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved["expired_pool"].get("backups").is_none());
+    assert_eq!(v["sealed"]["ks9"]["owed_tih"], 0);
+    // ...but the stratum and worker can change: same key, same pots.
+    let before = hashu_cli::expired::operator().unwrap();
+    let (code, v) = api
+        .post(
+            "/api/expired-pool",
+            json!({ "on": true, "stratum": "stratum+ssl://pool.example:4333", "worker": "" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["worker"], "hashu");
+    let after = hashu_cli::expired::operator().unwrap();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(after.config.stratum_url, "stratum+ssl://pool.example:4333");
+    // Unchanged: the same pool stays.
+    let (code, _) = api.post("/api/expired-pool", json!({ "on": true })).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(Arc::ptr_eq(
+        &after,
+        &hashu_cli::expired::operator().unwrap()
+    ));
+
+    // Off with a sealed epoch owed: kept for it, sealing nothing new.
+    let (code, v) = api.post("/api/expired-pool", json!({ "on": false })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["on"], false);
+    let kept = hashu_cli::expired::operator().expect("kept for the sealed epoch");
+    assert!(!kept.sealing());
+    assert_eq!(v["sealed"]["ks9"]["epoch"], 9);
+
+    // A restart reads the saved choice over the environment's, and keeps
+    // the pool for the sealed epoch while off.
+    let again = MintControls::new(0);
+    again.set_expired_pool_env(Some(ExpiredPoolSetting {
+        on: true,
+        mint: "https://env.example".into(),
+        stratum: "stratum+tcp://env.example:3333".into(),
+        worker: String::new(),
+        backups: Vec::new(),
+    }));
+    again.persist_to(path.clone()).unwrap();
+    let (set, source) = again.expired_pool().unwrap();
+    assert_eq!(
+        (set.on, set.mint.as_str(), source),
+        (false, pool.as_str(), "settings")
+    );
+    let cfg = hashu_cli::expired::check(&set.mint, &set.stratum, &set.worker).unwrap();
+    hashu_cli::expired::start(Some(cfg.clone()), set.on).unwrap();
+    assert!(!hashu_cli::expired::operator().unwrap().sealing());
+    hashu_cli::expired::start(Some(cfg), true).unwrap();
+    assert!(hashu_cli::expired::operator().unwrap().sealing());
+}
