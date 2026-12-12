@@ -147,6 +147,11 @@ services:
       # alice.example.com); sign-up refuses reserved names (app, www, mint,
       # ...). Their old <name>.$HASHU_DOMAIN host keeps working.
       HASHU_SUPPLIER_DOMAIN: ${HASHU_SUPPLIER_DOMAIN:-}
+      # Other names of this mine (optional, space separated, e.g.
+      # mint.example.com): listed after https://$HASHU_DOMAIN, the primary,
+      # in the mine's info and Nostr listing; wallets that saved an alias
+      # fold it into the primary.
+      HASHU_MINE_ALIASES: ${HASHU_MINE_ALIASES:-}
       # Hosted-mint waitlist for miners at /waitlist/ (sign-ups in
       # /data/waitlist.jsonl, listed at /operator/waitlist). Off unless set.
       HASHU_WAITLIST: ${HASHU_WAITLIST:-false}
@@ -362,6 +367,9 @@ services:
       # Extra names that serve the same site with the splash page at /
       # (optional, space separated; needs A records on this machine).
       HASHU_EXTRA_DOMAINS: ${HASHU_EXTRA_DOMAINS:-}
+      # Other names of this mine (optional, space separated; A records
+      # here): served as the mine itself, never redirected.
+      HASHU_MINE_ALIASES: ${HASHU_MINE_ALIASES:-}
       # Supplier mints at *.$HASHU_SUPPLIER_DOMAIN (optional; wildcard DNS
       # record here). *.$HASHU_DOMAIN is always served too.
       HASHU_SUPPLIER_DOMAIN: ${HASHU_SUPPLIER_DOMAIN:-}

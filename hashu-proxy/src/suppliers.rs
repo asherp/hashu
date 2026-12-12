@@ -45,7 +45,7 @@ pub fn valid_name(name: &str) -> bool {
 #[rustfmt::skip]
 const RESERVED: &[&str] = &[
     // in use or planned on the operator's domain
-    "app", "www", "mint", "mints", "api", "docs", "doc", "status", "pool", "pools", "stratum",
+    "app", "www", "mint", "mints", "mine", "mines", "api", "docs", "doc", "status", "pool", "pools", "stratum",
     "sv2", "join", "waitlist", "checkout", "redeem", "compare", "slides", "reliability",
     "control", "mdk", "blog", "news", "dev", "test", "staging", "demo", "beta", "cdn", "static",
     "assets", "img", "media", "files", "download", "downloads", "relay", "nostr", "lnurl", "ln",
@@ -362,6 +362,8 @@ mod tests {
             "app",
             "www",
             "mint",
+            "mine",
+            "mines",
             "api",
             "docs",
             "status",

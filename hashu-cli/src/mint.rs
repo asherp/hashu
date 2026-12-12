@@ -149,6 +149,16 @@ pub struct RunArgs {
     /// keeps working. Unset or empty: `<name>.<mint host>`.
     #[arg(long, env = "HASHU_SUPPLIER_DOMAIN")]
     pub supplier_domain: Option<String>,
+    /// Other host names of this mine (e.g. `mint.example.com` next to the
+    /// primary `mine.example.com`), space or comma separated. They serve
+    /// the same mine with the same keysets, so tokens, wallets and payment
+    /// requests that name them work. They are listed in the mine's info
+    /// (NUT-06 `urls`) and Nostr listing after `--mint-url`, which stays
+    /// first (the primary; wallets that saved an alias fold it into the
+    /// primary), and supplier mints answer at `<name>.<alias>` too. Unset
+    /// or empty: none.
+    #[arg(long, env = "HASHU_MINE_ALIASES")]
+    pub mine_aliases: Option<String>,
     /// Directory for the mint database and seed (created if missing).
     #[arg(long, env = "HASHU_DATA_DIR", default_value = "hashu-data")]
     pub data_dir: PathBuf,
@@ -1263,6 +1273,11 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .mint_url
         .iter()
         .cloned()
+        .chain(
+            mine_aliases(&args)
+                .into_iter()
+                .map(|h| format!("https://{h}")),
+        )
         .chain(onion_url(args.onion_hostname_file.as_deref()))
         .collect();
     if !urls.is_empty() {
@@ -2131,6 +2146,7 @@ fn supplier_mints(
     Some(Tenants::new(
         TenantConfig {
             base,
+            alias_bases: mine_aliases(args),
             domain,
             dir: args.data_dir.join("mints"),
             ledger: ledger.clone(),
@@ -2176,6 +2192,26 @@ fn mint_host(args: &RunArgs) -> Option<String> {
             u.host()
                 .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
         })
+}
+
+/// `--mine-aliases`: bare host names, lowercased, without trailing dots,
+/// in the order given, minus empties, duplicates and the mine's own host.
+pub(crate) fn mine_aliases(args: &RunArgs) -> Vec<String> {
+    let own = mint_host(args);
+    let mut out: Vec<String> = Vec::new();
+    for h in args
+        .mine_aliases
+        .as_deref()
+        .unwrap_or("")
+        .split(|c: char| c == ',' || c.is_whitespace())
+    {
+        let h = h.trim().trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty() || own.as_deref() == Some(h.as_str()) || out.contains(&h) {
+            continue;
+        }
+        out.push(h);
+    }
+    out
 }
 
 /// `--supplier-domain`, lowercased, without a trailing dot; `None` when

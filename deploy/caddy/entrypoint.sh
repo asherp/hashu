@@ -112,4 +112,30 @@ else
   echo "# supplier domain off (HASHU_SUPPLIER_DOMAIN unset)" > "$GEN/supplier-site.caddy"
 fi
 
+# Other names of the mine (HASHU_MINE_ALIASES): the Caddyfile serves each
+# like $HASHU_DOMAIN; here, supplier mints under each (<name>.<alias>), as
+# *.$HASHU_DOMAIN is for the primary name.
+: > "$GEN/alias-site.caddy"
+for alias in ${HASHU_MINE_ALIASES:-}; do
+  case "$alias" in
+    *[!A-Za-z0-9.-]*|.*|*..*) fail "HASHU_MINE_ALIASES must be bare host names like mint.example.com, space separated (got $alias)" ;;
+  esac
+  [ "$alias" = "$HASHU_DOMAIN" ] && fail "HASHU_MINE_ALIASES lists HASHU_DOMAIN ($alias): list only the mine's other names"
+  cat >> "$GEN/alias-site.caddy" <<SITE
+*.$alias {
+	tls {
+		on_demand
+	}
+	import security_headers
+	encode gzip
+	import units_page
+	import preview_image
+	handle {
+		reverse_proxy hashu:8085
+	}
+}
+SITE
+done
+[ -s "$GEN/alias-site.caddy" ] || echo "# no mine aliases (HASHU_MINE_ALIASES unset)" > "$GEN/alias-site.caddy"
+
 exec "$@"
