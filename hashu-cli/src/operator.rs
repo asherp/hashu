@@ -2331,6 +2331,44 @@ fn heat_json(
 mod tests {
     use super::*;
 
+    /// The dashboard is split into the operator app's tabs: every tab has a
+    /// button and a panel, and every card sits in exactly one panel.
+    #[test]
+    fn page_has_one_panel_per_tab_and_every_card_in_a_panel() {
+        let page = PAGE_HTML.as_str();
+        for tab in [
+            "overview",
+            "redemptions",
+            "stock",
+            "planner",
+            "messages",
+            "prices",
+        ] {
+            assert!(
+                page.contains(&format!("data-tab=\"{tab}\"")),
+                "{tab} button"
+            );
+            assert_eq!(
+                page.matches(&format!("id=\"tab-{tab}\"")).count(),
+                1,
+                "{tab} panel"
+            );
+        }
+        let body = &page
+            [page.find("<nav class=\"tabs\"").expect("tab bar")..page.find("</main>").unwrap()];
+        for card in [
+            "h-rate", "h-red", "h-list", "h-inbox", "h-plan", "h-supply", "h-ctl", "h-ehash",
+            "h-cap", "h-live", "h-mrr", "h-nh", "h-heat", "h-eff", "h-test", "h-obl", "h-proxy",
+        ] {
+            assert_eq!(
+                body.matches(&format!("aria-labelledby=\"{card}\"")).count(),
+                1,
+                "{card}"
+            );
+        }
+        assert!(!page.contains("/*HASHU_AMOUNT_JS*/"));
+    }
+
     #[test]
     fn trusted_sat_mints_are_normalized_capped_and_saved() {
         assert!(normalize_mint_url("mint.example").is_err());
