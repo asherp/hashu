@@ -87,6 +87,18 @@
 //!   [`hashu_proxy::efficiency`]); a rig with none has no efficiency and
 //!   the mine assumes nothing for it. Saved with the settings below.
 //!
+//! - `GET /api/expired-pool`: the designated pool for expired epochs (see
+//!   [`crate::expired`]): whether it is on, the pool, where the setting
+//!   comes from (`settings` or `env`), the epochs sealed so far and the
+//!   first epoch it seals. `POST /api/expired-pool`
+//!   `{ "on": true, "mint": url, "stratum": url, "worker"?: name }` checks
+//!   the pool's mint (it must publish `/v1/ehash/epochs`) and turns it on:
+//!   every epoch that ends from then on, starting with the current one, is
+//!   sealed and mined into the pool. `{ "on": false }` stops sealing new
+//!   epochs (the pool is kept, for epochs already sealed and for turning it
+//!   back on). Saved with the settings below; the saved choice wins over
+//!   `HASHU_EXPIRED_POOL_*`.
+//!
 //! `POST /api/controls` settings are saved to `operator-settings.json` in the
 //! data dir and capacity to `capacity.json`, so both survive a restart; a
 //! saved value wins over its command-line flag.
@@ -212,6 +224,13 @@ pub struct MintControls {
     /// [`hashu_proxy::efficiency`]): what the mine reports as its
     /// efficiency. A rig not listed has none, and nothing is assumed.
     pub rig_efficiency: Arc<RigEfficiency>,
+    /// The designated pool for expired epochs as the operator set it (see
+    /// [`crate::expired`]). Unset: the environment's, if any.
+    expired_pool: Mutex<Option<ExpiredPoolSetting>>,
+    /// The designated pool from the environment
+    /// (`HASHU_EXPIRED_POOL_*`): where the mine starts until the operator
+    /// sets one.
+    expired_pool_env: Mutex<Option<ExpiredPoolSetting>>,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
@@ -226,6 +245,21 @@ pub const MAX_SAT_MELT_AT_SATS: u64 = 100_000_000;
 
 /// Most ehash pools an operator can trust at once.
 pub const MAX_TRUSTED_EHASH_MINTS: usize = 20;
+
+/// The designated pool for expired epochs, as saved: the pool and whether
+/// ended epochs are sealed into it. Off keeps the pool, for epochs sealed
+/// before and for turning it back on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExpiredPoolSetting {
+    pub on: bool,
+    /// The pool's mint (http(s)).
+    pub mint: String,
+    /// The pool's stratum endpoint.
+    pub stratum: String,
+    /// Worker after the mine's key in the pool's username.
+    #[serde(default)]
+    pub worker: String,
+}
 
 /// The operator settings saved to `operator-settings.json` in the data dir,
 /// so a restart keeps what the operator set in the GUI. Capacity (rentals,
@@ -258,6 +292,9 @@ struct SavedSettings {
     /// Operator-stated J/TH per worker name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rig_j_per_th: Option<BTreeMap<String, f64>>,
+    /// Designated pool for expired epochs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expired_pool: Option<ExpiredPoolSetting>,
 }
 
 impl MintControls {
@@ -278,6 +315,8 @@ impl MintControls {
             ehash_mints_off: Mutex::new(Vec::new()),
             sat_melt_at_sats: Mutex::new(None),
             rig_efficiency: Arc::new(RigEfficiency::new()),
+            expired_pool: Mutex::new(None),
+            expired_pool_env: Mutex::new(None),
             settings_path: Mutex::new(None),
         }
     }
@@ -343,6 +382,9 @@ impl MintControls {
                 tracing::warn!(path = %path.display(), "ignoring saved rig efficiency: {e}");
             }
         }
+        if let Some(p) = saved.expired_pool {
+            *self.expired_pool.lock().unwrap() = Some(p);
+        }
         match saved.price_source.as_deref().map(PriceMode::parse) {
             None => {}
             Some(Some(mode)) => {
@@ -386,6 +428,7 @@ impl MintControls {
             ehash_mints_off: Some(self.ehash_mints_off()),
             sat_melt_at_sats: self.sat_melt_at_sats(),
             rig_j_per_th: Some(self.rig_efficiency.stated()).filter(|m| !m.is_empty()),
+            expired_pool: self.expired_pool.lock().unwrap().clone(),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -395,6 +438,28 @@ impl MintControls {
         if let Err(e) = r {
             tracing::warn!(path = %path.display(), error = %e, "could not save operator settings");
         }
+    }
+    /// The designated pool for expired epochs and where it comes from
+    /// (`"settings"`: the operator set it; `"env"`: the environment's).
+    pub fn expired_pool(&self) -> Option<(ExpiredPoolSetting, &'static str)> {
+        if let Some(p) = self.expired_pool.lock().unwrap().clone() {
+            return Some((p, "settings"));
+        }
+        self.expired_pool_env
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|p| (p, "env"))
+    }
+    /// The designated pool from the environment, the starting value.
+    pub fn set_expired_pool_env(&self, p: Option<ExpiredPoolSetting>) {
+        *self.expired_pool_env.lock().unwrap() = p;
+    }
+    /// Save the operator's designated pool (it wins over the environment's
+    /// from now on). Applying it is [`crate::expired::apply`]'s job.
+    pub fn set_expired_pool(&self, p: ExpiredPoolSetting) {
+        *self.expired_pool.lock().unwrap() = Some(p);
+        self.save();
     }
     /// State (or with `None` clear) J/TH for several workers at once, and
     /// save. All or nothing.
@@ -899,6 +964,10 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
             "/api/rig-efficiency",
             get(rig_efficiency).post(set_rig_efficiency),
         )
+        .route(
+            "/api/expired-pool",
+            get(expired_pool).post(set_expired_pool),
+        )
         .fallback(proxy_control)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
@@ -1132,6 +1201,105 @@ async fn set_rig_efficiency(State(s): State<Arc<OperatorState>>, body: Bytes) ->
     }
     tracing::info!(changes = changes.len(), "operator changed rig efficiency");
     Json(rig_efficiency_json(&s)).into_response()
+}
+
+/// `GET /api/expired-pool`: the designated pool for expired epochs.
+async fn expired_pool(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(expired_pool_json(&s)).into_response()
+}
+
+fn expired_pool_json(s: &OperatorState) -> Value {
+    let set = s.controls.expired_pool();
+    let pool = crate::expired::operator();
+    let pots = crate::expired::pots();
+    let clock = s.checkout.epochs.as_ref().and_then(|e| e.clock());
+    let now_s = hashu_mint::capacity::now_ms() / 1000;
+    json!({
+        "available": crate::expired::available(),
+        "on": pool.as_ref().is_some_and(|p| p.sealing()),
+        "mint": set.as_ref().map(|(p, _)| &p.mint),
+        "stratum": set.as_ref().map(|(p, _)| &p.stratum),
+        "worker": set.as_ref().map(|(p, _)| &p.worker),
+        "source": set.as_ref().map(|(_, src)| *src),
+        "default_worker": hashu_mint::hashpool::DEFAULT_WORKER,
+        // The pool the mine runs now (sealed epochs still mine there while
+        // off), and its username there.
+        "running_mint": pool.as_ref().map(|p| &p.config.mint_url),
+        "user": pool.as_ref().map(|p| &p.user),
+        "since_epoch": pots.as_ref().and_then(|p| p.since()),
+        "current_epoch": clock.map(|c| c.current()),
+        "ends_at": clock.map(|c| now_s + c.blocks_left() * hashu_core::epoch::TARGET_BLOCK_SECS),
+        "sealed": pool.as_ref().map(|p| p.summary()["sealed"].clone()).unwrap_or_else(|| json!({})),
+        "mint_locked": pots.as_ref().and_then(|p| p.mint_in_use()),
+    })
+}
+
+/// `POST /api/expired-pool` `{ "on": true, "mint", "stratum", "worker"? }`
+/// or `{ "on": false }`: turn the designated pool for expired epochs on
+/// (checked first) or off. A field left out keeps what is set; off ignores
+/// the pool fields and keeps the pool for turning it back on.
+async fn set_expired_pool(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let Some(on) = v["on"].as_bool() else {
+        return bad(
+            "expected { \"on\": true, \"mint\": url, \"stratum\": url } or { \"on\": false }"
+                .into(),
+        );
+    };
+    if !crate::expired::available() {
+        return bad(
+            "a designated pool for expired epochs needs epochs on (HASHU_EPOCHS=true)".into(),
+        );
+    }
+    let prev = s.controls.expired_pool().map(|(p, _)| p);
+    if !on {
+        let Some(prev) = prev else {
+            return Json(expired_pool_json(&s)).into_response();
+        };
+        if let Err(e) = crate::expired::apply(None) {
+            return bad(e);
+        }
+        s.controls
+            .set_expired_pool(crate::operator::ExpiredPoolSetting { on: false, ..prev });
+        tracing::info!("operator turned the designated pool for expired epochs off");
+        return Json(expired_pool_json(&s)).into_response();
+    }
+    let field = |k: &str, old: Option<&String>| -> String {
+        v[k].as_str()
+            .map(str::to_string)
+            .or_else(|| old.cloned())
+            .unwrap_or_default()
+    };
+    let cfg = match crate::expired::check(
+        &field("mint", prev.as_ref().map(|p| &p.mint)),
+        &field("stratum", prev.as_ref().map(|p| &p.stratum)),
+        &field("worker", prev.as_ref().map(|p| &p.worker)),
+    ) {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
+    // A pool the mine isn't on yet is asked first: it must answer as one.
+    let running = crate::expired::operator().map(|p| p.config.mint_url.clone());
+    if running.as_deref() != Some(cfg.mint_url.as_str()) {
+        if let Err(e) = crate::ehash_swap::check_ehash_mint(&cfg.mint_url).await {
+            return bad(e);
+        }
+    }
+    if let Err(e) = crate::expired::apply(Some(cfg.clone())) {
+        return bad(e);
+    }
+    tracing::info!(mint = %cfg.mint_url, stratum = %cfg.stratum_url, worker = %cfg.worker, "operator turned the designated pool for expired epochs on");
+    s.controls
+        .set_expired_pool(crate::operator::ExpiredPoolSetting {
+            on: true,
+            mint: cfg.mint_url,
+            stratum: cfg.stratum_url,
+            worker: cfg.worker,
+        });
+    Json(expired_pool_json(&s)).into_response()
 }
 
 /// `GET /api/sat-mints`: the sat mints whose ecash the mine takes as

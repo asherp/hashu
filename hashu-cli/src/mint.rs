@@ -249,6 +249,8 @@ pub struct RunArgs {
     /// unredeemed are mined into this pool and holders get a pro-rata share
     /// of what it pays. Set with `--expired-pool-stratum`, or neither:
     /// without a pool, expired vouchers convert 1:1 to the current epoch.
+    /// Only the starting value: once the operator sets the pool (or turns
+    /// it off) in the operator GUI, the saved choice wins.
     #[arg(long, env = "HASHU_EXPIRED_POOL_MINT")]
     pub expired_pool_mint: Option<String>,
     /// The designated pool's stratum endpoint (e.g.
@@ -1226,6 +1228,14 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         &args.expired_pool_worker,
         args.epochs,
     )?;
+    // The environment's pool is where the mine starts until the operator
+    // sets one in the GUI (saved in operator-settings.json).
+    controls.set_expired_pool_env(expired_pool.map(|c| operator::ExpiredPoolSetting {
+        on: true,
+        mint: c.mint_url,
+        stratum: c.stratum_url,
+        worker: c.worker,
+    }));
     let db_path = args.data_dir.join("mint.sqlite");
     let db = Arc::new(
         cdk_sqlite::MintSqliteDatabase::new(db_path.to_string_lossy().as_ref())
@@ -1321,28 +1331,25 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     };
     // Expired epochs mined into a designated pool (#228), and the
     // `expired` melt that claims a share of what it pays.
-    let expired = match &expired_pool {
-        Some(cfg) => {
-            let p = Arc::new(crate::expired::ExpiredPool::open(
-                cfg.clone(),
-                &seed,
-                &args.data_dir,
-            )?);
-            builder
-                .add_payment_processor(
-                    tih_unit(),
-                    PaymentMethod::Custom(hashu_mint::expired_pot::METHOD.into()),
-                    MintMeltLimits::new(1, args.max_tih),
-                    hashu_mint::detail::public(hashu_mint::expired_pot::ExpiredClaimer::new(
-                        p.pots.clone(),
-                    )),
-                )
-                .await
-                .context("register expired-epoch claims")?;
-            Some(p)
-        }
-        None => None,
-    };
+    // With epochs on the operator can set (or change) the pool while the
+    // mine runs, so the pots and the claim method are always there.
+    if epochs.is_some() {
+        let pots = Arc::new(hashu_mint::expired_pot::Pots::open(Some(
+            args.data_dir.join("expired-ehash.json"),
+        ))?);
+        builder
+            .add_payment_processor(
+                tih_unit(),
+                PaymentMethod::Custom(hashu_mint::expired_pot::METHOD.into()),
+                MintMeltLimits::new(1, args.max_tih),
+                hashu_mint::detail::public(hashu_mint::expired_pot::ExpiredClaimer::new(
+                    pots.clone(),
+                )),
+            )
+            .await
+            .context("register expired-epoch claims")?;
+        crate::expired::init(&seed, pots);
+    }
 
     // Lightning: mint-only.
     let mut fake_lightning = false;
@@ -1811,20 +1818,27 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             on_rotate,
         ));
         tracing::info!(esplora = %args.epoch_esplora, "epochs on: vouchers dated to difficulty epochs");
-        if let Some(p) = &expired {
-            let p = p.clone();
-            let cfg = &p.config;
-            tracing::info!(mint = %cfg.mint_url, stratum = %cfg.stratum_url, user = %p.user, "expired epochs are mined into the designated pool");
-            router_methods.push(hashu_mint::expired_pot::METHOD.to_string());
-            crate::expired::set_operator(p.clone());
-            tokio::spawn(crate::expired::run(
-                p,
-                mint.clone(),
-                e.clone(),
-                ledger.clone(),
-                router.clone(),
-            ));
+        // The operator's saved choice wins over the environment's.
+        if let Some((set, source)) = controls.expired_pool() {
+            match crate::expired::check(&set.mint, &set.stratum, &set.worker) {
+                Ok(cfg) => crate::expired::start(Some(cfg), set.on)?,
+                Err(e) => tracing::warn!(
+                    source,
+                    "ignoring the designated pool for expired epochs: {e}"
+                ),
+            }
         }
+        if let Some(p) = crate::expired::operator() {
+            let cfg = &p.config;
+            tracing::info!(mint = %cfg.mint_url, stratum = %cfg.stratum_url, user = %p.user, sealing = p.sealing(), "expired epochs are mined into the designated pool");
+        }
+        router_methods.push(hashu_mint::expired_pot::METHOD.to_string());
+        tokio::spawn(crate::expired::run(
+            mint.clone(),
+            e.clone(),
+            ledger.clone(),
+            router.clone(),
+        ));
     }
     let mut app = cdk_axum::create_mint_router(mint.clone(), router_methods)
         .await

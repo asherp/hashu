@@ -409,6 +409,12 @@ fn all_rails_start_without_their_backends() {
     let suppliers = dir.path().join("suppliers.json");
     std::fs::write(&suppliers, "{}").unwrap();
     let suppliers = suppliers.to_str().unwrap().to_string();
+    // A saved designated pool that no longer checks out is left off.
+    std::fs::write(
+        dir.path().join("operator-settings.json"),
+        r#"{"expired_pool":{"on":true,"mint":"ftp://x","stratum":"stratum+tcp://pool.example:3333"}}"#,
+    )
+    .unwrap();
     let ops_db = std::env::var("HASHU_TEST_OPS_DB").unwrap_or_default();
     let esplora = fake_esplora("900000");
     let mut args = good_plus(&[
@@ -471,6 +477,11 @@ fn all_rails_start_without_their_backends() {
         );
     }
     assert!(op.contains("\"mint\""), "{op}");
+    let xp = get(&format!("http://{control}/api/expired-pool")).expect("expired pool");
+    let xp: serde_json::Value = serde_json::from_str(&xp).unwrap();
+    assert_eq!(xp["available"], true, "{xp}");
+    assert_eq!(xp["source"], "settings", "{xp}");
+    assert_eq!(xp["on"], false, "{xp}");
 
     let out = terminate(&mut child);
     assert!(
@@ -822,6 +833,10 @@ fn epochs_follow_the_chain_into_the_dashboard() {
     assert!(epochs.contains("446"), "{epochs}");
     assert!(epochs.contains("\"expired_pool\""), "{epochs}");
     assert!(epochs.contains("pool.example:3333"), "{epochs}");
+    let xp = get(&format!("http://{control}/api/expired-pool")).expect("expired pool");
+    let xp: serde_json::Value = serde_json::from_str(&xp).unwrap();
+    assert_eq!(xp["source"], "env", "{xp}");
+    assert_eq!(xp["on"], true, "{xp}");
     let plan = get(&format!("http://{listen}/v1/hashu/plan")).expect("plan");
     assert!(plan.contains("upcoming"), "{plan}");
     let plan = get(&format!("http://{control}/api/plan")).expect("operator plan");

@@ -1,9 +1,9 @@
 //! Expired epochs mined into a designated pool (#228).
 //!
 //! Hashu promises an epoch voucher's hashrate if its redemption starts in
-//! the voucher's epoch. With a designated pool configured
-//! (`HASHU_EXPIRED_POOL_MINT` + `HASHU_EXPIRED_POOL_STRATUM`, Hashpool
-//! first), what holders left unredeemed when an epoch ends is mined into
+//! the voucher's epoch. With a designated pool configured (Hashpool first;
+//! set by the operator at runtime, see [`apply`], or first from
+//! `HASHU_EXPIRED_POOL_MINT` + `HASHU_EXPIRED_POOL_STRATUM`), what holders left unredeemed when an epoch ends is mined into
 //! that pool on their behalf, and what the pool pays for it (Hashpool
 //! ehash) is kept for them:
 //!
@@ -11,7 +11,9 @@
 //!   1:1 or redeems as hashrate ([`sealed_refusal`]): its unspent TiH are
 //!   the pool work now, and the same work is never delivered twice.
 //!   Epochs that ended before the pool was configured keep the 1:1
-//!   conversion they were sold with.
+//!   conversion they were sold with, and so do epochs that end while the
+//!   operator has the pool turned off. Turning it off never unseals an
+//!   epoch already sealed: those are still mined and claimed.
 //! - **Owed.** The keyset's unspent TiH: what the mine signed on it (and
 //!   signed outside cdk, #126), minus every proof cdk recorded on it,
 //!   spent or pending. A redemption that started in the epoch and stops
@@ -40,7 +42,8 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -82,6 +85,45 @@ pub struct Config {
     pub worker: String,
 }
 
+/// Check a designated pool as the operator gives it: the pool's mint
+/// (http(s)) and its stratum endpoint. The worker suffix is cut to what a
+/// stratum username takes, [`hashpool::DEFAULT_WORKER`] if nothing is
+/// left.
+pub fn check(mint_url: &str, stratum_url: &str, worker: &str) -> Result<Config, String> {
+    let mint_url = mint_url.trim();
+    let stratum_url = stratum_url.trim();
+    if mint_url.is_empty() || stratum_url.is_empty() {
+        return Err("a designated pool needs both its mint URL and its stratum URL".into());
+    }
+    let http = mint_url.starts_with("https://") || mint_url.starts_with("http://");
+    if !http || hashpool::normalize_mint_url(mint_url).is_err() {
+        return Err(format!(
+            "the pool's mint must be an http(s) URL, got {mint_url:?}"
+        ));
+    }
+    if !hashu_mint::melt::is_routable_pool_url(stratum_url) {
+        return Err(format!(
+            "the pool's stratum must be stratum+tcp://host:port or stratum+ssl://host:port, got {stratum_url:?}"
+        ));
+    }
+    let worker: String = worker
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let worker = if worker.is_empty() {
+        hashpool::DEFAULT_WORKER.to_string()
+    } else {
+        worker
+    };
+    Ok(Config {
+        mint_url: mint_url.trim_end_matches('/').to_string(),
+        stratum_url: stratum_url.to_string(),
+        worker,
+    })
+}
+
 /// Read the designated pool from the mine's settings: both URLs or
 /// neither, and only with epochs on.
 pub fn config(
@@ -105,18 +147,9 @@ pub fn config(
     if !epochs {
         bail!("a designated pool for expired epochs (HASHU_EXPIRED_POOL_*) needs epochs on (HASHU_EPOCHS=true)");
     }
-    let http = mint_url.starts_with("https://") || mint_url.starts_with("http://");
-    if !http || hashpool::normalize_mint_url(mint_url).is_err() {
-        bail!("HASHU_EXPIRED_POOL_MINT must be an http(s) URL, got {mint_url:?}");
-    }
-    if !hashu_mint::melt::is_routable_pool_url(stratum_url) {
-        bail!("HASHU_EXPIRED_POOL_STRATUM must be stratum+tcp://host:port or stratum+ssl://host:port, got {stratum_url:?}");
-    }
-    Ok(Some(Config {
-        mint_url: mint_url.trim_end_matches('/').to_string(),
-        stratum_url: stratum_url.to_string(),
-        worker: worker.trim().to_string(),
-    }))
+    check(mint_url, stratum_url, worker)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("HASHU_EXPIRED_POOL_*: {e}"))
 }
 
 /// The hashrate the mine's own redemptions have held, for the pool's
@@ -167,7 +200,12 @@ pub struct ExpiredPool {
     /// ([`SETTLE_AFTER`]).
     pub settle_after: Duration,
     /// One claim payout at a time: each takes a unit's proofs out of a pot.
-    paying: tokio::sync::Mutex<()>,
+    /// Shared with the pool this one replaced, if the operator changed it.
+    paying: Arc<tokio::sync::Mutex<()>>,
+    /// Whether epochs that end are sealed into the pool. Off: the operator
+    /// turned the pool off, and only epochs sealed before are still mined
+    /// and claimed.
+    sealing: AtomicBool,
 }
 
 impl std::fmt::Debug for ExpiredPool {
@@ -179,16 +217,125 @@ impl std::fmt::Debug for ExpiredPool {
     }
 }
 
-static OPERATOR: OnceLock<Arc<ExpiredPool>> = OnceLock::new();
+static OPERATOR: RwLock<Option<Arc<ExpiredPool>>> = RwLock::new(None);
 
 /// Make `p` the operator mine's designated pool.
 pub fn set_operator(p: Arc<ExpiredPool>) {
-    let _ = OPERATOR.set(p);
+    *OPERATOR.write().unwrap() = Some(p);
 }
 
 /// The operator mine's designated pool, when configured.
 pub fn operator() -> Option<Arc<ExpiredPool>> {
-    OPERATOR.get().cloned()
+    OPERATOR.read().unwrap().clone()
+}
+
+/// What the mine needs to set up a designated pool while it runs: its
+/// seed (for the pool key) and its pots. Set once at startup, with epochs
+/// on ([`init`]).
+struct Runtime {
+    seed: Vec<u8>,
+    pots: Arc<Pots>,
+}
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+/// Let the operator set a designated pool while the mine runs: with epochs
+/// on, the mine keeps its pots in `pots` and derives the pool key from
+/// `seed`.
+pub fn init(seed: &[u8], pots: Arc<Pots>) {
+    let _ = RUNTIME.set(Runtime {
+        seed: seed.to_vec(),
+        pots,
+    });
+}
+
+/// Whether this mine can have a designated pool (epochs on).
+pub fn available() -> bool {
+    RUNTIME.get().is_some()
+}
+
+/// The pots this mine keeps, with epochs on.
+pub fn pots() -> Option<Arc<Pots>> {
+    RUNTIME.get().map(|r| r.pots.clone())
+}
+
+/// Set the designated pool at startup: `config` as saved (or from the
+/// environment), sealing new epochs when `on`. Off with sealed epochs still
+/// owed, the pool stays set up for them, sealing nothing new.
+pub fn start(config: Option<Config>, on: bool) -> anyhow::Result<()> {
+    let Some(rt) = RUNTIME.get() else {
+        return Ok(());
+    };
+    let Some(config) = config else {
+        return Ok(());
+    };
+    if !on && rt.pots.all().is_empty() {
+        return Ok(());
+    }
+    let p = ExpiredPool::with_pots(config, &rt.seed, rt.pots.clone(), None)?;
+    p.set_sealing(on);
+    set_operator(Arc::new(p));
+    Ok(())
+}
+
+/// The operator turns the designated pool on (`Some`) or off (`None`)
+/// while the mine runs.
+///
+/// - On after off: epochs that end from now on are sealed, starting with
+///   the one running now; epochs that ended while off keep 1:1.
+/// - A different pool mint means a different key there, so it is refused
+///   while a sealed epoch still mines there or holds ehash for holders
+///   ([`Pots::mint_in_use`]). Stratum and worker change freely: what is
+///   mining now finishes where it started.
+/// - Off: nothing more is sealed. Sealed epochs still owed stay mined and
+///   claimable at the pool they were sealed into.
+pub fn apply(config: Option<Config>) -> Result<(), String> {
+    let rt = RUNTIME
+        .get()
+        .ok_or("a designated pool for expired epochs needs epochs on (HASHU_EPOCHS=true)")?;
+    let mut slot = OPERATOR.write().unwrap();
+    let cur = slot.clone();
+    let Some(config) = config else {
+        if let Some(p) = cur {
+            if rt.pots.all().is_empty() {
+                *slot = None;
+            } else {
+                p.set_sealing(false);
+            }
+        }
+        return Ok(());
+    };
+    let was_sealing = cur.as_ref().is_some_and(|p| p.sealing());
+    let same_mint = cur
+        .as_ref()
+        .is_some_and(|p| p.config.mint_url == config.mint_url);
+    if !same_mint {
+        if let Some(why) = rt.pots.mint_in_use() {
+            return Err(why);
+        }
+    }
+    let p = match cur {
+        Some(p) if p.config == config => p,
+        cur => {
+            let p = ExpiredPool::with_pots(
+                config,
+                &rt.seed,
+                rt.pots.clone(),
+                cur.map(|p| p.paying.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+            if !same_mint {
+                rt.pots.reset_proven();
+            }
+            Arc::new(p)
+        }
+    };
+    p.set_sealing(true);
+    if !was_sealing {
+        rt.pots.restart_since();
+    }
+    *slot = Some(p);
+    Ok(())
 }
 
 /// TiH of sealed epochs still in holders' hands (owed as pool work, so
@@ -207,9 +354,20 @@ impl ExpiredPool {
     /// Set up the pool for a mine with seed `seed` keeping its files in
     /// `data_dir`.
     pub fn open(config: Config, seed: &[u8], data_dir: &Path) -> anyhow::Result<Self> {
+        let pots = Arc::new(Pots::open(Some(data_dir.join("expired-ehash.json")))?);
+        Self::with_pots(config, seed, pots, None)
+    }
+
+    /// Set up the pool over `pots`, sharing `paying` with the pool it
+    /// replaces.
+    fn with_pots(
+        config: Config,
+        seed: &[u8],
+        pots: Arc<Pots>,
+        paying: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) -> anyhow::Result<Self> {
         let key = hashpool::derive_key(seed, &config.mint_url, 0).map_err(anyhow::Error::msg)?;
         let user = hashpool::stratum_user(&key, &config.worker);
-        let pots = Arc::new(Pots::open(Some(data_dir.join("expired-ehash.json")))?);
         Ok(Self {
             client: hashpool::Client::new(&config.mint_url),
             config,
@@ -219,8 +377,21 @@ impl ExpiredPool {
             mint_pubkey: Mutex::new(None),
             ramp: Mutex::new(Ramp::default()),
             settle_after: SETTLE_AFTER,
-            paying: tokio::sync::Mutex::new(()),
+            paying: paying.unwrap_or_default(),
+            sealing: AtomicBool::new(true),
         })
+    }
+
+    /// Whether epochs that end are sealed into the pool now.
+    pub fn sealing(&self) -> bool {
+        self.sealing.load(Ordering::Relaxed)
+    }
+
+    /// Seal epochs that end from now on (`true`), or stop sealing new ones.
+    /// Turning it back on is [`apply`]'s job, which also restarts the
+    /// first sealed epoch at the current one.
+    pub fn set_sealing(&self, on: bool) {
+        self.sealing.store(on, Ordering::Relaxed);
     }
 
     /// The epoch of sealed keyset `id`, if it is one.
@@ -253,6 +424,8 @@ impl ExpiredPool {
         json!({
             "mint": self.config.mint_url,
             "stratum": self.config.stratum_url,
+            "sealing": self.sealing(),
+            "since_epoch": self.pots.since(),
             "sealed": pots,
         })
     }
@@ -279,14 +452,19 @@ impl ExpiredPool {
             return Ok(());
         };
         let current = clock.current();
-        let since = self.pots.since_epoch(current);
+        // Turned off: nothing new is sealed, but sealed epochs still count.
+        let since = self.sealing().then(|| self.pots.since_epoch(current));
         let now = now_ms();
 
         // Seal and count every epoch that ended since the pool was set.
         let issued = mint.total_issued().await?;
         let dated = epochs.dated();
         for (id, epoch) in epochs.keysets() {
-            if epoch >= current || epoch < since {
+            if epoch >= current {
+                continue;
+            }
+            let sealed = self.pots.get(&id).is_some();
+            if !sealed && !since.is_some_and(|s| epoch >= s) {
                 continue;
             }
             let kid: cdk::nuts::Id = id.parse().context("keyset id")?;
@@ -478,8 +656,8 @@ fn pot_json(p: &Pot) -> Value {
 }
 
 /// Run [`ExpiredPool::tick`] every [`TICK`].
+/// Run the designated pool, whichever the operator has set, every [`TICK`].
 pub async fn run(
-    pool: Arc<ExpiredPool>,
     mint: Arc<Mint>,
     epochs: Arc<Epochs>,
     ledger: Arc<RedemptionLedger>,
@@ -489,6 +667,7 @@ pub async fn run(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        let Some(pool) = operator() else { continue };
         if let Err(e) = pool.tick(&mint, &epochs, &ledger, &router).await {
             tracing::error!(error = %e, "designated pool for expired epochs");
         }

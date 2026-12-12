@@ -655,3 +655,72 @@ async fn expired_vouchers_are_mined_into_the_designated_pool() {
     assert!(!r.status().is_success());
     drop(a);
 }
+
+/// Turned off by the operator, an ended epoch isn't sealed (it keeps 1:1);
+/// what was sealed before is still counted. Back on, sealing restarts at
+/// the epoch running then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_off_seals_nothing_new_and_back_on_starts_at_the_current_epoch() {
+    let cfg = hashu_cli::expired::config(
+        Some("http://127.0.0.1:9"),
+        Some("stratum+tcp://pool.example:3333"),
+        "hashu",
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let p = Arc::new(hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap());
+    let h = harness(p.clone()).await;
+    h.sync().await;
+    let router = Router::new("default:3333", h.ledger.clone());
+    let k10 = h.active();
+    let a = h.wallet().await;
+    buy(&a, 1024).await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(p.pots.since(), Some(10));
+    assert!(p.sealing());
+
+    // Off: epoch 10 ends unsealed.
+    p.set_sealing(false);
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    let k11 = h.active();
+    buy(&a, 1024).await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert!(p.pots.all().is_empty());
+    assert_eq!(p.refusal([k10.to_string().as_str()]), None);
+    assert_eq!(p.summary()["sealing"], false);
+
+    // Back on in epoch 11: 10 stays 1:1, 11 is sealed when it ends.
+    p.pots.restart_since();
+    p.set_sealing(true);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(p.pots.since(), Some(11));
+    h.epochs.set_clock(tip_in(12));
+    h.sync().await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert!(p.pots.get(&k10.to_string()).is_none());
+    assert_eq!(p.pots.get(&k11.to_string()).unwrap().owed_tih, 1024);
+
+    // Off again: epoch 12 ends unsealed, but sealed epoch 11 still counts.
+    p.set_sealing(false);
+    let k12 = h.active();
+    h.epochs.set_clock(tip_in(13));
+    h.sync().await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert!(p.pots.get(&k12.to_string()).is_none());
+    assert!(p.pots.get(&k11.to_string()).is_some());
+    assert!(p.refusal([k11.to_string().as_str()]).is_some());
+    assert!(p.pots.mint_in_use().unwrap().contains("epoch 11"));
+}

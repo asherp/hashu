@@ -284,6 +284,54 @@ impl Pots {
         current
     }
 
+    /// The first epoch mined into the pool, if one is set yet.
+    pub fn since(&self) -> Option<u64> {
+        self.inner.lock().unwrap().since_epoch
+    }
+
+    /// Forget the first epoch mined into the pool: the operator turned the
+    /// pool back on, so the next pass sets it to the epoch running then.
+    /// Epochs that ended while it was off keep their 1:1 conversion.
+    pub fn restart_since(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.since_epoch.take().is_some() {
+            self.save(&g);
+        }
+    }
+
+    /// Forget the proven rate: the pool (and so the key) changed.
+    pub fn reset_proven(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.proven_hps != 0.0 {
+            g.proven_hps = 0.0;
+            self.save(&g);
+        }
+    }
+
+    /// Why the pool's mint can't change now, if it can't: a pot still
+    /// mines there, or holds ehash there for holders to claim.
+    pub fn mint_in_use(&self) -> Option<String> {
+        let g = self.inner.lock().unwrap();
+        let busy = g
+            .pots
+            .values()
+            .filter(|p| !p.settled || p.held().values().any(|n| *n > 0))
+            .map(|p| p.epoch)
+            .collect::<Vec<_>>();
+        (!busy.is_empty()).then(|| {
+            let list = busy.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            let (what, verb) = if busy.len() == 1 {
+                ("expired epoch", "is")
+            } else {
+                ("expired epochs", "are")
+            };
+            format!(
+                "{what} {list} {verb} still being mined, or still holding ehash for holders to claim, at the current pool's mint. \
+                 It can change once every sealed epoch is mined and claimed"
+            )
+        })
+    }
+
     pub fn proven_hps(&self) -> f64 {
         self.inner.lock().unwrap().proven_hps
     }
@@ -743,6 +791,40 @@ mod tests {
         pots.raise_proven(3.0);
         pots.raise_proven(f64::NAN);
         assert_eq!(pots.proven_hps(), 5.0);
+    }
+
+    #[test]
+    fn the_operator_can_restart_since_and_the_mint_waits_for_pots() {
+        let pots = Pots::open(None).unwrap();
+        assert_eq!(pots.since(), None);
+        assert_eq!(pots.since_epoch(470), 470);
+        pots.restart_since();
+        pots.restart_since();
+        assert_eq!(pots.since(), None);
+        assert_eq!(pots.since_epoch(475), 475);
+        pots.raise_proven(5.0);
+        pots.reset_proven();
+        pots.reset_proven();
+        assert_eq!(pots.proven_hps(), 0.0);
+
+        // Nothing sealed: the mint can change.
+        assert_eq!(pots.mint_in_use(), None);
+        // Mining: it can't.
+        pots.open_epoch("ks", 470, 100);
+        assert!(pots.mint_in_use().unwrap().contains("epoch 470"));
+        // Settled with ehash left for holders: still can't.
+        pots.deposit("ks", "u", vec![proof(8)]).unwrap();
+        pots.settle("ks").unwrap();
+        assert!(pots.mint_in_use().is_some());
+        // Settled and empty: it can.
+        let empty = Pots::open(None).unwrap();
+        empty.open_epoch("a", 1, 10);
+        empty.open_epoch("b", 2, 10);
+        empty.settle("a").unwrap();
+        let why = empty.mint_in_use().unwrap();
+        assert!(why.starts_with("expired epoch 2 is"), "{why}");
+        empty.settle("b").unwrap();
+        assert_eq!(empty.mint_in_use(), None);
     }
 
     #[test]
