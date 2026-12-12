@@ -1009,6 +1009,8 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     let dir = tempfile::tempdir().unwrap();
     let mut p = hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap();
     p.settle_after = Duration::ZERO;
+    // The pool counts as failed at the first pass without progress.
+    p.failed_after = Duration::ZERO;
     let p = Arc::new(p);
     let _one = OPERATOR_LOCK.lock().await;
     hashu_cli::expired::set_operator(p.clone());
@@ -1057,8 +1059,18 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
-    // No ehash to claim while it mines: holder c's vouchers roll forward
-    // 1:1 into the current epoch instead.
+    // Being mined normally: holders wait for the ehash, no conversion.
+    let r = convert(c.clone(), c_held.clone(), 1024).await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(p.summary()["sealed"][&k10]["rolls_forward"], false);
+    // A pass with no work delivered: the pool has failed (after zero
+    // here), so there is no ehash to pay from and c's vouchers roll
+    // forward 1:1 into the current epoch.
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert!(p.pool_failed());
+    assert_eq!(p.summary()["sealed"][&k10]["rolls_forward"], true);
     let r = convert(c.clone(), c_held, 1024).await;
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
@@ -1078,6 +1090,7 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
+    assert!(!p.pool_failed(), "work delivered again");
     let pot = p.pots.get(&k10).unwrap();
     assert_eq!(pot.topup_tih, 2560);
     let r2 = pot.tranches[1].parse().unwrap();
