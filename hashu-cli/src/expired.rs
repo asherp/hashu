@@ -9,7 +9,10 @@
 //!
 //! - **Sealed.** Once the epoch ends, its keyset no longer swaps, converts
 //!   1:1 or redeems as hashrate ([`sealed_refusal`]): its unspent TiH are
-//!   the pool work now, and the same work is never delivered twice.
+//!   the pool work now. The exception: while an epoch has no ehash to
+//!   claim (still being mined, its pool not working, or a short pot's
+//!   ehash used up), its vouchers convert 1:1 into the current epoch, and
+//!   what they leave unclaimed goes to the other holders.
 //!   Epochs that ended before the pool was configured keep the 1:1
 //!   conversion they were sold with, and so do epochs that end while the
 //!   operator has the pool turned off. Turning it off never unseals an
