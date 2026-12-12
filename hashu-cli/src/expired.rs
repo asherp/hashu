@@ -943,6 +943,7 @@ fn pot_json(p: &Pot) -> Value {
         "claimable_tih": p.claimable_tih(),
         "rolling": p.rolling(),
         "rolled_tih": p.rolled_tih,
+        "tih_per": p.tih_per,
         "earned": p.earned,
         "mined": p.mined_ms.is_some(),
         "settled": p.settled,

@@ -663,13 +663,28 @@ async fn claim_inputs_ok(mint: &Mint, v: &Value) -> Result<(), String> {
         ));
     }
     let total: u64 = inputs.iter().filter_map(|p| p["amount"].as_u64()).sum();
-    if total != req.amount_tih {
+    // A short pot pays full value until its ehash runs out: a claim that
+    // takes the last of it may spend more, and the rest comes back 1:1 as
+    // change in the current epoch (NUT-08 blank outputs).
+    let pot = pool.pots.get(&keyset);
+    let takes_the_rest = pot
+        .as_ref()
+        .is_some_and(|p| p.full_value() && req.amount_tih == p.claimable_tih());
+    if total != req.amount_tih && !(takes_the_rest && total > req.amount_tih) {
         return Err(format!(
             "the inputs add up to {total} TiH; the claim is for {} TiH (no change is given)",
             req.amount_tih
         ));
     }
-    if v["outputs"].as_array().is_some_and(|o| !o.is_empty()) {
+    let outputs = v["outputs"].as_array().is_some_and(|o| !o.is_empty());
+    if total > req.amount_tih && !outputs {
+        return Err(format!(
+            "the last {} TiH of ehash leaves {} TiH to come back as change: send blank outputs (NUT-08)",
+            req.amount_tih,
+            total - req.amount_tih
+        ));
+    }
+    if total == req.amount_tih && outputs {
         return Err("a claim gives no change: send no outputs".into());
     }
     Ok(())

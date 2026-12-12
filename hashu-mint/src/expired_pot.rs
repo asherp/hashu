@@ -680,13 +680,15 @@ impl Pots {
         self.settle(keyset_id)
     }
 
-    /// Count what of rolling pot `keyset_id` was converted forward: its
-    /// unclaimed TiH beyond the `unspent_tih` still in holders' hands.
+    /// Count what of short pot `keyset_id` was converted forward (by a
+    /// conversion once its ehash ran out, or as change of the claim that
+    /// took the last of it): its unclaimed TiH beyond the `unspent_tih`
+    /// still in holders' hands.
     /// Answers the TiH rolled in all.
     pub fn count_rolled(&self, keyset_id: &str, unspent_tih: u64) -> Result<u64, String> {
         let mut g = self.inner.lock().unwrap();
         let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
-        if !pot.rolling() {
+        if !(pot.settled && pot.full_value()) {
             return Ok(pot.rolled_tih);
         }
         let gone = pot.unclaimed_tih().saturating_sub(unspent_tih);
