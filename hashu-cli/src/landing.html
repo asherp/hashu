@@ -127,6 +127,7 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
     <div class="stats" aria-live="polite">
       <div class="stat"><div class="k">Hashes available</div><div class="v" id="s-avail">—</div></div>
       <div class="stat"><div class="k">Hashrate</div><div class="v" id="s-rate">—</div></div>
+      <div class="stat" id="s-power-card" hidden><div class="k">Power</div><div class="v" id="s-power">—</div></div>
       <div class="stat" data-rail="bolt11" hidden><div class="k">Pay with Lightning</div><div class="v" id="s-price">—</div></div>
       <div class="stat" data-rail="usdt" hidden><div class="k">Pay with USDT</div><div class="v" data-usd-price>—</div></div>
       <div class="stat" data-rail="usdc" hidden><div class="k">Pay with USDC</div><div class="v" data-usd-price>—</div></div>
@@ -194,6 +195,7 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
           <dt>Info</dt><dd><a class="mono" href="/v1/info">/v1/info</a></dd>
           <dt>Keysets</dt><dd><a class="mono" href="/v1/keysets">/v1/keysets</a></dd>
           <dt>Checkout</dt><dd><a class="mono" href="/checkout/">/checkout/</a></dd>
+          <dt>Efficiency</dt><dd><a class="mono" href="/v1/hashu/efficiency">/v1/hashu/efficiency</a></dd>
         </dl>
       </div>
     </div>
@@ -279,6 +281,26 @@ function showRate(i) {
   $('s-rate').title = `${fmt(d.hashrate_hs / 1e12, 3)} TH/s`;
 }
 
+// Power draw and efficiency of the rigs, as the operator states them per
+// rig (GET /v1/hashu/efficiency). The mine reports null unless every rig
+// with a measured rate has a stated J/TH; then the card stays hidden
+// rather than show a guess.
+function fmtWatts(w) {
+  if (w >= 1e6) return { v: fmt(w / 1e6, w >= 1e8 ? 0 : 2), u: 'MW' };
+  if (w >= 1e3) return { v: fmt(w / 1e3, w >= 1e5 ? 0 : w >= 1e4 ? 1 : 2), u: 'kW' };
+  return { v: fmt(w, w >= 100 ? 0 : 1), u: 'W' };
+}
+function showPower(i) {
+  const e = i.efficiency || {};
+  const ok = e.basis === 'operator_stated' && e.j_per_th > 0 && e.watts > 0;
+  $('s-power-card').hidden = !ok;
+  if (!ok) return;
+  const w = fmtWatts(e.watts);
+  const eff = `${fmt(e.j_per_th, 1)} J/TH` + (e.j_per_tih > 0 ? `</div><div class="sub">${fmt(e.j_per_tih, 1)} J/TiH` : '');
+  $('s-power').innerHTML = `${w.v} <small>${w.u}</small><div class="sub">${eff}</div><div class="sub">stated by the operator</div>`;
+  $('s-power').title = `${fmt(e.watts, 1)} W at ${fmt(e.j_per_th, 2)} J/TH, from the efficiency the operator states for each rig (not measured by the mine)`;
+}
+
 async function load() {
   try {
     const r = await fetch('/checkout/api/info', { cache: 'no-store' });
@@ -313,6 +335,7 @@ async function load() {
       : inUnit(i.available_tih, k) + ` <small>${HASH_UNITS[k]}</small><div class="sub">of ${fmtHashes(i.capacity_tih || 0, k)} · ${inUnit(i.allocated_tih || 0, k)} allocated</div>`;
     $('s-avail').title = i.available_tih == null ? '' : `${fmt(i.available_tih)} TiH available of ${fmt(i.capacity_tih || 0)} TiH`;
     showRate(i);
+    showPower(i);
     const soldOut = i.available_tih === 0;
     $('s-sales').innerHTML = i.issuance_paused ? '<span class="pill no">paused</span>'
       : soldOut ? '<span class="pill no">sold out</span>' : '<span class="pill ok">open</span>';
