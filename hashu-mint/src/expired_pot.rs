@@ -14,7 +14,9 @@
 //!   ([`pro_rata`]), rounded down; whoever claims last takes the rest, so
 //!   rounding never strands ehash and never overpays.
 //! - **Settled.** Claims open once the epoch's work is fully mined and
-//!   collected.
+//!   collected, and what the pool paid covers what is owed
+//!   ([`coverage`]): work the pool didn't pay for (a new key's entry fee,
+//!   rejected shares) is mined again in top-up tranches first.
 //!
 //! The file is the only record of the proofs: it is written whole to a
 //! temporary file and renamed into place on every change.
@@ -60,6 +62,56 @@ pub struct Pot {
     /// listed is at the designated pool's (main) mint.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unit_mints: BTreeMap<String, String>,
+    /// Every ehash the pool paid for the epoch, by unit, including what
+    /// claims have taken out since: what the pool credited the work with.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earned: BTreeMap<String, u64>,
+    /// TiH mined on top of what is owed because the pool paid less than
+    /// the owed work ([`coverage`]).
+    #[serde(default)]
+    pub topup_tih: u64,
+    /// Settled after checking that the pool's pay covers what is owed (or
+    /// that it can't be checked, or top-ups are spent). A pot settled
+    /// before that check existed is reopened once to be checked.
+    #[serde(default)]
+    pub covered: bool,
+}
+
+/// What to do with a pot whose work is mined and collected, given what the
+/// pool paid for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    /// The pay covers what is owed, to within one ehash: settle.
+    Covered,
+    /// The pay can't be counted as work (no ehash, or a unit the pool
+    /// gives no share scale for): settle on the work sent, as before.
+    Unknown,
+    /// Short by this many TiH: mine them too before settling.
+    TopUp(u64),
+    /// Short by this many TiH, but top-ups already reached
+    /// [`MAX_TOPUP_SHARE`] of what is owed: settle short.
+    GiveUp(u64),
+}
+
+/// Top-ups stop once they reach this share of the epoch's owed TiH, so a
+/// pool that underpays every share can't keep the mine mining for it.
+pub const MAX_TOPUP_SHARE: f64 = 0.5;
+
+/// What to do with a pot owing `owed_tih`, topped up by `topup_tih` so
+/// far, whose pay counts as `earned` = (TiH it stands for, TiH in its
+/// largest ehash) when the pool publishes its scale.
+pub fn coverage(owed_tih: u64, topup_tih: u64, earned: Option<(u64, u64)>) -> Coverage {
+    let Some((earned_tih, per_ehash)) = earned else {
+        return Coverage::Unknown;
+    };
+    let short = owed_tih.saturating_sub(earned_tih);
+    if short == 0 || short < per_ehash {
+        return Coverage::Covered;
+    }
+    if (topup_tih + short) as f64 > owed_tih as f64 * MAX_TOPUP_SHARE {
+        return Coverage::GiveUp(short);
+    }
+    Coverage::TopUp(short)
 }
 
 /// One holder's claim: `amount_tih` of the epoch's vouchers spent for
@@ -111,6 +163,28 @@ impl Pot {
                 if let Some(h) = m.get_mut(u) {
                     *h = h.saturating_sub(*n);
                 }
+            }
+        }
+        m.retain(|_, n| *n > 0);
+        m
+    }
+
+    /// What the pool paid, counted from what the pot holds and what
+    /// claims took out: for pots filed before [`Pot::earned`] was kept.
+    fn count_earned(&self) -> BTreeMap<String, u64> {
+        let mut m: BTreeMap<String, u64> = self
+            .units
+            .iter()
+            .map(|(u, p)| (u.clone(), total(p)))
+            .collect();
+        for c in self.claims.values() {
+            for (u, n) in &c.share {
+                if c.tokens.contains_key(u) {
+                    *m.entry(u.clone()).or_default() += n;
+                }
+            }
+            if let Some((u, plan)) = &c.inflight {
+                *m.entry(u.clone()).or_default() += total(&plan.inputs);
             }
         }
         m.retain(|_, n| *n > 0);
@@ -200,10 +274,15 @@ pub struct Pots {
 impl Pots {
     /// Open the store at `path` (`None`: memory only, for tests).
     pub fn open(path: Option<PathBuf>) -> anyhow::Result<Self> {
-        let inner = match &path {
+        let mut inner: Persisted = match &path {
             Some(p) if p.exists() => serde_json::from_slice(&std::fs::read(p)?)?,
             _ => Persisted::default(),
         };
+        for pot in inner.pots.values_mut() {
+            if pot.earned.is_empty() {
+                pot.earned = pot.count_earned();
+            }
+        }
         Ok(Self {
             path,
             inner: Mutex::new(inner),
@@ -393,6 +472,7 @@ impl Pots {
         if let Some(m) = mint {
             pot.unit_mints.insert(unit.to_string(), m.to_string());
         }
+        *pot.earned.entry(unit.to_string()).or_default() += total(&proofs);
         pot.units
             .entry(unit.to_string())
             .or_default()
@@ -481,11 +561,45 @@ impl Pots {
         Ok(())
     }
 
-    /// Mark the epoch's work mined and collected: claims open.
+    /// Record top-up redemption `id` mining `tih` more of `keyset_id`'s
+    /// work because the pool paid less than what is owed.
+    pub fn add_topup(&self, keyset_id: &str, id: &str, tih: u64) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
+        if !pot.tranches.iter().any(|t| t == id) {
+            pot.tranches.push(id.to_string());
+            pot.topup_tih += tih;
+            pot.mined_ms = None;
+            self.save(&g);
+        }
+        Ok(())
+    }
+
+    /// Reopen every pot settled without checking that the pool's pay
+    /// covers it, so it is checked (and topped up) in its turn. Answers
+    /// their epochs.
+    pub fn reopen_unchecked(&self) -> Vec<u64> {
+        let mut g = self.inner.lock().unwrap();
+        let mut epochs = Vec::new();
+        for pot in g.pots.values_mut() {
+            if pot.settled && !pot.covered {
+                pot.settled = false;
+                epochs.push(pot.epoch);
+            }
+        }
+        if !epochs.is_empty() {
+            self.save(&g);
+        }
+        epochs
+    }
+
+    /// Mark the epoch's work mined and collected, and its pay checked:
+    /// claims open.
     pub fn settle(&self, keyset_id: &str) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap();
         let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
         pot.settled = true;
+        pot.covered = true;
         if g.active.as_deref() == Some(keyset_id) {
             g.active = None;
         }
@@ -886,6 +1000,109 @@ mod tests {
         pots.settle("ks2").unwrap();
         let e = pots.claim("ks2", "c2", 1).unwrap_err();
         assert!(e.contains("rounds to nothing"), "{e}");
+    }
+
+    #[test]
+    fn coverage_tops_up_what_the_pool_did_not_pay_for() {
+        // 1,543 ehash × 32 TiH against 51,595 owed: the live epoch 485.
+        assert_eq!(
+            coverage(51_595, 0, Some((1_543 * 32, 32))),
+            Coverage::TopUp(2_219)
+        );
+        // Within one ehash, or more than owed: covered.
+        assert_eq!(coverage(100, 0, Some((69, 32))), Coverage::Covered);
+        assert_eq!(coverage(100, 0, Some((200, 32))), Coverage::Covered);
+        // Can't count the pay as work: settle on the work sent.
+        assert_eq!(coverage(100, 0, None), Coverage::Unknown);
+        // Top-ups stop at half of what is owed.
+        assert_eq!(coverage(1000, 300, Some((800, 1))), Coverage::TopUp(200));
+        assert_eq!(coverage(1000, 400, Some((700, 1))), Coverage::GiveUp(300));
+    }
+
+    #[test]
+    fn earned_counts_every_deposit_and_old_pots_are_counted_on_open() {
+        let pots = Pots::open(None).unwrap();
+        pots.open_epoch("ks", 470, 64);
+        pots.deposit("ks", "u", vec![proof(4), proof(2)]).unwrap();
+        pots.deposit("ks", "v", vec![proof(1)]).unwrap();
+        assert_eq!(
+            pots.get("ks").unwrap().earned,
+            [("u".to_string(), 6), ("v".to_string(), 1)].into()
+        );
+
+        // A pot filed before `earned` was kept: what it holds, what claims
+        // were handed, and what a split under way took out.
+        let mut pot = Pot {
+            epoch: 471,
+            owed_tih: 10,
+            settled: true,
+            ..Default::default()
+        };
+        pot.units.insert("u".into(), vec![proof(8)]);
+        pot.claims.insert(
+            "paid".into(),
+            Claim {
+                amount_tih: 1,
+                share: [("u".to_string(), 2), ("w".to_string(), 3)].into(),
+                tokens: [("u".to_string(), "t".to_string())].into(),
+                inflight: None,
+            },
+        );
+        pot.claims.insert(
+            "splitting".into(),
+            Claim {
+                amount_tih: 1,
+                share: [("w".to_string(), 1)].into(),
+                tokens: Default::default(),
+                inflight: Some((
+                    "w".into(),
+                    SplitPlan {
+                        inputs: vec![proof(4)],
+                        keyset: cdk::nuts::KeySet {
+                            id: Id::from_str("009a1f293253e41e").unwrap(),
+                            unit: cdk::nuts::CurrencyUnit::Custom("w".into()),
+                            active: None,
+                            keys: cdk::nuts::Keys::new(Default::default()),
+                            input_fee_ppk: 0,
+                            final_expiry: None,
+                        },
+                        parts: vec![],
+                    },
+                )),
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("expired-ehash.json");
+        let file = Persisted {
+            pots: [("old".to_string(), pot)].into(),
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let pots = Pots::open(Some(path)).unwrap();
+        let pot = pots.get("old").unwrap();
+        assert_eq!(
+            pot.earned,
+            [("u".to_string(), 10), ("w".to_string(), 4)].into()
+        );
+        assert!(pot.settled && !pot.covered);
+
+        // Reopened once to be checked; settling marks it checked.
+        assert_eq!(pots.reopen_unchecked(), [471]);
+        assert!(!pots.get("old").unwrap().settled);
+        assert!(pots.reopen_unchecked().is_empty());
+        pots.add_topup("old", "r1", 5).unwrap();
+        pots.add_topup("old", "r1", 5).unwrap();
+        pots.set_mined("old", Some(1)).unwrap();
+        pots.add_topup("old", "r2", 3).unwrap();
+        let pot = pots.get("old").unwrap();
+        assert_eq!(
+            (pot.topup_tih, pot.tranches.len(), pot.mined_ms),
+            (8, 2, None)
+        );
+        assert!(pots.add_topup("nope", "r", 1).is_err());
+        pots.settle("old").unwrap();
+        assert!(pots.get("old").unwrap().covered);
+        assert!(pots.reopen_unchecked().is_empty());
     }
 
     #[test]

@@ -1880,7 +1880,8 @@ function xpEhashByPool (p, main) {
 }
 function xpStatus (p) {
   if (p.settled) return 'Claims open'
-  return p.mined ? 'Collecting ehash' : 'Mining'
+  if (p.mined) return 'Collecting ehash'
+  return p.topup_tih ? `Topping up ${fmtTih(p.topup_tih, 0)} TiH` : 'Mining'
 }
 function xpPotRows (sealed, main) {
   return [...sealed].sort((a, b) => b.epoch - a.epoch).map((p) => {
