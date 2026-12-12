@@ -8,9 +8,13 @@
 //! public URL host and the bind port, which is right only when nothing
 //! remaps the port.
 //!
-//! The same value is shown everywhere a rig owner is told where to point
-//! a miner: `/checkout/api/info`, the operator dashboard, the supplier
-//! join response and the waitlist page.
+//! The same value is shown wherever a rig owner is told where to point a
+//! miner: the operator dashboard, the supplier join response and a
+//! supplier's own `/api/supplier` when asked with its dashboard key. It is
+//! kept between the mine and its suppliers: buyers never need it (they
+//! redeem to their own pool), and publishing it would only tell strangers
+//! where the proxy listens. So `/checkout/api/info` and the public
+//! waitlist page leave it out.
 
 use std::net::SocketAddr;
 

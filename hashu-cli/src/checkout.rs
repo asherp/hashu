@@ -317,8 +317,6 @@ pub struct CheckoutState {
     /// Redeem only to `stratum+ssl://` or `stratum2+tcp://` pools
     /// (`HASHU_ENCRYPTED_POOLS_ONLY`).
     pub encrypted_pools_only: bool,
-    /// Where miners connect to this mint's proxy.
-    pub stratum: Option<crate::stratum_addr::StratumAddr>,
     /// Whether the mints' rigs are down: then a redeemer may stop before
     /// the minimum is delivered (see `hashu_core::availability`).
     pub rigs: Option<Arc<RigsDown>>,
@@ -380,7 +378,6 @@ impl CheckoutState {
             app_url: None,
             seller: None,
             encrypted_pools_only: false,
-            stratum: None,
             rigs: None,
             router: std::sync::OnceLock::new(),
             onchain: None,
@@ -456,12 +453,6 @@ impl CheckoutState {
     /// redeemer may stop before the floor is delivered.
     fn stop_waived(&self, r: &hashu_core::redemption::Redemption) -> bool {
         self.rigs_down_since(r).is_some() || r.paused_by == Some(Pauser::Operator)
-    }
-
-    /// The public Stratum address shown in `/checkout/api/info`.
-    pub fn with_stratum(mut self, stratum: crate::stratum_addr::StratumAddr) -> Self {
-        self.stratum = Some(stratum);
-        self
     }
 }
 
@@ -924,9 +915,6 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         // sale (HASHU_SELLER_NAME, and HASHU_TERMS_URL or `/terms/` with
         // HASHU_TERMS_FILE); null when unset.
         "seller": s.seller,
-        // Where miners point to sell through this mint: `{url, host,
-        // port}` (HASHU_STRATUM_URL); null when not known.
-        "stratum": s.stratum,
         "hashes_per_tih": HASHES_PER_TIH as f64,
         // The operator-stated efficiency of the rigs now (see
         // GET /v1/hashu/efficiency); its j_per_th is null unless every rig

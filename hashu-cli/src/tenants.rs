@@ -791,7 +791,7 @@ async fn supplier_cors(req: Request, next: Next) -> Response {
     res
 }
 
-async fn supplier_status(State(ctx): State<SupplierCtx>) -> Response {
+async fn supplier_status(State(ctx): State<SupplierCtx>, headers: HeaderMap) -> Response {
     let Some(tenants) = ctx.tenants() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -817,13 +817,15 @@ async fn supplier_status(State(ctx): State<SupplierCtx>) -> Response {
         "pays_by_lightning": s.lnurl.is_some(),
         "pays_onchain": s.xpub.is_some(),
         // Where this supplier's rigs connect, as `<name>.<rig>` with
-        // `pw=<secret>` (the operator app's "Add worker").
-        "stratum": {
+        // `pw=<secret>` (the operator app's "Add worker"). Only with the
+        // dashboard key: the mine's Stratum address stays between the
+        // mine and its suppliers, so the public status leaves it null.
+        "stratum": authorized(&tenants, &ctx.name, &headers).then(|| json!({
             "url": tenants.cfg.stratum.url,
             "host": tenants.cfg.stratum.host,
             "port": tenants.cfg.stratum.port,
             "user": format!("{}.<rig>", ctx.name),
-        },
+        })),
         "capacity": cap,
         "epochs": t.epochs.is_some(),
     }))
@@ -1540,6 +1542,16 @@ mod tests {
         assert_eq!(st["pays_by_lightning"], true);
         // No rigs online: not selling.
         assert_eq!(st["selling"], false);
+        // The mine's Stratum address is not public...
+        assert!(st["stratum"].is_null(), "{body}");
+        // ...but bob's dashboard key shows it, and a wrong key does not.
+        let (_, body) = send(&app, "GET", bob, "/api/supplier", Some(&key), None).await;
+        let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st["stratum"]["url"], "stratum+tcp://mint.example.com:3335");
+        assert_eq!(st["stratum"]["user"], "bob.<rig>");
+        let (_, body) = send(&app, "GET", bob, "/api/supplier", Some("nope"), None).await;
+        let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(st["stratum"].is_null(), "{body}");
         let (s, _) = send(&app, "GET", bob, "/", None, None).await;
         assert_eq!(s, StatusCode::OK);
         let (s, body) = send(&app, "GET", op, "/join/", None, None).await;

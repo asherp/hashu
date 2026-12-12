@@ -403,8 +403,9 @@ pub struct RunArgs {
     #[arg(long, default_value = "0.0.0.0:3333")]
     pub stratum_bind: SocketAddr,
     /// Public Stratum address miners connect to, e.g.
-    /// `stratum+tcp://mint.example.com:3335`: shown on the checkout info,
-    /// the operator dashboard, the waitlist and supplier sign-up. Unset:
+    /// `stratum+tcp://mint.example.com:3335`: shown only to the operator
+    /// (dashboard) and to suppliers (sign-up, and their dashboard with its
+    /// key), never on public pages or `/checkout/api/info`. Unset:
     /// the `--mint-url` host with the `--stratum-bind` port, which is
     /// wrong behind a port mapping (compose maps host 3335 to 3333).
     #[arg(long, env = "HASHU_STRATUM_URL")]
@@ -1619,7 +1620,6 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             terms_page.is_some(),
         )?)
         .with_encrypted_pools_only(args.encrypted_pools_only)
-        .with_stratum(stratum.clone())
         .with_rigs(rigs.clone())
         .with_onchain(onchain_rail.clone())
         .with_epochs(epochs.clone())
