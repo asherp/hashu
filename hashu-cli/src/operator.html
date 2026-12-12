@@ -57,6 +57,17 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 @media (min-width: 1100px) { .pair { grid-template-columns: 1fr 1fr; } }
 .cols { columns: 3 320px; column-gap: 16px; }
 .cols > .card { break-inside: avoid; margin-bottom: 16px; }
+.tabs { position: sticky; top: 0; z-index: 5; display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; background: var(--bg); border-bottom: 1px solid var(--line); margin: 0 -16px; padding: 0 16px; }
+.tabs::-webkit-scrollbar { display: none; }
+.tabs button { flex: none; font: inherit; font-weight: 600; color: var(--ink-3); background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 12px 8px; cursor: pointer; white-space: nowrap; }
+.tabs button:hover { color: var(--ink); }
+.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--brand); }
+.tabs button[hidden] { display: none; }
+.tabs .count { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 4px; border-radius: 999px; background: var(--brand); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+.panel { display: flex; flex-direction: column; gap: 16px; }
+.panel[hidden], .card[hidden] { display: none; }
+.panel > .cols { margin-bottom: -16px; }
+@media (max-width: 600px) { .tiles { gap: 8px; } .tile { padding: 8px 10px; } .tile b { font-size: 19px; } .tile small { font-size: 12px; } }
 .chart { position: relative; width: 100%; height: 240px; }
 .chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .chart .axis text { fill: var(--ink-3); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -215,7 +226,16 @@ td.num, th.num { text-align: right; }
     <div class="tile"><label>Price</label><b id="t-price">—</b><small id="t-price-sub">msat per PiH</small></div>
   </section>
 
-  <div class="pair">
+  <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+    <button type="button" role="tab" id="tabbtn-overview" data-tab="overview">Overview</button>
+    <button type="button" role="tab" id="tabbtn-redemptions" data-tab="redemptions">Redemptions <span class="count" id="tab-red-count" hidden></span></button>
+    <button type="button" role="tab" id="tabbtn-stock" data-tab="stock">Stock</button>
+    <button type="button" role="tab" id="tabbtn-planner" data-tab="planner" data-card="plan-card" hidden>Planner</button>
+    <button type="button" role="tab" id="tabbtn-messages" data-tab="messages" data-card="inbox-card" hidden>Messages <span class="count" id="tab-inbox-unread" hidden></span></button>
+    <button type="button" role="tab" id="tabbtn-prices" data-tab="prices">Prices &amp; sales</button>
+  </nav>
+
+<div class="panel" id="tab-overview" role="tabpanel" aria-labelledby="tabbtn-overview" hidden>
   <section class="card" aria-labelledby="h-rate">
     <div class="card-head">
       <h2 id="h-rate">Real-time hashrate</h2>
@@ -231,6 +251,30 @@ td.num, th.num { text-align: right; }
     <details class="note how"><summary>From accepted shares, in 30 s slots. Grey = offline.</summary><p>Estimated from accepted shares: each share of difficulty D is D × 2<sup>32</sup> hashes, counted in the 30 s slot where the pool accepted it, so each slot's rate is the work of its shares ÷ 30 s. Only finished slots are drawn and nothing is spread backwards, so a point never changes once it is on the chart. A rig does no work while it is disconnected (grey, <i>Offline</i> when no rig is connected) or while the daemon is down (light grey). The 1 and 5 min averages are trailing: each point is the work of the shares in the 1 or 5 min ending there, divided by the time the rig was connected in it. Each rig name (the Stratum user after its first dot; rigs sharing a name add up) is a band; the bands stack to the total line. Includes hashrate sent to the default pool and to redeemers.</p></details>
   </section>
 
+  <div class="cols">
+    <section class="card" aria-labelledby="h-heat">
+      <div class="card-head">
+        <h2 id="h-heat">Heat produced</h2>
+        <span class="pill rail" id="heat-src">estimate</span>
+      </div>
+      <dl class="kv" id="heat"></dl>
+      <div class="row">
+        <label for="heat-j">Default efficiency</label>
+        <input type="number" id="heat-j" step="0.5" min="1" max="500"> <span>J/TH</span>
+        <button class="act" id="btn-heat">Apply</button>
+      </div>
+      <p class="note">Miners turn almost all their power into heat, so heat ≈ work × J/TH; 1 TiH is 2<sup>40</sup> hashes ≈ 1.1 TH, so 1 TiH at <i>E</i> J/TH is about <i>E</i> × 1.1 J, and an hour of 1 TH/s (≈ 3,274 TiH) is <i>E</i> ÷ 1000 kWh. J/TH comes from each rental's rig name: a model (S21+, S21XP Hydro, S19j Pro…), else a make (Whatsminer, Antminer/ANT, Avalon) at a typical current machine, else the default above; weighted by TH/s.</p>
+    </section>
+
+    <section class="card" aria-labelledby="h-proxy">
+      <h2 id="h-proxy">Proxy</h2>
+      <dl class="kv" id="proxy"></dl>
+    </section>
+  </div>
+</div>
+
+<div class="panel" id="tab-redemptions" role="tabpanel" aria-labelledby="tabbtn-redemptions" hidden>
+  <div class="pair">
   <section class="card" aria-labelledby="h-red">
     <div class="card-head">
       <h2 id="h-red">Hashrate delivered to the redemption</h2>
@@ -242,8 +286,6 @@ td.num, th.num { text-align: right; }
     <p class="note">Hashrate integrated since the redemption opened: the TiH the redeemer's pool has received (1 TiH = 2<sup>40</sup> hashes = 256 difficulty-1 shares). The dashed line is the amount redeemed. Its rate and ETA are the work over the trailing Average set on the hashrate chart (at least 1 min). Each connected rig serves one redemption at a time, so with two open they split the rigs between them, not each rig's hashrate: the rigs on this one are listed above.</p>
   </section>
 
-  </div>
-
   <section class="card" aria-labelledby="h-list">
     <h2 id="h-list">Redemptions</h2>
     <div class="scroll" style="max-height:360px;overflow-y:auto">
@@ -253,71 +295,38 @@ td.num, th.num { text-align: right; }
       </table>
     </div>
   </section>
+  </div>
 
-  <section class="card" aria-labelledby="h-inbox" id="inbox-card" hidden>
-    <div class="card-head">
-      <h2 id="h-inbox">Messages <span class="unread" id="inbox-unread" hidden></span></h2>
-      <span class="sub mono" id="inbox-npub"></span>
-    </div>
-    <p class="note" id="inbox-note">Private Nostr messages (NIP-17) sent to this mine's key from wallets, live. Replies are signed by the mine.</p>
-    <div class="row new-dm"><input type="text" id="inbox-to" class="mono" placeholder="npub1… to message someone new" autocomplete="off" spellcheck="false"><button class="act" id="inbox-new">New message</button><span class="live" id="inbox-live" title="Live: new messages show up as they arrive"></span></div>
-    <div class="inbox">
-      <ul class="convs" id="inbox-convs"><li class="sub">No messages yet.</li></ul>
-      <div class="thread" id="inbox-thread" hidden>
-        <div class="row" style="justify-content:space-between"><b class="mono" id="inbox-peer"></b><a id="inbox-open" target="_blank" rel="noopener" class="sub">Open in Nostr</a></div>
-        <div class="bubbles" id="inbox-bubbles"></div>
-        <textarea id="inbox-text" maxlength="16000" placeholder="Reply as the mine"></textarea>
-        <div class="row"><button class="act primary" id="inbox-send">Send reply</button><span class="note" id="inbox-msg"></span></div>
-        <details class="send-hashes" id="dm-hashes">
-          <summary>Send hashes</summary>
-          <div class="row"><span class="ctl"><span class="note">Count in</span><span class="seg" id="dm-units"><button type="button" data-u="hash" class="on">PiH</button><button type="button" data-u="rate">TH/s/Day</button></span></span></div>
-          <div class="row chips" id="dm-chips"></div>
-          <div class="row"><input type="number" id="dm-amt" min="0" step="any" inputmode="decimal" value="1" aria-labelledby="dm-amt-label"> <span id="dm-amt-label">Pebihashes (PiH)</span></div>
-          <input type="text" id="dm-note" maxlength="1000" placeholder="Note (optional), e.g. Thanks for testing!" autocomplete="off">
-          <div class="row"><button class="act primary" id="dm-send-hashes">Send hashes</button><span class="note" id="dm-hashes-msg"></span></div>
-          <textarea id="dm-token" class="mono" rows="3" readonly hidden></textarea>
-        </details>
-      </div>
-    </div>
-  </section>
+  <div class="cols">
+    <section class="card" aria-labelledby="h-obl">
+      <h2 id="h-obl">Outstanding obligations</h2>
+      <dl class="kv" id="obl"></dl>
+    </section>
 
-  <section class="card" aria-labelledby="h-plan" id="plan-card" hidden>
-    <div class="card-head">
-      <h2 id="h-plan">Hashrate planner</h2>
+    <section class="card" aria-labelledby="h-test">
+      <h2 id="h-test">Test redemption</h2>
+      <p class="note">Issue TiH without a payment to rehearse a redemption. They are real vouchers: they count as owed until redeemed.</p>
+      <div class="row"><span class="ctl"><span class="note">Count in</span><span class="seg" id="test-units"><button type="button" data-u="hash" class="on" title="Hashes: TiH (2^40), PiH or EiH">PiH</button><button type="button" data-u="rate" title="Hashrate held for a day: 1 TH/s × 24 h">TH/s/Day</button></span></span></div>
+      <div class="row chips" id="test-chips"></div>
       <div class="row">
-        <span class="ctl"><label class="note" for="plan-unit">Unit</label>
-        <select id="plan-unit" aria-label="Planner unit"></select></span>
-        <span class="pill rail" id="plan-pill">—</span>
+        <input type="number" id="test-amt" min="0" step="any" inputmode="decimal" value="4" aria-labelledby="test-amt-label"> <span id="test-amt-label">Pebihashes (PiH)</span>
+        <button class="act" id="btn-test-mint">Issue test TiH</button>
       </div>
-    </div>
-    <div class="row sub" id="plan-meta"></div>
-    <div class="chart plan" id="c-plan" role="img" aria-label="Planned and delivered hashrate per epoch"></div>
-    <ul class="legend" aria-label="Series">
-      <li><span class="sw planned"></span>Planned</li>
-      <li><span class="sw fallback"></span>No plan: live average</li>
-      <li><span class="sw delivered"></span>Delivered (reliability record)</li>
-    </ul>
-    <div class="scroll">
-      <table>
-        <thead><tr><th>Epoch</th><th class="plan-wide">Starts</th><th class="u-plan">Planned</th><th class="num u-sells">Sells on</th><th class="num plan-wide">In horizon</th><th class="num plan-wide">Capacity</th><th class="num plan-wide">Sold</th><th class="num">Free</th></tr></thead>
-        <tbody id="plan-rows"></tbody>
-      </table>
-    </div>
-    <div class="row">
-      <button class="act primary" id="btn-plan">Save plan</button>
-      <button class="act" id="btn-plan-reset">Discard changes</button>
-      <span class="note" id="plan-note"></span>
-    </div>
-    <h2>Planned vs delivered</h2>
-    <div class="scroll">
-      <table>
-        <thead><tr><th>Epoch</th><th>Ran</th><th class="num u-plan">Planned</th><th class="num u-deliv">Delivered</th><th class="num">Of plan</th><th class="num plan-wide">Hours in record</th></tr></thead>
-        <tbody id="plan-hist"></tbody>
-      </table>
-    </div>
-    <p class="note">Enter the hashrate you plan to run in each coming difficulty epoch (2,016 blocks, about two weeks): a build-out, rigs coming online or going away. Pick the unit above: a rate (TH/s, PH/s) or the work of a whole epoch (THh, PHh, THd, PHd, TiH; 1 THd is 1 TH/s for a day). Each epoch starts out filled with your live average × two weeks; only the epochs you change are saved. Future epochs then sell against the plan × the part of the epoch your horizon covers, less what is already sold into them. Epochs without a plan sell on the live average. The current epoch always sells on what your rigs measure, and a plan freezes when its epoch starts. A cut is refused if the epoch would owe more than it can deliver. The plan is public at <a href="v1/hashu/plan" class="mono" id="plan-link">/v1/hashu/plan</a>, next to what each epoch delivered according to your <a href="reliability/" id="plan-rec">hourly reliability record</a>: buyers price the promise by how well you keep it.</p>
-  </section>
+      <div class="slider" hidden><input type="range" id="test-slider" min="0" max="1000" step="1" aria-label="Test amount"><div class="ends" id="test-ends"><span></span><span></span></div></div>
+      <p class="note" id="test-avail"></p>
+      <div id="test-qr" hidden style="align-self:center;background:#fff;padding:8px;border-radius:10px;line-height:0;width:max-content;margin:0 auto"></div>
+      <p class="note" id="test-qr-note" style="text-align:center;margin:0"></p>
+      <textarea id="test-token" class="mono" rows="3" placeholder="token appears here" style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;resize:vertical"></textarea>
+      <div class="row"><button class="act" type="button" id="btn-test-scan">Scan token QR</button></div>
+      <input type="text" id="test-pool" placeholder="stratum+tcp://pool:3333" style="width:100%;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit">
+      <input type="text" id="test-worker" placeholder="worker name, e.g. you.rig1" style="width:100%;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit">
+      <input type="text" id="test-password" placeholder="worker password (optional, default x)" autocomplete="off" style="width:100%;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit">
+      <div class="row"><button class="act primary" id="btn-test-redeem">Redeem to this pool</button><span class="note" id="test-note"></span></div>
+    </section>
+  </div>
+</div>
 
+<div class="panel" id="tab-stock" role="tabpanel" aria-labelledby="tabbtn-stock" hidden>
   <section class="card" aria-labelledby="h-supply" id="supply-card" hidden>
     <div class="card-head">
       <h2 id="h-supply">Supply</h2>
@@ -344,48 +353,6 @@ td.num, th.num { text-align: right; }
   </section>
 
   <div class="cols">
-    <section class="card" aria-labelledby="h-ctl">
-      <h2 id="h-ctl">Mine controls</h2>
-      <div class="row">
-        <button class="act" id="btn-issuance">…</button>
-        <span class="note" id="pause-note"></span>
-      </div>
-      <div class="row">
-        <span class="ctl"><span class="note">Price</span>
-        <span class="seg" id="price-src"><button type="button" data-v="market">Market + markup</button><button type="button" data-v="fixed">Fixed</button></span></span>
-      </div>
-      <div class="row" id="markup-row">
-        <label for="markup">Markup</label>
-        <input type="number" id="markup" step="0.5" min="-90" max="1000"> <span>%</span>
-        <button class="act" id="btn-markup">Apply</button>
-      </div>
-      <div class="row">
-        <label for="fixed-price" id="fixed-label">Fixed price</label>
-        <input type="number" id="fixed-price" step="any" min="0">
-        <select id="fixed-unit" aria-label="Fixed price unit">
-          <option value="pih">msat per PiH</option>
-          <option value="thh">sats per THh</option>
-          <option value="thd">sats per THd</option>
-          <option value="phd">sats per PHd</option>
-        </select>
-        <button class="act" id="btn-fixed">Apply</button>
-      </div>
-      <p class="note" id="price-note"></p>
-      <p class="note">Quotes already issued keep their price. Redemptions and the proxy keep running while issuance is paused.</p>
-    </section>
-
-    <section class="card" aria-labelledby="h-ehash" id="ehash-card" hidden>
-      <h2 id="h-ehash">Ehash pools</h2>
-      <p class="note">Swap pool ehash for TiH, 1:1 by work.</p>
-      <div id="ehash-pools"></div>
-      <div class="row">
-        <input type="text" id="ehash-add" style="flex:1;min-width:0" placeholder="https://mint.hashpool.dev" aria-label="Pool URL" spellcheck="false">
-        <button class="act primary" id="btn-ehash-add">Add pool</button>
-      </div>
-      <textarea id="ehash-token" class="mono" rows="3" readonly hidden placeholder="withdrawn token" style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;resize:vertical"></textarea>
-      <p class="note" id="ehash-note"></p>
-    </section>
-
     <section class="card" aria-labelledby="h-cap">
       <div class="card-head">
         <h2 id="h-cap">Hashrate capacity</h2>
@@ -474,19 +441,119 @@ td.num, th.num { text-align: right; }
         </div>
       </form>
     </section>
+  </div>
+</div>
 
-    <section class="card" aria-labelledby="h-heat">
-      <div class="card-head">
-        <h2 id="h-heat">Heat produced</h2>
-        <span class="pill rail" id="heat-src">estimate</span>
-      </div>
-      <dl class="kv" id="heat"></dl>
+<div class="panel" id="tab-planner" role="tabpanel" aria-labelledby="tabbtn-planner" hidden>
+  <section class="card" aria-labelledby="h-plan" id="plan-card" hidden>
+    <div class="card-head">
+      <h2 id="h-plan">Hashrate planner</h2>
       <div class="row">
-        <label for="heat-j">Default efficiency</label>
-        <input type="number" id="heat-j" step="0.5" min="1" max="500"> <span>J/TH</span>
-        <button class="act" id="btn-heat">Apply</button>
+        <span class="ctl"><label class="note" for="plan-unit">Unit</label>
+        <select id="plan-unit" aria-label="Planner unit"></select></span>
+        <span class="pill rail" id="plan-pill">—</span>
       </div>
-      <p class="note">Miners turn almost all their power into heat, so heat ≈ work × J/TH; 1 TiH is 2<sup>40</sup> hashes ≈ 1.1 TH, so 1 TiH at <i>E</i> J/TH is about <i>E</i> × 1.1 J, and an hour of 1 TH/s (≈ 3,274 TiH) is <i>E</i> ÷ 1000 kWh. J/TH comes from each rental's rig name: a model (S21+, S21XP Hydro, S19j Pro…), else a make (Whatsminer, Antminer/ANT, Avalon) at a typical current machine, else the default above; weighted by TH/s.</p>
+    </div>
+    <div class="row sub" id="plan-meta"></div>
+    <div class="chart plan" id="c-plan" role="img" aria-label="Planned and delivered hashrate per epoch"></div>
+    <ul class="legend" aria-label="Series">
+      <li><span class="sw planned"></span>Planned</li>
+      <li><span class="sw fallback"></span>No plan: live average</li>
+      <li><span class="sw delivered"></span>Delivered (reliability record)</li>
+    </ul>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Epoch</th><th class="plan-wide">Starts</th><th class="u-plan">Planned</th><th class="num u-sells">Sells on</th><th class="num plan-wide">In horizon</th><th class="num plan-wide">Capacity</th><th class="num plan-wide">Sold</th><th class="num">Free</th></tr></thead>
+        <tbody id="plan-rows"></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <button class="act primary" id="btn-plan">Save plan</button>
+      <button class="act" id="btn-plan-reset">Discard changes</button>
+      <span class="note" id="plan-note"></span>
+    </div>
+    <h2>Planned vs delivered</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Epoch</th><th>Ran</th><th class="num u-plan">Planned</th><th class="num u-deliv">Delivered</th><th class="num">Of plan</th><th class="num plan-wide">Hours in record</th></tr></thead>
+        <tbody id="plan-hist"></tbody>
+      </table>
+    </div>
+    <p class="note">Enter the hashrate you plan to run in each coming difficulty epoch (2,016 blocks, about two weeks): a build-out, rigs coming online or going away. Pick the unit above: a rate (TH/s, PH/s) or the work of a whole epoch (THh, PHh, THd, PHd, TiH; 1 THd is 1 TH/s for a day). Each epoch starts out filled with your live average × two weeks; only the epochs you change are saved. Future epochs then sell against the plan × the part of the epoch your horizon covers, less what is already sold into them. Epochs without a plan sell on the live average. The current epoch always sells on what your rigs measure, and a plan freezes when its epoch starts. A cut is refused if the epoch would owe more than it can deliver. The plan is public at <a href="v1/hashu/plan" class="mono" id="plan-link">/v1/hashu/plan</a>, next to what each epoch delivered according to your <a href="reliability/" id="plan-rec">hourly reliability record</a>: buyers price the promise by how well you keep it.</p>
+  </section>
+</div>
+
+<div class="panel" id="tab-messages" role="tabpanel" aria-labelledby="tabbtn-messages" hidden>
+  <section class="card" aria-labelledby="h-inbox" id="inbox-card" hidden>
+    <div class="card-head">
+      <h2 id="h-inbox">Messages <span class="unread" id="inbox-unread" hidden></span></h2>
+      <span class="sub mono" id="inbox-npub"></span>
+    </div>
+    <p class="note" id="inbox-note">Private Nostr messages (NIP-17) sent to this mine's key from wallets, live. Replies are signed by the mine.</p>
+    <div class="row new-dm"><input type="text" id="inbox-to" class="mono" placeholder="npub1… to message someone new" autocomplete="off" spellcheck="false"><button class="act" id="inbox-new">New message</button><span class="live" id="inbox-live" title="Live: new messages show up as they arrive"></span></div>
+    <div class="inbox">
+      <ul class="convs" id="inbox-convs"><li class="sub">No messages yet.</li></ul>
+      <div class="thread" id="inbox-thread" hidden>
+        <div class="row" style="justify-content:space-between"><b class="mono" id="inbox-peer"></b><a id="inbox-open" target="_blank" rel="noopener" class="sub">Open in Nostr</a></div>
+        <div class="bubbles" id="inbox-bubbles"></div>
+        <textarea id="inbox-text" maxlength="16000" placeholder="Reply as the mine"></textarea>
+        <div class="row"><button class="act primary" id="inbox-send">Send reply</button><span class="note" id="inbox-msg"></span></div>
+        <details class="send-hashes" id="dm-hashes">
+          <summary>Send hashes</summary>
+          <div class="row"><span class="ctl"><span class="note">Count in</span><span class="seg" id="dm-units"><button type="button" data-u="hash" class="on">PiH</button><button type="button" data-u="rate">TH/s/Day</button></span></span></div>
+          <div class="row chips" id="dm-chips"></div>
+          <div class="row"><input type="number" id="dm-amt" min="0" step="any" inputmode="decimal" value="1" aria-labelledby="dm-amt-label"> <span id="dm-amt-label">Pebihashes (PiH)</span></div>
+          <input type="text" id="dm-note" maxlength="1000" placeholder="Note (optional), e.g. Thanks for testing!" autocomplete="off">
+          <div class="row"><button class="act primary" id="dm-send-hashes">Send hashes</button><span class="note" id="dm-hashes-msg"></span></div>
+          <textarea id="dm-token" class="mono" rows="3" readonly hidden></textarea>
+        </details>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="panel" id="tab-prices" role="tabpanel" aria-labelledby="tabbtn-prices" hidden>
+  <div class="cols">
+    <section class="card" aria-labelledby="h-ctl">
+      <h2 id="h-ctl">Mine controls</h2>
+      <div class="row">
+        <button class="act" id="btn-issuance">…</button>
+        <span class="note" id="pause-note"></span>
+      </div>
+      <div class="row">
+        <span class="ctl"><span class="note">Price</span>
+        <span class="seg" id="price-src"><button type="button" data-v="market">Market + markup</button><button type="button" data-v="fixed">Fixed</button></span></span>
+      </div>
+      <div class="row" id="markup-row">
+        <label for="markup">Markup</label>
+        <input type="number" id="markup" step="0.5" min="-90" max="1000"> <span>%</span>
+        <button class="act" id="btn-markup">Apply</button>
+      </div>
+      <div class="row">
+        <label for="fixed-price" id="fixed-label">Fixed price</label>
+        <input type="number" id="fixed-price" step="any" min="0">
+        <select id="fixed-unit" aria-label="Fixed price unit">
+          <option value="pih">msat per PiH</option>
+          <option value="thh">sats per THh</option>
+          <option value="thd">sats per THd</option>
+          <option value="phd">sats per PHd</option>
+        </select>
+        <button class="act" id="btn-fixed">Apply</button>
+      </div>
+      <p class="note" id="price-note"></p>
+      <p class="note">Quotes already issued keep their price. Redemptions and the proxy keep running while issuance is paused.</p>
+    </section>
+
+    <section class="card" aria-labelledby="h-ehash" id="ehash-card" hidden>
+      <h2 id="h-ehash">Ehash pools</h2>
+      <p class="note">Swap pool ehash for TiH, 1:1 by work.</p>
+      <div id="ehash-pools"></div>
+      <div class="row">
+        <input type="text" id="ehash-add" style="flex:1;min-width:0" placeholder="https://mint.hashpool.dev" aria-label="Pool URL" spellcheck="false">
+        <button class="act primary" id="btn-ehash-add">Add pool</button>
+      </div>
+      <textarea id="ehash-token" class="mono" rows="3" readonly hidden placeholder="withdrawn token" style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;resize:vertical"></textarea>
+      <p class="note" id="ehash-note"></p>
     </section>
 
     <section class="card" aria-labelledby="h-eff" id="eff-card">
@@ -507,38 +574,8 @@ td.num, th.num { text-align: right; }
       </div>
       <p class="note" id="eff-note">The mine measures hashrate, not power. State each rig's efficiency and the mine publishes its own (at <span class="mono">/v1/hashu/efficiency</span>, weighted by hashrate) so wallets can show hashes as energy and hashrate as watts. A blank rig has no efficiency: nothing is assumed, and the mine reports none until every rig filling its orders has one. Delivered work keeps the efficiency of the rigs that mined it, as stated when each share came in.</p>
     </section>
-
-    <section class="card" aria-labelledby="h-test">
-      <h2 id="h-test">Test redemption</h2>
-      <p class="note">Issue TiH without a payment to rehearse a redemption. They are real vouchers: they count as owed until redeemed.</p>
-      <div class="row"><span class="ctl"><span class="note">Count in</span><span class="seg" id="test-units"><button type="button" data-u="hash" class="on" title="Hashes: TiH (2^40), PiH or EiH">PiH</button><button type="button" data-u="rate" title="Hashrate held for a day: 1 TH/s × 24 h">TH/s/Day</button></span></span></div>
-      <div class="row chips" id="test-chips"></div>
-      <div class="row">
-        <input type="number" id="test-amt" min="0" step="any" inputmode="decimal" value="4" aria-labelledby="test-amt-label"> <span id="test-amt-label">Pebihashes (PiH)</span>
-        <button class="act" id="btn-test-mint">Issue test TiH</button>
-      </div>
-      <div class="slider" hidden><input type="range" id="test-slider" min="0" max="1000" step="1" aria-label="Test amount"><div class="ends" id="test-ends"><span></span><span></span></div></div>
-      <p class="note" id="test-avail"></p>
-      <div id="test-qr" hidden style="align-self:center;background:#fff;padding:8px;border-radius:10px;line-height:0;width:max-content;margin:0 auto"></div>
-      <p class="note" id="test-qr-note" style="text-align:center;margin:0"></p>
-      <textarea id="test-token" class="mono" rows="3" placeholder="token appears here" style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;resize:vertical"></textarea>
-      <div class="row"><button class="act" type="button" id="btn-test-scan">Scan token QR</button></div>
-      <input type="text" id="test-pool" placeholder="stratum+tcp://pool:3333" style="width:100%;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit">
-      <input type="text" id="test-worker" placeholder="worker name, e.g. you.rig1" style="width:100%;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit">
-      <input type="text" id="test-password" placeholder="worker password (optional, default x)" autocomplete="off" style="width:100%;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit">
-      <div class="row"><button class="act primary" id="btn-test-redeem">Redeem to this pool</button><span class="note" id="test-note"></span></div>
-    </section>
-
-    <section class="card" aria-labelledby="h-obl">
-      <h2 id="h-obl">Outstanding obligations</h2>
-      <dl class="kv" id="obl"></dl>
-    </section>
-
-    <section class="card" aria-labelledby="h-proxy">
-      <h2 id="h-proxy">Proxy</h2>
-      <dl class="kv" id="proxy"></dl>
-    </section>
   </div>
+</div>
 </main>
 
 <script>/*HASHU_AMOUNT_JS*/</script>
@@ -1015,6 +1052,8 @@ function render () {
   $('t-rate-sub').textContent = `${state.avg < 60 ? '30 s slots' : `${state.avg / 60}-min average`} · ${px.metrics.shares_accepted} shares`
   $('t-owed').textContent = fmtTih(o.total_tih_owed)
   $('t-open').textContent = fmtTih(o.open_redemption_remaining_tih)
+  $('tab-red-count').hidden = !o.open_redemptions
+  $('tab-red-count').textContent = o.open_redemptions || ''
   $('t-open-sub').textContent = o.open_redemptions ? `TiH across ${o.open_redemptions} open redemption${o.open_redemptions > 1 ? 's' : ''}` : 'no open redemption'
   $('t-sold').textContent = fmtTih(o.tih_sold, 0)
   $('t-sold-sub').textContent = Object.entries(o.sold_by_rail).map(([k, v]) => `${k} ${v}`).join(' · ') || 'none yet'
@@ -1952,6 +1991,53 @@ pollInbox()
 liveInbox()
 setInterval(pollInbox, 120000)
 window.addEventListener('resize', () => { drawRate(); drawRedemption(); drawPlan() })
+// Tabs, laid out like the operator app's (Overview, Redemptions, Stock, Planner,
+// Messages, Prices & sales). The tab lives in the URL hash so a reload or a
+// shared link keeps it. Planner and Messages only show while their card does.
+;(function tabs () {
+  const btns = [...document.querySelectorAll('.tabs button[data-tab]')]
+  function show () {
+    let want = location.hash.slice(1)
+    const ok = (b) => b && !b.hidden
+    if (!ok(btns.find((b) => b.dataset.tab === want))) want = 'overview'
+    for (const b of btns) {
+      const on = b.dataset.tab === want
+      b.setAttribute('aria-selected', on ? 'true' : 'false')
+      b.tabIndex = on ? 0 : -1
+      $('tab-' + b.dataset.tab).hidden = !on
+    }
+    // Charts measure their box, which is 0 wide while hidden: redraw them now.
+    window.dispatchEvent(new Event('resize'))
+  }
+  for (const b of btns) {
+    b.addEventListener('click', () => {
+      if (b.getAttribute('aria-selected') === 'true') return
+      history.replaceState(null, '', '#' + b.dataset.tab)
+      show()
+      // Scrolled past the tiles? Start the new tab at its top, under the bar.
+      const nav = b.parentElement
+      if (window.scrollY > nav.offsetTop) window.scrollTo(0, nav.offsetTop)
+    })
+    b.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
+      const vis = btns.filter((x) => !x.hidden)
+      const i = vis.indexOf(b) + (e.key === 'ArrowRight' ? 1 : -1)
+      const nb = vis[(i + vis.length) % vis.length]
+      nb.click(); nb.focus()
+    })
+    const card = b.dataset.card && $(b.dataset.card)
+    if (card) {
+      const sync = () => { b.hidden = card.hidden; show() }
+      new MutationObserver(sync).observe(card, { attributes: true, attributeFilter: ['hidden'] })
+      sync()
+    }
+  }
+  const unread = $('inbox-unread'), tabUnread = $('tab-inbox-unread')
+  new MutationObserver(() => { tabUnread.hidden = unread.hidden; tabUnread.textContent = unread.textContent })
+    .observe(unread, { attributes: true, childList: true, characterData: true, subtree: true })
+  window.addEventListener('hashchange', show)
+  show()
+})()
 
 poll()
 setInterval(poll, 2000)
