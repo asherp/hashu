@@ -1230,12 +1230,9 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     )?;
     // The environment's pool is where the mine starts until the operator
     // sets one in the GUI (saved in operator-settings.json).
-    controls.set_expired_pool_env(expired_pool.map(|c| operator::ExpiredPoolSetting {
-        on: true,
-        mint: c.mint_url,
-        stratum: c.stratum_url,
-        worker: c.worker,
-    }));
+    controls.set_expired_pool_env(
+        expired_pool.map(|c| operator::ExpiredPoolSetting::from_config(c, true)),
+    );
     let db_path = args.data_dir.join("mint.sqlite");
     let db = Arc::new(
         cdk_sqlite::MintSqliteDatabase::new(db_path.to_string_lossy().as_ref())
@@ -1820,7 +1817,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         tracing::info!(esplora = %args.epoch_esplora, "epochs on: vouchers dated to difficulty epochs");
         // The operator's saved choice wins over the environment's.
         if let Some((set, source)) = controls.expired_pool() {
-            match crate::expired::check(&set.mint, &set.stratum, &set.worker) {
+            match set.check() {
                 Ok(cfg) => crate::expired::start(Some(cfg), set.on)?,
                 Err(e) => tracing::warn!(
                     source,

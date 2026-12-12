@@ -722,5 +722,131 @@ async fn turned_off_seals_nothing_new_and_back_on_starts_at_the_current_epoch() 
     assert!(p.pots.get(&k12.to_string()).is_none());
     assert!(p.pots.get(&k11.to_string()).is_some());
     assert!(p.refusal([k11.to_string().as_str()]).is_some());
-    assert!(p.pots.mint_in_use().unwrap().contains("epoch 11"));
+}
+
+/// Backup pools: the mine's own redemption lists them as fallbacks, with
+/// its own key at each pool's mint; the rate cap follows the pool serving
+/// now; ehash collected from a backup is paid out of that pool's mint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_pools_take_over_and_their_ehash_is_paid_from_their_mint() {
+    let main_pool = Pool::new();
+    let main_server = pool_server(main_pool.clone()).await;
+    let backup = Pool::new();
+    let backup_server = pool_server(backup.clone()).await;
+    let main = hashu_cli::expired::config(
+        Some(&main_server.uri()),
+        Some("stratum+tcp://main.example:3333"),
+        "hashu",
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let cfg = hashu_cli::expired::check_backups(
+        &main,
+        &[(
+            format!("{}/", backup_server.uri()),
+            "stratum+tcp://backup.example:3333".into(),
+        )],
+    )
+    .unwrap();
+    // Refused: the main pool again, a pool twice, too many, a bad URL.
+    let dup = (main_server.uri(), "stratum+tcp://x.example:1".to_string());
+    assert!(hashu_cli::expired::check_backups(&main, &[dup]).is_err());
+    let b = (backup_server.uri(), "stratum+tcp://x.example:1".to_string());
+    assert!(hashu_cli::expired::check_backups(&main, &[b.clone(), b.clone()]).is_err());
+    let many: Vec<_> = (0..4)
+        .map(|i| {
+            (
+                format!("https://p{i}.example"),
+                "stratum+tcp://x.example:1".to_string(),
+            )
+        })
+        .collect();
+    assert!(hashu_cli::expired::check_backups(&main, &many).is_err());
+    assert!(hashu_cli::expired::check_backups(
+        &main,
+        &[("ftp://x".into(), "stratum+tcp://x:1".into())]
+    )
+    .is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap();
+    p.settle_after = Duration::ZERO;
+    let p = Arc::new(p);
+    let h = harness(p.clone()).await;
+    h.sync().await;
+    let router = Router::new("default:3333", h.ledger.clone());
+    let k10 = h.active();
+    let a = h.wallet().await;
+    buy(&a, 1024).await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(p.summary()["backups"][0]["mint"], backup_server.uri());
+
+    // Epoch 11: epoch 10 mines with the backup as its fallback.
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10.to_string()).unwrap();
+    let rid = pot.tranches[0].parse().unwrap();
+    let r = h.ledger.get(&rid).unwrap();
+    assert_eq!(r.pool_url, "stratum+tcp://main.example:3333");
+    assert_eq!(r.fallbacks.len(), 1);
+    assert_eq!(r.fallbacks[0].pool_url, "stratum+tcp://backup.example:3333");
+    let backup_user = p.user_at(&backup_server.uri()).unwrap();
+    assert_eq!(r.fallbacks[0].worker_name, backup_user);
+    assert_ne!(backup_user, p.user, "a key of its own at each pool");
+    assert_eq!(p.pots.mined_mints().len(), 2);
+
+    // The backup serves now: the cap follows its proven rate.
+    p.pots.raise_proven_at(&backup_server.uri(), 2e12);
+    h.ledger
+        .set_serving_pools([(rid, 1usize)].into_iter().collect());
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(router.rate_cap(&rid), Some(6e12));
+    h.ledger
+        .set_serving_pools([(rid, 0usize)].into_iter().collect());
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(
+        router.rate_cap(&rid),
+        None,
+        "nothing proven at the main pool"
+    );
+
+    // Mined; the backup paid for it.
+    h.ledger.credit_share(&rid, 1024.0 * 256.0).unwrap();
+    backup.pays("q1", 32);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10.to_string()).unwrap();
+    assert!(pot.settled);
+    assert_eq!(pot.held()[UNIT], 32);
+    assert_eq!(pot.unit_mints[UNIT], backup_server.uri());
+    assert_eq!(
+        p.summary()["sealed"][k10.to_string()]["pools"][UNIT],
+        backup_server.uri()
+    );
+
+    // A claim is paid from the backup's mint (its first answer is lost,
+    // so the second fetch finishes it).
+    p.pots.claim(&k10.to_string(), "c1", 1024).unwrap();
+    let claim = match p.pay_claim("c1").await {
+        Ok(c) => c,
+        Err(_) => p.pay_claim("c1").await.unwrap(),
+    };
+    let token: cdk::nuts::Token = claim.tokens[UNIT].parse().unwrap();
+    assert_eq!(
+        token.mint_url().unwrap().to_string().trim_end_matches('/'),
+        backup_server.uri()
+    );
+    assert_eq!(u64::from(token.value().unwrap()), 32);
+    drop(main_pool);
 }

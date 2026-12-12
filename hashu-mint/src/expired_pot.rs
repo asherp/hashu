@@ -56,6 +56,10 @@ pub struct Pot {
     /// Claims against the pot, by claim id.
     #[serde(default)]
     pub claims: BTreeMap<String, Claim>,
+    /// The pool mint each unit's ehash is held at, by unit. A unit not
+    /// listed is at the designated pool's (main) mint.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unit_mints: BTreeMap<String, String>,
 }
 
 /// One holder's claim: `amount_tih` of the epoch's vouchers spent for
@@ -172,6 +176,14 @@ struct Persisted {
     /// span on its key: what the pool counts as the key's proven rate.
     #[serde(default)]
     proven_hps: f64,
+    /// The proven rate per pool mint (each mint is its own key there).
+    /// A mint not listed falls back to `proven_hps`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    proven_at: BTreeMap<String, f64>,
+    /// Every pool mint the mine has mined expired epochs into: where its
+    /// keys may still have pay to collect.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    mined_mints: std::collections::BTreeSet<String>,
     /// The one pot being mined (keyset id). Pots take turns so every
     /// ehash the pool pays while one mines is that epoch's alone.
     #[serde(default)]
@@ -299,37 +311,39 @@ impl Pots {
         }
     }
 
-    /// Forget the proven rate: the pool (and so the key) changed.
-    pub fn reset_proven(&self) {
+    /// The proven rate at pool mint `mint`.
+    pub fn proven_hps_at(&self, mint: &str) -> f64 {
+        let g = self.inner.lock().unwrap();
+        g.proven_at.get(mint).copied().unwrap_or(g.proven_hps)
+    }
+
+    /// Raise the proven rate at pool mint `mint` to `hps` if higher.
+    pub fn raise_proven_at(&self, mint: &str, hps: f64) {
         let mut g = self.inner.lock().unwrap();
-        if g.proven_hps != 0.0 {
-            g.proven_hps = 0.0;
+        let cur = g.proven_at.get(mint).copied().unwrap_or(g.proven_hps);
+        if hps.is_finite() && hps > cur {
+            g.proven_at.insert(mint.to_string(), hps);
             self.save(&g);
         }
     }
 
-    /// Why the pool's mint can't change now, if it can't: a pot still
-    /// mines there, or holds ehash there for holders to claim.
-    pub fn mint_in_use(&self) -> Option<String> {
-        let g = self.inner.lock().unwrap();
-        let busy = g
-            .pots
-            .values()
-            .filter(|p| !p.settled || p.held().values().any(|n| *n > 0))
-            .map(|p| p.epoch)
-            .collect::<Vec<_>>();
-        (!busy.is_empty()).then(|| {
-            let list = busy.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-            let (what, verb) = if busy.len() == 1 {
-                ("expired epoch", "is")
-            } else {
-                ("expired epochs", "are")
-            };
-            format!(
-                "{what} {list} {verb} still being mined, or still holding ehash for holders to claim, at the current pool's mint. \
-                 It can change once every sealed epoch is mined and claimed"
-            )
-        })
+    /// Remember that the mine mined into pool mint `mint`.
+    pub fn add_mined_mint(&self, mint: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if g.mined_mints.insert(mint.to_string()) {
+            self.save(&g);
+        }
+    }
+
+    /// Every pool mint the mine has mined expired epochs into.
+    pub fn mined_mints(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .mined_mints
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn proven_hps(&self) -> f64 {
@@ -359,11 +373,26 @@ impl Pots {
 
     /// File ehash earned for `keyset_id`'s epoch.
     pub fn deposit(&self, keyset_id: &str, unit: &str, proofs: Proofs) -> Result<(), String> {
+        self.deposit_from(keyset_id, None, unit, proofs)
+    }
+
+    /// As [`Self::deposit`], for ehash held at pool mint `mint` (`None`:
+    /// the designated pool's main mint).
+    pub fn deposit_from(
+        &self,
+        keyset_id: &str,
+        mint: Option<&str>,
+        unit: &str,
+        proofs: Proofs,
+    ) -> Result<(), String> {
         if proofs.is_empty() {
             return Ok(());
         }
         let mut g = self.inner.lock().unwrap();
         let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
+        if let Some(m) = mint {
+            pot.unit_mints.insert(unit.to_string(), m.to_string());
+        }
         pot.units
             .entry(unit.to_string())
             .or_default()
@@ -794,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn the_operator_can_restart_since_and_the_mint_waits_for_pots() {
+    fn the_operator_can_restart_since_and_each_pool_mint_proves_its_rate() {
         let pots = Pots::open(None).unwrap();
         assert_eq!(pots.since(), None);
         assert_eq!(pots.since_epoch(470), 470);
@@ -802,29 +831,29 @@ mod tests {
         pots.restart_since();
         assert_eq!(pots.since(), None);
         assert_eq!(pots.since_epoch(475), 475);
+        // Per mint, falling back to the rate proven before mints were kept.
         pots.raise_proven(5.0);
-        pots.reset_proven();
-        pots.reset_proven();
-        assert_eq!(pots.proven_hps(), 0.0);
-
-        // Nothing sealed: the mint can change.
-        assert_eq!(pots.mint_in_use(), None);
-        // Mining: it can't.
+        assert_eq!(pots.proven_hps_at("https://a"), 5.0);
+        pots.raise_proven_at("https://a", 3.0);
+        pots.raise_proven_at("https://a", 8.0);
+        pots.raise_proven_at("https://a", f64::NAN);
+        assert_eq!(pots.proven_hps_at("https://a"), 8.0);
+        assert_eq!(pots.proven_hps_at("https://b"), 5.0);
+        pots.add_mined_mint("https://b");
+        pots.add_mined_mint("https://a");
+        pots.add_mined_mint("https://b");
+        assert_eq!(pots.mined_mints(), ["https://a", "https://b"]);
+        // Ehash from a backup pool remembers its mint.
         pots.open_epoch("ks", 470, 100);
-        assert!(pots.mint_in_use().unwrap().contains("epoch 470"));
-        // Settled with ehash left for holders: still can't.
-        pots.deposit("ks", "u", vec![proof(8)]).unwrap();
-        pots.settle("ks").unwrap();
-        assert!(pots.mint_in_use().is_some());
-        // Settled and empty: it can.
-        let empty = Pots::open(None).unwrap();
-        empty.open_epoch("a", 1, 10);
-        empty.open_epoch("b", 2, 10);
-        empty.settle("a").unwrap();
-        let why = empty.mint_in_use().unwrap();
-        assert!(why.starts_with("expired epoch 2 is"), "{why}");
-        empty.settle("b").unwrap();
-        assert_eq!(empty.mint_in_use(), None);
+        pots.deposit_from("ks", Some("https://b"), "u2", vec![proof(8)])
+            .unwrap();
+        pots.deposit("ks", "u1", vec![proof(4)]).unwrap();
+        let pot = pots.get("ks").unwrap();
+        assert_eq!(
+            pot.unit_mints.get("u2").map(String::as_str),
+            Some("https://b")
+        );
+        assert_eq!(pot.unit_mints.get("u1"), None);
     }
 
     #[test]

@@ -574,6 +574,10 @@ td.num, th.num { text-align: right; }
         <label for="xp-worker" style="min-width:5.5em">Worker</label>
         <input type="text" id="xp-worker" style="flex:1;min-width:0" spellcheck="false" autocomplete="off">
       </div>
+      <div id="xp-backups"></div>
+      <div class="row">
+        <button class="act" id="btn-xp-backup" type="button">Add backup pool</button>
+      </div>
       <div class="row">
         <button class="act primary" id="btn-xp-on" type="button">Turn on</button>
         <button class="act" id="btn-xp-off" type="button" hidden>Turn off</button>
@@ -1831,7 +1835,9 @@ function renderXp () {
     $('xp-mint').value = d.mint || ''
     $('xp-stratum').value = d.stratum || ''
     $('xp-worker').value = d.worker || ''
+    renderXpBackups(d.backups || [])
   }
+  $('btn-xp-backup').hidden = xpBackupRows().length >= (d.max_backups || 3)
   $('xp-worker').placeholder = d.default_worker || ''
   $('btn-xp-on').textContent = d.on ? 'Save' : 'Turn on'
   $('btn-xp-off').hidden = !d.on
@@ -1839,8 +1845,7 @@ function renderXp () {
     ? 'Turning it off stops sealing epochs that end later: their vouchers convert 1:1 again. Epochs already sealed stay sealed, are still mined into the pool they were sealed into and stay claimable.'
     : `<strong>Turning this on seals every epoch that ends from now on, starting with the current one${d.current_epoch != null ? ` (epoch ${d.current_epoch}${ends})` : ''}.</strong> A sealed epoch's vouchers no longer redeem as hashrate or convert to a later epoch: what holders left unredeemed is mined into this pool, and they claim a share of the ehash it pays in the Hashu wallet. Stock Cashu wallets can't claim, and can't receive expired vouchers.`
   const src = d.source === 'env' ? 'Set from HASHU_EXPIRED_POOL_* until you save here; what you save here wins from then on.' : ''
-  const lock = d.mint_locked ? ` The pool mint can't change yet: ${esc(d.mint_locked)}.` : ''
-  $('xp-note').innerHTML = src + lock
+  $('xp-note').innerHTML = 'Backup pools must be ehash pools too: when the main pool is down the mine\'s redemption moves to the next one, with its own key there, and holders are paid from whichever pool paid. ' + src
 }
 async function pollXp () {
   try { xpState.data = await api('api/expired-pool'); renderXp() } catch (e) { /* the next poll retries */ }
@@ -1855,11 +1860,38 @@ async function xpPost (body, btn) {
     alertMsg('')
   } catch (e) { alertMsg(e.message) } finally { xpState.busy = false; if (btn) btn.disabled = false; renderXp() }
 }
+// Backup pools: one row each (pool mint, stratum, remove).
+function renderXpBackups (list) {
+  $('xp-backups').innerHTML = list.map((b, i) =>
+    `<div data-xp-backup><div class="row"><strong style="flex:1">Backup ${i + 1}</strong>` +
+    `<button class="act" type="button" data-xp-remove="${i}" aria-label="Remove backup ${i + 1}">Remove</button></div>` +
+    `<div class="row"><label style="min-width:5.5em">Pool mint</label><input type="text" data-xp-b="mint" style="flex:1;min-width:0" placeholder="Pool mint URL" aria-label="Backup ${i + 1} mint" spellcheck="false" autocomplete="off" value="${esc(b.mint || '')}"></div>` +
+    `<div class="row"><label style="min-width:5.5em">Stratum</label><input type="text" data-xp-b="stratum" style="flex:1;min-width:0" placeholder="stratum+tcp://host:port" aria-label="Backup ${i + 1} stratum" spellcheck="false" autocomplete="off" value="${esc(b.stratum || '')}"></div></div>`
+  ).join('')
+}
+const xpBackupRows = () => [...document.querySelectorAll('[data-xp-backup]')].map((r) => ({
+  mint: r.querySelector('[data-xp-b="mint"]').value.trim(),
+  stratum: r.querySelector('[data-xp-b="stratum"]').value.trim(),
+}))
+$('btn-xp-backup').addEventListener('click', () => {
+  xpState.dirty = true
+  renderXpBackups([...xpBackupRows(), { mint: '', stratum: '' }])
+  renderXp()
+})
+$('xp-backups').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-xp-remove]'); if (!b) return
+  xpState.dirty = true
+  const rows = xpBackupRows(); rows.splice(Number(b.dataset.xpRemove), 1)
+  renderXpBackups(rows)
+  renderXp()
+})
+$('xp-backups').addEventListener('input', () => { xpState.dirty = true })
 for (const id of ['xp-mint', 'xp-stratum', 'xp-worker']) $(id).addEventListener('input', () => { xpState.dirty = true })
 $('btn-xp-on').addEventListener('click', (ev) => {
   const mint = $('xp-mint').value.trim(), stratum = $('xp-stratum').value.trim()
   if (!mint || !stratum) return alertMsg('Enter the pool\'s mint URL and its stratum URL.')
-  xpPost({ on: true, mint, stratum, worker: $('xp-worker').value.trim() }, ev.target)
+  const backups = xpBackupRows().filter((b) => b.mint || b.stratum)
+  xpPost({ on: true, mint, stratum, worker: $('xp-worker').value.trim(), backups }, ev.target)
 })
 $('btn-xp-off').addEventListener('click', (ev) => xpPost({ on: false }, ev.target))
 pollXp()
