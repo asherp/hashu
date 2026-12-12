@@ -392,8 +392,8 @@ pub fn sealed_unclaimed_tih() -> u64 {
     operator().map(|p| p.pots.unclaimed_tih()).unwrap_or(0)
 }
 
-/// Whether the vouchers from `ids` include sealed ones and every sealed
-/// one is from a short pot whose ehash ran out: they convert 1:1.
+/// Whether the vouchers from `ids` include sealed ones and none of those
+/// has ehash to claim now: they convert 1:1 into the current epoch.
 pub fn rolling_forward<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
     operator().is_some_and(|p| p.pots.all_rolling(ids))
 }
@@ -459,11 +459,11 @@ impl ExpiredPool {
         let (id, epoch) = ids
             .into_iter()
             .find_map(|id| self.sealed_epoch(id).map(|e| (id, e)))?;
-        if self.pots.get(id).is_some_and(|p| p.rolling()) {
+        if self.pots.get(id).is_some_and(|p| p.rolls_forward()) {
             return Some((
                 epoch,
                 format!(
-                    "epoch {epoch} has ended and the ehash mined for it is used up: \
+                    "epoch {epoch} has ended and has no ehash to claim now: \
                      convert its vouchers 1:1 into the current epoch (method epoch)."
                 ),
             ));
@@ -598,8 +598,8 @@ impl ExpiredPool {
                     tracing::info!(epoch, keyset = %id, unspent_tih = unspent, "epoch ended: sealed, mining its unspent TiH into the designated pool");
                 }
                 Some(p) => {
-                    // A short pot whose ehash ran out: what left holders'
-                    // hands since was converted forward 1:1.
+                    // What left holders' hands other than by a claim was
+                    // converted forward 1:1.
                     let rolled = self
                         .pots
                         .count_rolled(&id, unspent)
@@ -608,7 +608,7 @@ impl ExpiredPool {
                         tracing::info!(
                             epoch,
                             rolled_tih = rolled,
-                            "expired vouchers rolled forward 1:1 after the pot's ehash ran out"
+                            "expired vouchers rolled forward 1:1 (no ehash to claim for them)"
                         );
                     }
                     self.pots

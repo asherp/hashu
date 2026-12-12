@@ -1021,27 +1021,67 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     let mut a_held = buy(&a, 2048).await;
     a_held.extend(buy(&a, 1024).await);
     let b_held = buy(&b, 1024).await;
+    let c = h.wallet().await;
+    let c_held = buy(&c, 1024).await;
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
 
-    // Epoch 11: 4,096 TiH mined, the pool pays 64 ehash (2,048 TiH); the
-    // 2,048 TiH top-up earns nothing: top-ups are spent, settled short.
+    let convert = |w: Wallet, inputs: cdk::nuts::Proofs, amount: u64| {
+        let nonce = inputs[0].secret.to_string();
+        let conv = move |amount: u64| {
+            json!({"epoch": "auto", "amount_tih": amount, "nonce": nonce}).to_string()
+        };
+        let (http, url) = (h.http.clone(), h.url.clone());
+        async move {
+            let q = w
+                .melt_quote(
+                    PaymentMethod::Custom(EPOCH.into()),
+                    conv(amount),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            http.post(format!("{url}/v1/melt/epoch"))
+                .json(&json!({"quote": q.id.to_string(), "inputs": inputs}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Epoch 11: epoch 10's 5,120 TiH are sealed and mined.
     h.epochs.set_clock(tip_in(11));
     h.sync().await;
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
-    let r1 = p.pots.get(&k10).unwrap().tranches[0].parse().unwrap();
-    h.ledger.credit_share(&r1, 4096.0 * 256.0).unwrap();
-    pool.pays("q1", 64);
+    // No ehash to claim while it mines: holder c's vouchers roll forward
+    // 1:1 into the current epoch instead.
+    let r = convert(c.clone(), c_held, 1024).await;
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
     let pot = p.pots.get(&k10).unwrap();
-    assert_eq!(pot.topup_tih, 2048);
+    assert_eq!(
+        (pot.owed_tih, pot.rolled_tih, pot.unclaimed_tih()),
+        (5120, 1024, 4096)
+    );
+
+    // The pool pays 80 ehash (2,560 TiH); the 2,560 TiH top-up earns
+    // nothing: top-ups are spent, settled short.
+    let r1 = pot.tranches[0].parse().unwrap();
+    h.ledger.credit_share(&r1, 5120.0 * 256.0).unwrap();
+    pool.pays("q1", 80);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10).unwrap();
+    assert_eq!(pot.topup_tih, 2560);
     let r2 = pot.tranches[1].parse().unwrap();
-    h.ledger.credit_share(&r2, 2048.0 * 256.0).unwrap();
+    h.ledger.credit_share(&r2, 2560.0 * 256.0).unwrap();
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
@@ -1051,33 +1091,23 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     let pot = p.pots.get(&k10).unwrap();
     assert!(pot.settled && pot.short, "{pot:?}");
     assert_eq!(pot.tih_per[UNIT], 32);
-    assert_eq!(pot.claimable_tih(), 2048);
+    assert_eq!(pot.claimable_tih(), 2560);
     assert!(!pot.rolling());
-    // Full value: 1,024 TiH is 32 ehash, not a quarter of 64.
+    // Full value: 1,024 TiH is 32 ehash, not a quarter of 80.
     assert_eq!(pot.share_of(1024)[UNIT], 32);
     assert!(hashu_mint::expired_pot::check_claim(&pot, 3072).is_err());
     let summary = p.summary();
-    assert_eq!(summary["sealed"][&k10]["claimable_tih"], 2048);
+    assert_eq!(summary["sealed"][&k10]["claimable_tih"], 2560);
     assert_eq!(summary["sealed"][&k10]["short"], true);
+    assert_eq!(summary["sealed"][&k10]["tih_per"][UNIT], 32);
 
-    // Still ehash left: the vouchers don't convert yet.
-    let conv = |amount: u64| json!({"epoch": "auto", "amount_tih": amount}).to_string();
-    let q = b
-        .melt_quote(PaymentMethod::Custom(EPOCH.into()), conv(1024), None, None)
-        .await
-        .unwrap();
-    let r = h
-        .http
-        .post(format!("{}/v1/melt/epoch", h.url))
-        .json(&json!({"quote": q.id.to_string(), "inputs": b_held}))
-        .send()
-        .await
-        .unwrap();
+    // Ehash to claim now: the vouchers don't convert.
+    let r = convert(b.clone(), b_held.clone(), 1024).await;
     assert_eq!(r.status(), 400);
 
-    // Holder a spends all 3,072 TiH on the last 2,048 TiH of ehash: all
-    // 64 ehash, and 1,024 TiH back 1:1 as change in the current epoch.
-    let claim = json!({"epoch": 10, "amount_tih": 2048, "nonce": "a"}).to_string();
+    // Holder a spends all 3,072 TiH on the last 2,560 TiH of ehash: all
+    // 80 ehash, and 512 TiH back 1:1 as change in the current epoch.
+    let claim = json!({"epoch": 10, "amount_tih": 2560, "nonce": "a"}).to_string();
     let q = a
         .melt_quote(PaymentMethod::Custom("expired".into()), claim, None, None)
         .await
@@ -1095,7 +1125,7 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     assert_eq!(r.status(), 400);
     let current = h.active();
     assert_ne!(current.to_string(), k10);
-    let blanks = cdk::nuts::PreMintSecrets::blank(current, Amount::from(1024u64)).unwrap();
+    let blanks = cdk::nuts::PreMintSecrets::blank(current, Amount::from(512u64)).unwrap();
     let r = h
         .http
         .post(format!("{}/v1/melt/expired", h.url))
@@ -1110,7 +1140,7 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
         .iter()
         .map(|c| c["amount"].as_u64().unwrap())
         .sum();
-    assert_eq!(change, 1024, "{body}");
+    assert_eq!(change, 512, "{body}");
     assert!(body["change"]
         .as_array()
         .unwrap()
@@ -1118,13 +1148,13 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
         .all(|c| c["id"] == current.to_string()));
     let pot = p.pots.get(&k10).unwrap();
     assert!(pot.rolling());
-    assert_eq!(pot.claimed_tih, 2048);
+    assert_eq!(pot.claimed_tih, 2560);
     // The change is counted rolled on the next pass.
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
     let pot = p.pots.get(&k10).unwrap();
-    assert_eq!((pot.rolled_tih, pot.unclaimed_tih()), (1024, 1024));
+    assert_eq!((pot.rolled_tih, pot.unclaimed_tih()), (1536, 1024));
     assert!(hashu_mint::expired_pot::check_claim(&pot, 1024)
         .unwrap_err()
         .contains("convert"));
@@ -1143,23 +1173,13 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     );
 
     // Holder b converts its 1,024 TiH 1:1; the next pass counts it rolled.
-    let q = b
-        .melt_quote(PaymentMethod::Custom(EPOCH.into()), conv(1024), None, None)
-        .await
-        .unwrap();
-    let r = h
-        .http
-        .post(format!("{}/v1/melt/epoch", h.url))
-        .json(&json!({"quote": q.id.to_string(), "inputs": b_held}))
-        .send()
-        .await
-        .unwrap();
+    let r = convert(b.clone(), b_held, 1024).await;
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
     let pot = p.pots.get(&k10).unwrap();
-    assert_eq!((pot.rolled_tih, pot.owed_tih), (2048, 4096));
+    assert_eq!((pot.rolled_tih, pot.owed_tih), (2560, 5120));
     assert_eq!(pot.unclaimed_tih(), 0);
     assert!(pot.settled);
 }
