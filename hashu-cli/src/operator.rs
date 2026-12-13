@@ -1364,7 +1364,7 @@ async fn release_expired_epoch(State(s): State<Arc<OperatorState>>, body: Bytes)
     if let Err(e) = pool.release(epoch).await {
         return bad(e);
     }
-    Json(expired_pool_json(&s)).into_response()
+    Json(expired_pool_json(&s).await).into_response()
 }
 
 /// `POST /api/expired-pool` `{ "on": true, "mint", "stratum", "worker"? }`
