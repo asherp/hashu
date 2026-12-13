@@ -103,10 +103,10 @@
 //!   `mint` or `work`) is the alert that mining sealed epochs has made no
 //!   progress for an hour: the operator needs another ehash pool.
 //!   `POST /api/expired-pool/release` `{ "epoch": n }` is the last resort
-//!   when none will mine it: sealed epoch `n` stops being mined, its claims
-//!   close and its vouchers convert 1:1 into the current epoch (the ehash
-//!   it already earned stays with the mine). Refused once the epoch is
-//!   mined and claimable.
+//!   when none will mine it: sealed epoch `n` stops being mined, holders
+//!   claim the ehash it already earned at full value, and what that
+//!   doesn't cover converts 1:1 into the current epoch on demand. Refused
+//!   once the epoch is mined and claimable.
 //!
 //! `POST /api/controls` settings are saved to `operator-settings.json` in the
 //! data dir and capacity to `capacity.json`, so both survive a restart; a
@@ -1288,7 +1288,7 @@ fn expired_pool_json(s: &OperatorState) -> Value {
 }
 
 /// `POST /api/expired-pool/release` `{ "epoch": n }`: release sealed epoch
-/// `n` to 1:1 conversion, the operator's last resort when no ehash pool
+/// `n` (its ehash claimed first, the rest 1:1), the operator's last resort when no ehash pool
 /// will mine it (see [`crate::expired::ExpiredPool::release`]).
 async fn release_expired_epoch(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     let v: Value = match serde_json::from_slice(&body) {
@@ -1301,7 +1301,7 @@ async fn release_expired_epoch(State(s): State<Arc<OperatorState>>, body: Bytes)
     let Some(pool) = crate::expired::operator() else {
         return bad("no designated pool for expired epochs: nothing is sealed".into());
     };
-    if let Err(e) = pool.release(epoch) {
+    if let Err(e) = pool.release(epoch).await {
         return bad(e);
     }
     Json(expired_pool_json(&s)).into_response()

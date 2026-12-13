@@ -1889,7 +1889,7 @@ function xpStallText (st, mint) {
   const what = st.why === 'mint'
     ? `The ehash pool's mint${mint ? ` (${esc(xpHost(mint))})` : ''} hasn't answered since ${since}, so sealed epochs aren't being paid for.`
     : `No work has reached the ehash pool since ${since}: the pool is refusing it, or no rigs are mining. Sealed epochs aren't being mined.`
-  return `<strong>Expired epochs are stuck.</strong> ${what} Their holders can't claim ehash or convert until it is mined. Add another ehash pool (main or backup) in Expired epochs; as a last resort, release an epoch to 1:1 conversion there.`
+  return `<strong>Expired epochs are stuck.</strong> ${what} Their holders can't claim ehash or convert until it is mined. Add another ehash pool (main or backup) in Expired epochs; as a last resort, release an epoch there: holders claim the ehash it earned and the rest converts 1:1.`
 }
 function renderXpStall (st, mint) {
   const top = $('xp-alert'), card = $('xp-stall')
@@ -1905,8 +1905,8 @@ $('xp-alert').addEventListener('click', (ev) => {
   $('xp-card').scrollIntoView({ block: 'start' })
 })
 function xpStatus (p) {
-  if (p.released) return 'Released: converts 1:1'
   if (p.rolling) return 'Ehash used up: converts 1:1'
+  if (p.released) return p.short ? `Released: ${fmtTih(p.claimable_tih || 0, 0)} TiH to claim, then 1:1` : 'Released: converts 1:1'
   if (p.settled) return 'Claims open'
   if (p.mined) return 'Collecting ehash'
   return p.topup_tih ? `Topping up ${fmtTih(p.topup_tih, 0)} TiH` : 'Mining'
@@ -1917,7 +1917,7 @@ function xpPotRows (sealed, main) {
     const ehash = held.length
       ? held.map(([m, n]) => `${n.toLocaleString()} ehash <span class="note" style="word-break:break-all">at ${esc(xpHost(m))}</span>`).join('<br>')
       : '—'
-    const release = p.settled ? '' : `<button class="act" type="button" data-xp-release="${p.epoch}" data-xp-owed="${p.owed_tih}">Release 1:1</button>`
+    const release = p.settled ? '' : `<button class="act" type="button" data-xp-release="${p.epoch}" data-xp-owed="${p.owed_tih}">Release</button>`
     return `<tr><td>${p.epoch}<br><span class="note">${esc(xpStatus(p))}</span></td><td>${fmtTih(p.owed_tih, 0)} TiH</td><td>${fmtTih(p.claimed_tih, 0)} TiH</td><td>${ehash}</td><td>${release}</td></tr>`
   }).join('')
 }
@@ -1926,7 +1926,7 @@ $('xp-pots').addEventListener('click', async (ev) => {
   const b = ev.target.closest('button[data-xp-release]'); if (!b || xpState.busy) return
   const epoch = Number(b.dataset.xpRelease)
   const owed = fmtTih(Number(b.dataset.xpOwed), 0)
-  if (!confirm(`Release epoch ${epoch} to 1:1 conversion? Mining it stops now and its holders can no longer claim ehash for it: they convert its ${owed} TiH unredeemed to the current epoch instead, and the mine owes that hashrate again. Ehash already earned for it stays with the mine. This can't be undone.`)) return
+  if (!confirm(`Release epoch ${epoch}? Mining it stops now. Its holders claim the ehash already earned for it at full value; what that doesn't cover of its ${owed} TiH unredeemed converts 1:1 to the current epoch on demand, and the mine owes that hashrate again. This can't be undone.`)) return
   xpState.busy = true; b.disabled = true
   try {
     xpState.data = await postJson('api/expired-pool/release', { epoch })

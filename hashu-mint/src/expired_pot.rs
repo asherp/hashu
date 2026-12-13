@@ -17,8 +17,9 @@
 //!   claims full value instead, `x` TiH's worth of ehash at the pool's
 //!   share scale, until its ehash runs out ([`Pot::rolling`]).
 //! - **Rolled forward.** When a pot has no ehash to pay from (a short
-//!   pot's ehash used up, or the operator released it as a last resort
-//!   after its pool failed), its vouchers convert 1:1 into the current
+//!   pot's ehash used up; a pot the operator released as a last resort is
+//!   settled short, with whatever ehash it earned), its vouchers convert
+//!   1:1 into the current
 //!   epoch instead ([`Pot::rolls_forward`], counted in
 //!   [`Pot::rolled_tih`]). Otherwise holders wait for its ehash: a failed
 //!   pool is the operator's to replace, not a reason to reopen 1:1.
@@ -96,10 +97,10 @@ pub struct Pot {
     /// the ehash of a short pot ran out.
     #[serde(default)]
     pub rolled_tih: u64,
-    /// The operator released the epoch to 1:1 conversion (last resort,
-    /// e.g. no ehash pool works): mining stops, claims close, and every
-    /// voucher still out converts 1:1. Ehash already held stays with the
-    /// mine, which owes the hashrate again.
+    /// The operator released the epoch (last resort, e.g. no ehash pool
+    /// works): mining stops and it is settled short, so holders claim the
+    /// ehash already earned at full value ([`Self::tih_per`]) and what that
+    /// doesn't cover converts 1:1 on demand; the mine owes it again.
     #[serde(default)]
     pub released: bool,
 }
@@ -255,10 +256,11 @@ impl Pot {
     }
 
     /// No ehash to pay the epoch's vouchers from: a short pot whose ehash
-    /// ran out, or one the operator released. Its vouchers convert 1:1
-    /// into the current epoch instead. Any other pot waits for its ehash.
+    /// ran out (released ones included), or one the operator released with
+    /// no ehash it can value. Its vouchers convert 1:1 into the current
+    /// epoch instead. Any other pot waits for its ehash.
     pub fn rolls_forward(&self) -> bool {
-        self.released || self.rolling()
+        self.rolling() || (self.released && !self.full_value())
     }
 
     /// What a claim of `amount_tih` would get now, by unit.
@@ -296,9 +298,9 @@ pub fn check_claim(pot: &Pot, amount_tih: u64) -> Result<(), String> {
             pot.epoch
         ));
     }
-    if pot.released {
+    if pot.released && !pot.full_value() {
         return Err(format!(
-            "epoch {} was released to 1:1 conversion: convert its vouchers into the current epoch",
+            "epoch {} was released with no ehash to claim: convert its vouchers 1:1 into the current epoch",
             pot.epoch
         ));
     }
@@ -359,6 +361,10 @@ struct Persisted {
     /// progress, and why: for the operator's alert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stalled: Option<(u64, String)>,
+    /// TiH per ehash of each pool unit, as last read from its pool's mint:
+    /// what a released pot's ehash is worth while that mint is down.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rates: BTreeMap<String, u64>,
 }
 
 /// Every expired epoch's pot, kept in `expired-ehash.json`.
@@ -782,10 +788,28 @@ impl Pots {
             .filter(|(t, _)| now.saturating_sub(*t) >= after_ms)
     }
 
-    /// Release epoch `epoch` to 1:1 conversion (the operator's last
-    /// resort): mining it stops, claims close, its vouchers convert.
-    /// Answers its keyset; refused for an epoch already settled.
-    pub fn release(&self, epoch: u64) -> Result<String, String> {
+    /// Remember each unit's TiH per ehash, as just read from its pool.
+    pub fn note_rates(&self, rates: &BTreeMap<String, u64>) {
+        let mut g = self.inner.lock().unwrap();
+        let before = g.rates.clone();
+        g.rates.extend(rates.iter().map(|(u, r)| (u.clone(), *r)));
+        if g.rates != before {
+            self.save(&g);
+        }
+    }
+
+    /// Each unit's TiH per ehash as last read ([`Self::note_rates`]).
+    pub fn known_rates(&self) -> BTreeMap<String, u64> {
+        self.inner.lock().unwrap().rates.clone()
+    }
+
+    /// Release epoch `epoch` (the operator's last resort): mining it stops
+    /// and it settles short, so holders claim the ehash it holds at full
+    /// value, `tih_per` TiH per ehash of each unit (a unit with no rate
+    /// can't be valued and stays with the mine), and what that doesn't
+    /// cover converts 1:1 on demand. Answers its keyset; refused for an
+    /// epoch already settled.
+    pub fn release(&self, epoch: u64, tih_per: &BTreeMap<String, u64>) -> Result<String, String> {
         let mut g = self.inner.lock().unwrap();
         let (id, pot) = g
             .pots
@@ -800,6 +824,12 @@ impl Pots {
                 "epoch {epoch} is mined and its ehash is claimable: nothing to release"
             ));
         }
+        pot.tih_per = pot
+            .available()
+            .into_keys()
+            .filter_map(|u| tih_per.get(&u).map(|r| (u, *r)))
+            .collect();
+        pot.short = !pot.tih_per.is_empty();
         pot.released = true;
         pot.settled = true;
         pot.covered = true;
@@ -1367,12 +1397,14 @@ mod tests {
         pots.open_epoch("ks", 470, 100);
         pots.open_epoch("done", 471, 10);
         pots.settle("done").unwrap();
-        assert!(pots.release(469).is_err());
-        assert!(pots.release(471).unwrap_err().contains("claimable"));
+        let none = BTreeMap::new();
+        assert!(pots.release(469, &none).is_err());
+        assert!(pots.release(471, &none).unwrap_err().contains("claimable"));
         assert_eq!(pots.take_turn().as_deref(), Some("ks"));
-        assert_eq!(pots.release(470).unwrap(), "ks");
-        assert_eq!(pots.release(470).unwrap(), "ks", "again: the same");
+        assert_eq!(pots.release(470, &none).unwrap(), "ks");
+        assert_eq!(pots.release(470, &none).unwrap(), "ks", "again: the same");
         let pot = pots.get("ks").unwrap();
+        // No ehash: everything converts.
         assert!(pot.released && pot.settled && pot.rolls_forward());
         assert_eq!(pots.active(), None);
         assert_eq!(pots.take_turn(), None, "not mined any more");
@@ -1382,6 +1414,34 @@ mod tests {
         pots.set_owed("ks", 150).unwrap();
         assert!(pots.get("ks").unwrap().settled);
         assert!(pots.reopen_unchecked().is_empty());
+    }
+
+    #[test]
+    fn a_released_epoch_pays_its_ehash_first_then_converts() {
+        let pots = Pots::open(None).unwrap();
+        pots.open_epoch("ks", 470, 1000);
+        pots.deposit("ks", "a", vec![proof(8)]).unwrap();
+        pots.deposit("ks", "b", vec![proof(4)]).unwrap();
+        // The rates last read: unit b's pool never answered.
+        assert!(pots.known_rates().is_empty());
+        pots.note_rates(&BTreeMap::from([("a".to_string(), 32)]));
+        pots.note_rates(&BTreeMap::from([("a".to_string(), 32)]));
+        assert_eq!(pots.known_rates()["a"], 32);
+        pots.release(470, &pots.known_rates()).unwrap();
+        let pot = pots.get("ks").unwrap();
+        // 8 ehash of a at 32 TiH: 256 TiH to claim at full value; b can't
+        // be valued and stays with the mine.
+        assert!(pot.released && pot.short && pot.full_value());
+        assert_eq!(pot.tih_per, BTreeMap::from([("a".to_string(), 32)]));
+        assert_eq!(pot.claimable_tih(), 256);
+        assert!(!pot.rolls_forward(), "ehash to claim first");
+        assert!(!pots.all_rolling(["ks"]));
+        assert!(check_claim(&pot, 64).is_ok());
+        assert_eq!(pot.share_of(64)["a"], 2);
+        pots.claim("ks", "c", 256).unwrap();
+        let pot = pots.get("ks").unwrap();
+        assert!(pot.rolling() && pot.rolls_forward(), "used up: converts");
+        assert!(check_claim(&pot, 32).unwrap_err().contains("used up"));
     }
 
     #[test]

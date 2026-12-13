@@ -468,13 +468,34 @@ impl ExpiredPool {
             .stalled(now_ms(), self.stall_after.as_millis() as u64)
     }
 
-    /// Release sealed epoch `epoch` to 1:1 conversion: the operator's last
-    /// resort when no ehash pool can mine it. Its mining stops on the next
-    /// pass ([`Self::tick`] settles its open tranches), claims close, and
-    /// every voucher still out converts 1:1 into the current epoch.
-    pub fn release(&self, epoch: u64) -> Result<(), String> {
-        let id = self.pots.release(epoch)?;
-        tracing::warn!(epoch, keyset = %id, "operator released an expired epoch to 1:1 conversion");
+    /// Release sealed epoch `epoch`: the operator's last resort when no
+    /// ehash pool can mine it. Its mining stops on the next pass
+    /// ([`Self::tick`] settles its open tranches) and it settles short:
+    /// holders claim the ehash it already earned at full value, valued at
+    /// each unit's share scale (read now, or as last read when its pool's
+    /// mint is down), and what that doesn't cover converts 1:1 into the
+    /// current epoch on demand.
+    pub async fn release(&self, epoch: u64) -> Result<(), String> {
+        let pot = self
+            .pots
+            .all()
+            .into_values()
+            .find(|p| p.epoch == epoch)
+            .ok_or_else(|| format!("epoch {epoch} isn't sealed"))?;
+        let mut rates = self.pots.known_rates();
+        if !pot.settled && pot.available().keys().any(|u| !rates.contains_key(u)) {
+            let fresh = self.unit_rates(&pot).await;
+            self.pots.note_rates(&fresh);
+            rates.extend(fresh);
+        }
+        let id = self.pots.release(epoch, &rates)?;
+        let pot = self.pots.get(&id).expect("released pot exists");
+        let unvalued: Vec<_> = pot
+            .available()
+            .into_keys()
+            .filter(|u| !pot.tih_per.contains_key(u))
+            .collect();
+        tracing::warn!(epoch, keyset = %id, claimable_tih = pot.claimable_tih(), ?unvalued, "operator released an expired epoch: its ehash is claimed first, the rest converts 1:1");
         Ok(())
     }
 
@@ -752,6 +773,14 @@ impl ExpiredPool {
         let collected = self.collect(&id).await;
         if let Err(e) = &collected {
             tracing::warn!(error = %e, "designated pool: collecting ehash failed");
+        } else if let Some(pot) = self.pots.get(&id) {
+            // Keep each unit's rate while its pool answers: a release must
+            // value the ehash even when the pool's mint is down.
+            let known = self.pots.known_rates();
+            if pot.earned.keys().any(|u| !known.contains_key(u)) {
+                let fresh = self.unit_rates(&pot).await;
+                self.pots.note_rates(&fresh);
+            }
         }
         // Progress: work flowing while a tranche runs, ehash collected
         // always. A stall that lasts `stall_after` alerts the operator.
@@ -856,6 +885,30 @@ impl ExpiredPool {
 
     /// TiH per ehash of each unit `pot` was paid in, at its pool's share
     /// scale. `None` when a unit has no share scale there.
+    /// Each of `pot`'s units' TiH per ehash its pool's mint states now; a
+    /// unit whose mint doesn't answer, or doesn't list it, is left out.
+    async fn unit_rates(&self, pot: &Pot) -> std::collections::BTreeMap<String, u64> {
+        let mut scales: std::collections::BTreeMap<String, Option<Vec<hashpool::Epoch>>> =
+            std::collections::BTreeMap::new();
+        let mut out = std::collections::BTreeMap::new();
+        for unit in pot.earned.keys() {
+            let mint = self.unit_mint(pot, unit);
+            if !scales.contains_key(&mint) {
+                let epochs = self.client_at(&mint).epochs().await.ok();
+                scales.insert(mint.clone(), epochs);
+            }
+            let rate = scales[&mint]
+                .iter()
+                .flatten()
+                .find(|e| e.unit == *unit)
+                .and_then(|e| hashpool::tih_per_ehash(e.share_scale));
+            if let Some(rate) = rate {
+                out.insert(unit.clone(), rate);
+            }
+        }
+        out
+    }
+
     async fn rates(
         &self,
         pot: &Pot,

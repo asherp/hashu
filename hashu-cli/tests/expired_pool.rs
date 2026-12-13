@@ -1198,11 +1198,16 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     assert_eq!(pot.unclaimed_tih(), 0);
     assert!(pot.settled);
     // A mined epoch can't be released: its ehash is claimable.
-    assert!(p.release(10).unwrap_err().contains("nothing to release"));
-    assert!(p.release(99).unwrap_err().contains("isn't sealed"));
+    assert!(p
+        .release(10)
+        .await
+        .unwrap_err()
+        .contains("nothing to release"));
+    assert!(p.release(99).await.unwrap_err().contains("isn't sealed"));
 
     // Epoch 11's vouchers are being mined when no pool will take the work:
-    // the operator releases the epoch, and only then do they convert.
+    // the operator releases the epoch. Holders claim the ehash it earned
+    // first, at full value; the rest converts 1:1.
     let d = h.wallet().await;
     let d_held = buy(&d, 1024).await;
     let k11 = h.active().to_string();
@@ -1214,17 +1219,22 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     let pot = p.pots.get(&k11).unwrap();
     let tranche = pot.tranches[0].parse().unwrap();
     assert_eq!(p.pots.active().as_deref(), Some(k11.as_str()));
+    // The pool pays 16 ehash for it before it stops answering.
+    pool.pays("q3", 16);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(p.pots.get(&k11).unwrap().held()[UNIT], 16);
+    assert_eq!(p.pots.known_rates()[UNIT], 32);
+    *pool.scale.lock().unwrap() = Value::Null;
     let r = convert(d.clone(), d_held.clone(), 1024).await;
     assert_eq!(r.status(), 400);
-    p.release(11).unwrap();
-    p.release(11).unwrap();
-    assert_eq!(p.summary()["sealed"][&k11]["released"], true);
-    assert_eq!(p.summary()["sealed"][&k11]["rolls_forward"], true);
-    assert!(
-        hashu_mint::expired_pot::check_claim(&p.pots.get(&k11).unwrap(), 1024)
-            .unwrap_err()
-            .contains("released")
-    );
+    p.release(11).await.unwrap();
+    p.release(11).await.unwrap();
+    let summary = p.summary();
+    assert_eq!(summary["sealed"][&k11]["released"], true);
+    assert_eq!(summary["sealed"][&k11]["rolls_forward"], false);
+    assert_eq!(summary["sealed"][&k11]["claimable_tih"], 512);
     // Its tranche stops on the next pass.
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
@@ -1234,17 +1244,45 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
         RedemptionState::Settled
     );
     assert_eq!(p.pots.active(), None);
-    let r = convert(d.clone(), d_held, 1024).await;
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    // Ehash to claim: no converting yet.
+    let r = convert(d.clone(), d_held.clone(), 1024).await;
+    assert_eq!(r.status(), 400);
+    // d spends 1,024 TiH on the 16 ehash (512 TiH): 512 TiH back 1:1.
+    let claim = json!({"epoch": 11, "amount_tih": 512, "nonce": "d"}).to_string();
+    let q = d
+        .melt_quote(PaymentMethod::Custom("expired".into()), claim, None, None)
+        .await
+        .unwrap();
+    let blanks = cdk::nuts::PreMintSecrets::blank(h.active(), Amount::from(512u64)).unwrap();
+    let r = h
+        .http
+        .post(format!("{}/v1/melt/expired", h.url))
+        .json(&json!({"quote": q.id.to_string(), "inputs": d_held, "outputs": blanks.blinded_messages()}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = r.json().await.unwrap();
+    let change: u64 = body["change"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"))
+        .iter()
+        .map(|c| c["amount"].as_u64().unwrap())
+        .sum();
+    assert_eq!(change, 512, "{body}");
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
     let pot = p.pots.get(&k11).unwrap();
-    // The rest of epoch 11 (a's change, b's and c's conversions) stays
-    // out, convertible whenever its holders come.
-    assert_eq!(
-        (pot.rolled_tih, pot.owed_tih, pot.unclaimed_tih()),
-        (1024, 3584, 2560)
-    );
+    // Used up: the rest of epoch 11 (a's change, b's and c's conversions)
+    // converts whenever its holders come.
     assert!(pot.rolls_forward());
+    assert_eq!(
+        (
+            pot.claimed_tih,
+            pot.rolled_tih,
+            pot.owed_tih,
+            pot.unclaimed_tih()
+        ),
+        (512, 512, 3584, 2560)
+    );
 }
