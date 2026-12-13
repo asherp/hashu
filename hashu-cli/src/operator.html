@@ -2057,19 +2057,16 @@ function renderRsv () {
     $('rsv-hold-wrap').hidden = true
   } else {
     const t = (x) => `${fmtTih(x, 0)} TiH`
-    const rsv = d.reserve_full_tih > d.reserve_tih
-      ? `${t(d.reserve_tih)}<br><span class="note">of ${t(d.reserve_full_tih)} of work: unpaid days count ${Math.round(d.unpaid_weight * 100)}%</span>`
-      : t(d.reserve_tih)
     $('rsv').innerHTML = kv([
       ['Owed', t(d.owed_tih) + (d.queued_expired_tih ? `<br><span class="note">${t(d.queued_expired_tih)} of it expired epochs waiting to be mined</span>` : '')],
       ['Planned supply', `${t(d.planned_supply_tih)}<br><span class="note">Your plan over the ${fmtHours(d.horizon_hours)} horizon: a forecast, not measured</span>`],
       ['Short of plan', t(d.shortfall_tih)],
-      ['Reserve', rsv],
+      ['Reserve', `${t(d.reserve_tih)}<br><span class="note">Ehash at your reserve pools, at full work value, paid out or not</span>`],
       ['Gap', d.gap_tih > 0 ? `<strong>${t(d.gap_tih)}</strong>${d.on ? '<br><span class="note">Sales are held and the gap is mined into the reserve</span>' : ''}` : 'None: solvent'],
       d.mined_tih ? ['Mined into it', t(d.mined_tih)] : null,
       Object.keys(d.seeded || {}).length ? ['Seeded pots', Object.entries(d.seeded).map(([e, x]) => `Epoch ${e}: ${t(x)}`).join('<br>')] : null,
     ].filter(Boolean))
-    const rows = (d.holdings || []).map((h) => `<tr><td><span class="mono" style="word-break:break-all">${esc(h.unit)}</span><br><span class="note">${esc(xpHost(h.mint))} · ${esc(rsvStage[h.stage] || 'stage unknown')}</span></td><td>${h.ehash.toLocaleString()}</td><td>${h.tih_per_ehash == null ? '—' : t(h.ehash * h.tih_per_ehash * (h.stage === 'paid' ? 1 : d.unpaid_weight))}</td></tr>`)
+    const rows = (d.holdings || []).map((h) => `<tr><td><span class="mono" style="word-break:break-all">${esc(h.unit)}</span><br><span class="note">${esc(xpHost(h.mint))} · ${esc(rsvStage[h.stage] || 'stage unknown')}</span></td><td>${h.ehash.toLocaleString()}</td><td>${h.tih_per_ehash == null ? '—' : t(h.ehash * h.tih_per_ehash)}</td></tr>`)
     $('rsv-hold-wrap').hidden = !rows.length
     $('rsv-hold').innerHTML = rows.join('')
   }

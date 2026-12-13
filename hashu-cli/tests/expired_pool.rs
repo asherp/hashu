@@ -270,8 +270,6 @@ struct Pool {
     /// The unit's share scale as `/v1/ehash/epochs` lists it (13: one
     /// ehash is 32 TiH; null: a flat epoch).
     scale: Mutex<Value>,
-    /// The day is paid out (its pot is known).
-    paid: Mutex<bool>,
 }
 
 impl Pool {
@@ -292,7 +290,6 @@ impl Pool {
             quotes: Mutex::new(Vec::new()),
             signed: Mutex::new(Vec::new()),
             scale: Mutex::new(json!(13)),
-            paid: Mutex::new(false),
         })
     }
 
@@ -326,13 +323,8 @@ struct EhashEpochs(Arc<Pool>);
 impl Respond for EhashEpochs {
     fn respond(&self, _req: &Request) -> ResponseTemplate {
         let scale = self.0.scale.lock().unwrap().clone();
-        let mut day = json!({"unit": UNIT, "share_scale": scale});
-        if *self.0.paid.lock().unwrap() {
-            day["pot_sats"] = json!(1000);
-            day["paid_msat"] = json!(1_000_000);
-            day["settled_at"] = json!(1);
-        }
-        ResponseTemplate::new(200).set_body_json(json!({ "epochs": [day] }))
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"epochs": [{"unit": UNIT, "share_scale": scale}]}))
     }
 }
 
@@ -1296,7 +1288,7 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
 }
 
 /// The ehash reserve (#257): owed beyond the planned supply holds sales
-/// and is mined into the pool's reserve; unpaid days count half; an epoch
+/// and is mined into the pool's reserve, its ehash at full work value; an epoch
 /// that ends is seeded from the reserve before anything is mined for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gap_is_mined_into_the_reserve_and_seeds_the_next_pot() {
@@ -1382,20 +1374,19 @@ async fn a_gap_is_mined_into_the_reserve_and_seeds_the_next_pot() {
         .await
         .unwrap();
     assert!(owed.total_owed() < 1.0, "{}", owed.total_owed());
-    // Mined; the pool pays 64 ehash (2,048 TiH) for it, filed in the
-    // reserve. Its day isn't paid out yet: it counts half.
+    // Mined; the pool pays 32 ehash (1,024 TiH) for it so far, filed in
+    // the reserve at full work value though its day isn't paid out yet.
     h.ledger.credit_share(&rid, want as f64 * 256.0).unwrap();
     pool.pays("r1", 32);
-    pool.pays("r2", 32);
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
-    assert_eq!(p.pots.reserve().held()[UNIT], 64);
+    assert_eq!(p.pots.reserve().held()[UNIT], 32);
     let s = hashu_cli::reserve::refresh(&h.epochs, &capacity, true)
         .await
         .unwrap();
-    assert_eq!(s.coverage.reserve_full_tih, 2048.0);
     assert_eq!(s.coverage.reserve_tih, 1024.0);
+    assert!((s.coverage.gap_tih - 1024.0).abs() < 1.0, "{s:?}");
     assert_eq!(s.holdings[0].stage.as_deref(), Some("mining"));
     assert!(s.selling_held);
     // Still a gap: another redemption.
@@ -1406,12 +1397,17 @@ async fn a_gap_is_mined_into_the_reserve_and_seeds_the_next_pot() {
     assert_eq!(r.tranches.len(), 2);
     let second = r.tranches[1].parse().unwrap();
     assert!(!h.ledger.get(&second).unwrap().is_finished());
-    // The day is paid out: the reserve covers the gap, sales reopen and
-    // the mine stops mining into the reserve.
-    *pool.paid.lock().unwrap() = true;
+    // The pool pays the other 32: the reserve covers the gap, sales
+    // reopen and the mine stops mining into the reserve.
+    pool.pays("r2", 32);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(p.pots.reserve().held()[UNIT], 64);
     let s = hashu_cli::reserve::refresh(&h.epochs, &capacity, true)
         .await
         .unwrap();
+    assert_eq!(s.coverage.reserve_tih, 2048.0);
     assert!(s.coverage.solvent, "{s:?}");
     assert!(!s.selling_held);
     assert!(capacity.check(1024, 0).is_ok());

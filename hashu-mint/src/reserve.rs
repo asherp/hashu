@@ -21,8 +21,8 @@
 //!   plus TiH dated beyond it.
 //! - **Reserve** is ehash the mine holds for holders at its reserve pools
 //!   (the expired-epoch pool and its backups), counted as work at each
-//!   pool day's share scale ([`crate::hashpool::tih_per_ehash`]). A day
-//!   the pool hasn't paid out yet counts at [`UNPAID_WEIGHT`].
+//!   pool day's share scale ([`crate::hashpool::tih_per_ehash`]), paid
+//!   out or not: holders trust the reserve pools to pay either way.
 //! - **Gap** = shortfall − reserve. While it is above zero the mine sells
 //!   nothing new and mines owed hashes into the reserve instead.
 
@@ -31,10 +31,6 @@ use std::collections::BTreeMap;
 use cdk::nuts::Proofs;
 use hashu_core::epoch::PlanRow;
 use serde::Serialize;
-
-/// What one ehash of a day the pool hasn't paid out yet counts for, as a
-/// share of its work: the pool may still pay less for it, or nothing.
-pub const UNPAID_WEIGHT: f64 = 0.5;
 
 /// Gaps under one TiH are rounding, not a shortfall.
 pub const MIN_GAP_TIH: f64 = 1.0;
@@ -55,20 +51,11 @@ pub struct Holding {
 }
 
 impl Holding {
-    /// The work it stands for.
-    pub fn full_tih(&self) -> f64 {
+    /// The work it stands for, which is what it counts for toward
+    /// coverage whatever the day's stage.
+    pub fn tih(&self) -> f64 {
         self.tih_per_ehash
             .map_or(0.0, |r| r.saturating_mul(self.ehash) as f64)
-    }
-
-    /// What it counts for toward coverage.
-    pub fn counted_tih(&self) -> f64 {
-        let w = if self.stage.as_deref() == Some("paid") {
-            1.0
-        } else {
-            UNPAID_WEIGHT
-        };
-        self.full_tih() * w
     }
 }
 
@@ -84,8 +71,6 @@ pub struct Coverage {
     /// Owed beyond what the planned supply delivers.
     pub shortfall_tih: f64,
     /// Work the reserve's ehash stands for.
-    pub reserve_full_tih: f64,
-    /// What the reserve counts for (unpaid days discounted).
     pub reserve_tih: f64,
     /// `shortfall − reserve`, never below zero.
     pub gap_tih: f64,
@@ -109,8 +94,7 @@ pub fn coverage(rows: &[PlanRow], dated_beyond: f64, holdings: &[Holding]) -> Co
     let beyond = dated_beyond.max(0.0);
     let owed_tih = owed + beyond;
     let shortfall_tih = carry + beyond;
-    let reserve_full_tih: f64 = holdings.iter().map(Holding::full_tih).sum();
-    let reserve_tih: f64 = holdings.iter().map(Holding::counted_tih).sum();
+    let reserve_tih: f64 = holdings.iter().map(Holding::tih).sum();
     let gap = (shortfall_tih - reserve_tih).max(0.0);
     let gap_tih = if gap < MIN_GAP_TIH { 0.0 } else { gap };
     Coverage {
@@ -118,7 +102,6 @@ pub fn coverage(rows: &[PlanRow], dated_beyond: f64, holdings: &[Holding]) -> Co
         planned_supply_tih,
         deliverable_tih: (owed_tih - shortfall_tih).max(0.0),
         shortfall_tih,
-        reserve_full_tih,
         reserve_tih,
         gap_tih,
         solvent: gap_tih == 0.0,
@@ -224,19 +207,22 @@ mod tests {
     }
 
     #[test]
-    fn the_reserve_covers_the_gap_and_unpaid_days_count_less() {
+    fn the_reserve_covers_the_gap_paid_out_or_not() {
         let rows = [row(10, 0.0, 1_000.0)];
         // 32 ehash at 32 TiH each = 1,024 TiH of work, paid: covered.
         let paid = coverage(&rows, 0.0, &[hold(32, Some(32), Some("paid"))]);
-        assert_eq!(paid.reserve_full_tih, 1_024.0);
+        assert_eq!(paid.reserve_tih, 1_024.0);
         assert!(paid.solvent);
-        // The same work on a day still mining counts half.
+        // The same work on a day still mining counts the same.
         let unpaid = coverage(&rows, 0.0, &[hold(32, Some(32), Some("mining"))]);
-        assert_eq!(unpaid.reserve_tih, 512.0);
-        assert_eq!(unpaid.gap_tih, 488.0);
+        assert_eq!(unpaid, paid);
+        // Half of it leaves a gap.
+        let half = coverage(&rows, 0.0, &[hold(16, Some(32), Some("mining"))]);
+        assert_eq!(half.reserve_tih, 512.0);
+        assert_eq!(half.gap_tih, 488.0);
         // No share scale: it stands for nothing.
         let flat = coverage(&rows, 0.0, &[hold(32, None, Some("paid"))]);
-        assert_eq!(flat.reserve_full_tih, 0.0);
+        assert_eq!(flat.reserve_tih, 0.0);
         assert_eq!(flat.gap_tih, 1_000.0);
         // Under one TiH short is rounding.
         let close = coverage(&[row(10, 999.5, 1_000.0)], 0.0, &[]);

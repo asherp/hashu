@@ -1746,7 +1746,6 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     assert_eq!(v["ready"], true, "{v}");
     assert_eq!(v["pools"][0], pool);
     assert_eq!(v["holdings"], json!([]));
-    assert_eq!(v["unpaid_weight"], 0.5);
     assert!(v["planned_supply_tih"].as_f64().is_some());
     assert_eq!(v["rule"], "owed_tih <= planned_supply_tih + reserve_tih");
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

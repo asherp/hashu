@@ -27,8 +27,8 @@
 //! reserve, since that ehash backs the TiH just issued for it.
 //!
 //! Only ehash held at reserve pools (the expired-epoch pool and its
-//! backups) counts toward coverage, and a pool day not paid out yet
-//! counts at [`hashu_mint::reserve::UNPAID_WEIGHT`].
+//! backups) counts toward coverage, at full work value whether the pool
+//! has paid the day out or not.
 //!
 //! Coverage is public at `GET /v1/hashu/reserve`: owed and the reserve are
 //! measured; planned supply is the operator's plan, a forecast.
@@ -46,7 +46,7 @@ use hashu_mint::capacity::{now_ms, CapacityBook};
 use hashu_mint::epoch::Epochs;
 use hashu_mint::expired_pot::Pots;
 use hashu_mint::hashpool;
-use hashu_mint::reserve::{coverage, Coverage, Holding, UNPAID_WEIGHT};
+use hashu_mint::reserve::{coverage, Coverage, Holding};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -311,13 +311,11 @@ pub fn view(on: bool) -> Value {
         return json!({
             "on": on,
             "ready": false,
-            "unpaid_weight": UNPAID_WEIGHT,
         });
     };
     let mut v = serde_json::to_value(&s).unwrap_or_default();
     v["on"] = json!(on);
     v["ready"] = json!(true);
-    v["unpaid_weight"] = json!(UNPAID_WEIGHT);
     v["planned_supply_note"] = json!(PLAN_NOTE);
     v["rule"] = json!("owed_tih <= planned_supply_tih + reserve_tih");
     // Every 10 minutes for a week, as counted then; the last is now.
