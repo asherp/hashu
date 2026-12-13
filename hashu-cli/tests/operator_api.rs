@@ -1726,7 +1726,12 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     assert_eq!(v["worker"], "rig1");
 
     // The ehash reserve: on and saved, coverage counted from the plan.
-    for body in [json!({ "on": "yes" }), json!({})] {
+    for body in [
+        json!({ "on": "yes" }),
+        json!({}),
+        json!({ "public": 1 }),
+        json!({ "on": true, "public": "no" }),
+    ] {
         let (code, v) = api.post("/api/reserve", body.clone()).await;
         assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
     }
@@ -1760,6 +1765,21 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     assert_eq!(hashu_cli::reserve::wanted_tih(), None);
     let (code, _) = api.post("/api/reserve", json!({ "on": true })).await;
     assert_eq!(code, StatusCode::OK);
+    // Published only when the operator says so; saved, and alone it
+    // leaves the reserve as it was.
+    assert_eq!(v["public"], false);
+    let (code, v) = api.post("/api/reserve", json!({ "public": true })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["public"].as_bool(), v["on"].as_bool()),
+        (Some(true), Some(true))
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["reserve_public"], true);
+    let (code, v) = api.post("/api/reserve", json!({ "public": false })).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["public"], false);
+    assert!(!api.controls.reserve_public());
 
     // Backups: each checked, listed in order, kept when left out.
     pots.open_epoch("ks9", 9, 0); // owing nothing: other tests share the pots

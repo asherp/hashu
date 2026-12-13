@@ -1889,9 +1889,15 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .map(crate::planner::public_router)
                     .unwrap_or_default(),
             )
-            .merge(crate::reserve::public_router({
-                let controls = controls.clone();
-                Arc::new(move || controls.ehash_reserve())
+            .merge(crate::reserve::public_router(crate::reserve::Public {
+                on: {
+                    let controls = controls.clone();
+                    Arc::new(move || controls.ehash_reserve())
+                },
+                published: {
+                    let controls = controls.clone();
+                    Arc::new(move || controls.reserve_public())
+                },
             }))
             .layer(axum::middleware::from_fn_with_state(
                 crate::epochs::Guard {

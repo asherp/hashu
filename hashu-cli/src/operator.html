@@ -635,6 +635,8 @@ td.num, th.num { text-align: right; }
       <div class="row">
         <button class="act primary" id="btn-rsv-on" type="button">Turn on</button>
         <button class="act" id="btn-rsv-off" type="button" hidden>Turn off</button>
+        <button class="act" id="btn-rsv-pub" type="button">Publish</button>
+        <button class="act" id="btn-rsv-unpub" type="button" hidden>Stop publishing</button>
       </div>
       <p class="note" id="rsv-note"></p>
     </section>
@@ -2052,6 +2054,8 @@ function renderRsv () {
   $('btn-rsv-on').hidden = d.on
   $('btn-rsv-off').hidden = !d.on
   $('btn-rsv-on').disabled = !d.pool_on
+  $('btn-rsv-pub').hidden = !!d.public
+  $('btn-rsv-unpub').hidden = !d.public
   if (!d.ready) {
     $('rsv').innerHTML = kv([['Coverage', 'Not counted yet']])
     $('rsv-hold-wrap').hidden = true
@@ -2063,6 +2067,7 @@ function renderRsv () {
       ['Short of plan', t(d.shortfall_tih)],
       ['Reserve', `${t(d.reserve_tih)}<br><span class="note">Ehash at your reserve pools, at full work value, paid out or not</span>`],
       ['Gap', d.gap_tih > 0 ? `<strong>${t(d.gap_tih)}</strong>${d.on ? '<br><span class="note">Sales are held and the gap is mined into the reserve</span>' : ''}` : 'None: solvent'],
+      ['Public', d.public ? '<a href="/v1/hashu/reserve" target="_blank" rel="noopener">Published</a><br><span class="note">Anyone can read these figures at /v1/hashu/reserve</span>' : 'Not published<br><span class="note">Only you see these figures</span>'],
       d.mined_tih ? ['Mined into it', t(d.mined_tih)] : null,
       Object.keys(d.seeded || {}).length ? ['Seeded pots', Object.entries(d.seeded).map(([e, x]) => `Epoch ${e}: ${t(x)}`).join('<br>')] : null,
     ].filter(Boolean))
@@ -2155,6 +2160,14 @@ async function rsvPost (on, btn) {
 }
 $('btn-rsv-on').addEventListener('click', (ev) => rsvPost(true, ev.target))
 $('btn-rsv-off').addEventListener('click', (ev) => rsvPost(false, ev.target))
+async function rsvPublish (pub, btn) {
+  if (rsvState.busy) return
+  if (pub && !confirm('Publish the reserve? Anyone can then read what the mine owes, your planned supply and the reserve at /v1/hashu/reserve.')) return
+  rsvState.busy = true; btn.disabled = true
+  try { rsvState.data = await postJson('api/reserve', { public: pub }); alertMsg('') } catch (e) { alertMsg(e.message) } finally { rsvState.busy = false; btn.disabled = false; renderRsv() }
+}
+$('btn-rsv-pub').addEventListener('click', (ev) => rsvPublish(true, ev.target))
+$('btn-rsv-unpub').addEventListener('click', (ev) => rsvPublish(false, ev.target))
 pollRsv()
 setInterval(pollRsv, 60000)
 

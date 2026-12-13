@@ -45,7 +45,7 @@ This mine dates vouchers to Bitcoin difficulty epochs: each epoch is its own key
 
 - [Epochs]({{ORIGIN}}/v1/hashu/epochs): the current epoch and the future epochs on sale, with their capacity and keysets
 - [Hashrate plan]({{ORIGIN}}/v1/hashu/plan): the hashrate the seller plans for coming epochs
-- [Ehash reserve]({{ORIGIN}}/v1/hashu/reserve): whether what the mine owes is covered by its planned supply (the operator's forecast) plus the ehash it holds for holders
+- [Ehash reserve]({{ORIGIN}}/v1/hashu/reserve): whether what the mine owes is covered by its planned supply (the operator's forecast) plus the ehash it holds for holders; 404 if the operator doesn't publish it
 - `GET /v1/hashu/epochs/{epoch}/keys`: an epoch's public keys, also before it starts
 - `POST /v1/hashu/epochs/{epoch}/mint/quote/{method}` then `POST /v1/hashu/epochs/mint/{quote}`: buy a future epoch
 {{/EPOCHS}}

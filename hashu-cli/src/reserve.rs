@@ -30,8 +30,9 @@
 //! backups) counts toward coverage, at full work value whether the pool
 //! has paid the day out or not.
 //!
-//! Coverage is public at `GET /v1/hashu/reserve`: owed and the reserve are
-//! measured; planned supply is the operator's plan, a forecast.
+//! Coverage can be published at `GET /v1/hashu/reserve` (an operator
+//! setting, off by default: answers 404 while off): owed and the reserve
+//! are measured; planned supply is the operator's plan, a forecast.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -357,16 +358,32 @@ pub async fn run(epochs: Arc<Epochs>, capacity: Arc<CapacityBook>, on: OnFn) {
     }
 }
 
-/// `GET /v1/hashu/reserve`.
-pub fn public_router(on: OnFn) -> axum::Router {
+/// What the public route reads: whether the reserve is on, and whether
+/// the operator publishes it.
+#[derive(Clone)]
+pub struct Public {
+    pub on: OnFn,
+    pub published: OnFn,
+}
+
+/// `GET /v1/hashu/reserve`: the view while the operator publishes it,
+/// else 404.
+pub fn public_router(p: Public) -> axum::Router {
     axum::Router::new()
         .route("/v1/hashu/reserve", get(public_view))
         .layer(axum::middleware::from_fn(crate::epochs::cors_layer))
-        .with_state(on)
+        .with_state(p)
 }
 
-async fn public_view(State(on): State<OnFn>) -> Response {
-    (StatusCode::OK, Json(view(on()))).into_response()
+async fn public_view(State(p): State<Public>) -> Response {
+    if !(p.published)() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "this mine doesn't publish its reserve" })),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(view((p.on)()))).into_response()
 }
 
 #[cfg(test)]
@@ -390,7 +407,23 @@ mod tests {
             (v["on"].as_bool(), v["ready"].as_bool()),
             (Some(true), Some(false))
         );
-        let app = public_router(Arc::new(|| false));
+        let hidden = public_router(Public {
+            on: Arc::new(|| false),
+            published: Arc::new(|| false),
+        });
+        let r = hidden
+            .oneshot(
+                Request::get("/v1/hashu/reserve")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let app = public_router(Public {
+            on: Arc::new(|| false),
+            published: Arc::new(|| true),
+        });
         let r = app
             .oneshot(
                 Request::get("/v1/hashu/reserve")
