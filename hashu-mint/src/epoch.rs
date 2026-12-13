@@ -202,6 +202,9 @@ pub struct Epochs {
     /// ask for several per request: without this, `GET /v1/hashu/epochs`
     /// was the mine's most CPU-hungry read (see loadtest/RESULTS.md).
     derived: Mutex<HashMap<(u32, KeySetVersion), MintKeySet>>,
+    /// Why future epochs don't sell now, if they don't: the ehash reserve
+    /// holds every sale while it has a gap (#257).
+    hold: Mutex<Option<String>>,
 }
 
 /// Most derived keysets [`Epochs`] keeps; past it the cache starts over.
@@ -257,6 +260,7 @@ impl Epochs {
             xpriv,
             amounts,
             derived: Mutex::new(HashMap::new()),
+            hold: Mutex::new(None),
         })
     }
 
@@ -512,6 +516,9 @@ impl Epochs {
                 "epoch {epoch} is not in the future; buy the current epoch at /v1/mint/quote"
             ));
         }
+        if let Some(why) = self.hold.lock().unwrap().clone() {
+            return Err(why);
+        }
         self.resolve(Target::Epoch(epoch), amount_tih).map(|_| ())
     }
 
@@ -599,10 +606,22 @@ impl Epochs {
         self.dated().range(..=through).map(|(_, v)| *v).sum()
     }
 
+    /// Hold future-epoch sales with `Some(reason)`, or sell again.
+    pub fn set_sales_hold(&self, reason: Option<String>) {
+        *self.hold.lock().unwrap() = reason;
+    }
+
     /// The plan for every epoch the horizon reaches.
     pub fn plan(&self) -> Option<Vec<PlanRow>> {
+        self.plan_with(0.0)
+    }
+
+    /// [`Self::plan`] with `extra_tih` more owed now (work the inputs
+    /// don't count, such as sealed epochs waiting their turn).
+    pub fn plan_with(&self, extra_tih: f64) -> Option<Vec<PlanRow>> {
         let clock = self.clock()?;
-        let input = self.input()?;
+        let mut input = self.input()?;
+        input.carried_tih += extra_tih.max(0.0);
         let horizon = self.horizon_hours();
         let planned = self.planned.lock().unwrap().clone();
         let dated = self.dated();
@@ -1299,6 +1318,23 @@ mod tests {
         assert_eq!(e.resolve(Target::Auto, 4096), Ok(11));
         // The current epoch is oversold, so an explicit request for it fails.
         assert!(e.resolve(Target::Epoch(10), 1).is_err());
+    }
+
+    #[test]
+    fn a_sales_hold_stops_future_epoch_sales_and_extra_owed_counts() {
+        let e = epochs();
+        assert!(e.reserve_check(11, 4096).is_ok());
+        assert!(e.reserve_check(10, 1).is_err());
+        e.set_sales_hold(Some("held for the reserve".into()));
+        assert_eq!(
+            e.reserve_check(11, 4096),
+            Err("held for the reserve".into())
+        );
+        e.set_sales_hold(None);
+        assert!(e.reserve_check(11, 4096).is_ok());
+        let plain = e.plan().unwrap();
+        let more = e.plan_with(1_000.0).unwrap();
+        assert_eq!(more[0].owed_tih, plain[0].owed_tih + 1_000.0);
     }
 
     #[test]

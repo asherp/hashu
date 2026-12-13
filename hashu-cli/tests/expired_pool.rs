@@ -1286,3 +1286,173 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
         (512, 512, 3584, 2560)
     );
 }
+
+/// The ehash reserve (#257): owed beyond the planned supply holds sales
+/// and is mined into the pool's reserve, its ehash at full work value; an epoch
+/// that ends is seeded from the reserve before anything is mined for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gap_is_mined_into_the_reserve_and_seeds_the_next_pot() {
+    let pool = Pool::new();
+    let server = pool_server(pool.clone()).await;
+    let cfg = hashu_cli::expired::config(
+        Some(&server.uri()),
+        Some("stratum+tcp://pool.example:3333"),
+        "hashu",
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap();
+    p.settle_after = Duration::ZERO;
+    let p = Arc::new(p);
+    let _one = OPERATOR_LOCK.lock().await;
+    hashu_cli::expired::set_operator(p.clone());
+    let h = harness(p.clone()).await;
+    h.sync().await;
+    let k10 = h.active();
+    let router = Router::new("default:3333", h.ledger.clone());
+    let capacity = hashu_mint::capacity::CapacityBook::new();
+    capacity.set_limit(Some(false));
+
+    // Owe 2,048 TiH more than the planned supply delivers.
+    let supply: f64 = h
+        .epochs
+        .plan()
+        .unwrap()
+        .iter()
+        .map(|r| r.capacity_tih)
+        .sum();
+    let owe = move |carried: f64| {
+        Arc::new(move || PlanInput {
+            supply: vec![Supply {
+                ths: 1.0,
+                hours_left: None,
+            }],
+            carried_tih: carried,
+            horizon_hours: 168.0 + 3.0 * 336.0,
+        })
+    };
+    h.epochs.set_plan_inputs(owe(supply + 2048.0));
+    // Off: counted and published, nothing held.
+    let s = hashu_cli::reserve::refresh(&h.epochs, &capacity, false)
+        .await
+        .unwrap();
+    assert!(!s.selling_held);
+    assert!((s.coverage.gap_tih - 2048.0).abs() < 1.0, "{s:?}");
+    assert_eq!(hashu_cli::reserve::wanted_tih(), None);
+    assert!(capacity.check(1024, 0).is_ok());
+    // On: sales held, the gap wanted.
+    let s = hashu_cli::reserve::refresh(&h.epochs, &capacity, true)
+        .await
+        .unwrap();
+    assert!(s.selling_held);
+    assert!((s.coverage.planned_supply_tih - supply).abs() < 1.0);
+    assert!(capacity.check(1024, 0).is_err());
+    assert!(h
+        .epochs
+        .reserve_check(11, 1024)
+        .unwrap_err()
+        .contains("holding sales"));
+    let want = hashu_cli::reserve::wanted_tih().unwrap();
+    assert!((2048..=2049).contains(&want), "{want}");
+    let v = hashu_cli::reserve::view(true);
+    assert_eq!(v["ready"], true);
+    assert_eq!(v["planned_supply_note"], hashu_cli::reserve::PLAN_NOTE);
+    assert_eq!(v["pools"][0], server.uri());
+
+    // No expired epoch to mine: the mine opens its own redemption for the
+    // gap into the pool. It owes no one.
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let r = p.pots.reserve();
+    assert_eq!((r.tranches.len(), r.opened_tih), (1, want));
+    let rid = r.tranches[0].parse().unwrap();
+    assert_eq!(h.ledger.get(&rid).unwrap().worker_name, p.user);
+    let owed = hashu_cli::operator::obligations_for(&h.mint, &h.ledger, None, Some(&h.epochs))
+        .await
+        .unwrap();
+    assert!(owed.total_owed() < 1.0, "{}", owed.total_owed());
+    // Mined; the pool pays 32 ehash (1,024 TiH) for it so far, filed in
+    // the reserve at full work value though its day isn't paid out yet.
+    h.ledger.credit_share(&rid, want as f64 * 256.0).unwrap();
+    pool.pays("r1", 32);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(p.pots.reserve().held()[UNIT], 32);
+    let s = hashu_cli::reserve::refresh(&h.epochs, &capacity, true)
+        .await
+        .unwrap();
+    assert_eq!(s.coverage.reserve_tih, 1024.0);
+    assert!((s.coverage.gap_tih - 1024.0).abs() < 1.0, "{s:?}");
+    assert_eq!(s.holdings[0].stage.as_deref(), Some("mining"));
+    assert!(s.selling_held);
+    // Still a gap: another redemption.
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let r = p.pots.reserve();
+    assert_eq!(r.tranches.len(), 2);
+    let second = r.tranches[1].parse().unwrap();
+    assert!(!h.ledger.get(&second).unwrap().is_finished());
+    // The pool pays the other 32: the reserve covers the gap, sales
+    // reopen and the mine stops mining into the reserve.
+    pool.pays("r2", 32);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(p.pots.reserve().held()[UNIT], 64);
+    let s = hashu_cli::reserve::refresh(&h.epochs, &capacity, true)
+        .await
+        .unwrap();
+    assert_eq!(s.coverage.reserve_tih, 2048.0);
+    assert!(s.coverage.solvent, "{s:?}");
+    assert!(!s.selling_held);
+    assert!(capacity.check(1024, 0).is_ok());
+    // (Epoch 11 is still full of what is owed, but no longer held.)
+    let e11 = h.epochs.reserve_check(11, 1024).unwrap_err();
+    assert!(!e11.contains("holding sales"), "{e11}");
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert!(h.ledger.get(&second).unwrap().is_finished());
+
+    // Epoch 10 ends with 1,024 TiH unspent: its pot is seeded from the
+    // reserve (one 32-ehash proof, 1,024 TiH) and nothing is mined for it.
+    h.epochs.set_plan_inputs(owe(0.0));
+    let w = h.wallet().await;
+    buy(&w, 1024).await;
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    hashu_cli::reserve::refresh(&h.epochs, &capacity, true)
+        .await
+        .unwrap();
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10.to_string()).unwrap();
+    assert_eq!((pot.owed_tih, pot.seeded_tih), (1024, 1024));
+    assert!(pot.tranches.is_empty());
+    assert_eq!(pot.held()[UNIT], 32);
+    assert_eq!(p.pots.reserve().held()[UNIT], 32);
+    assert_eq!(p.pots.reserve().seeded[&10], 1024);
+    for _ in 0..3 {
+        if p.pots.get(&k10.to_string()).unwrap().settled {
+            break;
+        }
+        p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+            .await
+            .unwrap();
+    }
+    let pot = p.pots.get(&k10.to_string()).unwrap();
+    assert!(pot.settled, "{pot:?}");
+    assert_eq!(pot.share_of(1024)[UNIT], 32);
+
+    // Leave nothing held for the other tests.
+    hashu_cli::reserve::refresh(&h.epochs, &capacity, false)
+        .await
+        .unwrap();
+    assert_eq!(hashu_cli::reserve::wanted_tih(), None);
+}

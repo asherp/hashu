@@ -103,6 +103,51 @@ pub struct Pot {
     /// doesn't cover converts 1:1 on demand; the mine owes it again.
     #[serde(default)]
     pub released: bool,
+    /// TiH of the epoch's owed work covered by ehash moved in from the
+    /// ehash reserve when it was sealed (#257): that much less is mined.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seeded_tih: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The ehash reserve (#257): ehash the mine mined (or took in swaps) at its
+/// reserve pools to back what it owes now, kept for holders. It only
+/// seeds the pots of epochs as they end ([`Pots::seed`]); the operator
+/// never converts it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reserve {
+    /// Ehash held, by pool unit.
+    #[serde(default)]
+    pub units: BTreeMap<String, Proofs>,
+    /// The pool mint each unit is held at.
+    #[serde(default)]
+    pub unit_mints: BTreeMap<String, String>,
+    /// Every ehash that came in, by unit (what seeding took out included).
+    #[serde(default)]
+    pub earned: BTreeMap<String, u64>,
+    /// The mine's own redemptions mining into the reserve, oldest first.
+    #[serde(default)]
+    pub tranches: Vec<String>,
+    /// TiH those redemptions were opened for.
+    #[serde(default)]
+    pub opened_tih: u64,
+    /// TiH of work moved into each epoch's pot when it was sealed.
+    #[serde(default)]
+    pub seeded: BTreeMap<u64, u64>,
+}
+
+impl Reserve {
+    /// Ehash held, by unit.
+    pub fn held(&self) -> BTreeMap<String, u64> {
+        self.units
+            .iter()
+            .map(|(u, p)| (u.clone(), total(p)))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
 }
 
 /// What to do with a pot whose work is mined and collected, given what the
@@ -365,6 +410,9 @@ struct Persisted {
     /// what a released pot's ehash is worth while that mint is down.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rates: BTreeMap<String, u64>,
+    /// The ehash reserve (#257).
+    #[serde(default)]
+    reserve: Reserve,
 }
 
 /// Every expired epoch's pot, kept in `expired-ehash.json`.
@@ -841,6 +889,98 @@ impl Pots {
         Ok(id)
     }
 
+    /// The ehash reserve.
+    pub fn reserve(&self) -> Reserve {
+        self.inner.lock().unwrap().reserve.clone()
+    }
+
+    /// File ehash for the reserve, held at pool mint `mint`.
+    pub fn deposit_reserve(&self, mint: &str, unit: &str, proofs: Proofs) {
+        if proofs.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let r = &mut g.reserve;
+        r.unit_mints.insert(unit.to_string(), mint.to_string());
+        *r.earned.entry(unit.to_string()).or_default() += total(&proofs);
+        r.units.entry(unit.to_string()).or_default().extend(proofs);
+        self.save(&g);
+    }
+
+    /// Record redemption `id` mining `tih` into the reserve.
+    pub fn add_reserve_tranche(&self, id: &str, tih: u64) {
+        let mut g = self.inner.lock().unwrap();
+        if !g.reserve.tranches.iter().any(|t| t == id) {
+            g.reserve.tranches.push(id.to_string());
+            g.reserve.opened_tih += tih;
+            self.save(&g);
+        }
+    }
+
+    /// Whether redemption `id` is one of the mine's own into the reserve.
+    pub fn is_reserve_tranche(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .reserve
+            .tranches
+            .iter()
+            .any(|t| t == id)
+    }
+
+    /// Seed `keyset_id`'s newly sealed pot from the reserve: move the
+    /// reserve's ehash, valued at `rates` (TiH per ehash at each unit's
+    /// share scale), into it up to what the epoch owes
+    /// ([`crate::reserve::pick`]). Answers the TiH of work moved. Only a
+    /// pot nothing was mined for yet is seeded.
+    pub fn seed(&self, keyset_id: &str, rates: &BTreeMap<String, u64>) -> Result<u64, String> {
+        let mut g = self.inner.lock().unwrap();
+        let g = &mut *g;
+        let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
+        if pot.seeded_tih > 0 || pot.opened_tih > 0 || pot.settled {
+            return Ok(0);
+        }
+        let (picked, tih) = crate::reserve::pick(&g.reserve.units, rates, pot.owed_tih);
+        if tih == 0 {
+            return Ok(0);
+        }
+        for (unit, proofs) in picked {
+            let keep: Vec<_> = proofs.iter().map(|p| p.secret.clone()).collect();
+            if let Some(held) = g.reserve.units.get_mut(&unit) {
+                held.retain(|p| !keep.contains(&p.secret));
+                if held.is_empty() {
+                    g.reserve.units.remove(&unit);
+                }
+            }
+            if let Some(m) = g.reserve.unit_mints.get(&unit) {
+                pot.unit_mints.insert(unit.clone(), m.clone());
+            }
+            *pot.earned.entry(unit.clone()).or_default() += total(&proofs);
+            pot.units.entry(unit).or_default().extend(proofs);
+        }
+        pot.seeded_tih = tih;
+        *g.reserve.seeded.entry(pot.epoch).or_default() += tih;
+        self.save(g);
+        Ok(tih)
+    }
+
+    /// Work owed by sealed epochs that no redemption mines yet (waiting
+    /// their turn): owed, but not counted as an open redemption.
+    pub fn queued_tih(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .pots
+            .values()
+            .filter(|p| !p.settled && !p.released)
+            .map(|p| {
+                p.owed_tih
+                    .saturating_sub(p.opened_tih)
+                    .saturating_sub(p.seeded_tih)
+            })
+            .sum()
+    }
+
     /// The pot being mined, if one is.
     pub fn active(&self) -> Option<String> {
         self.inner.lock().unwrap().active.clone()
@@ -1079,6 +1219,57 @@ mod tests {
             Secret::generate(),
             c,
         )
+    }
+
+    #[test]
+    fn the_reserve_seeds_a_new_pot_and_queued_work_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let pots = Pots::open(Some(path.clone())).unwrap();
+        // Nothing held: nothing to seed, and the reserve owes no one.
+        assert!(pots.reserve().held().is_empty());
+        pots.add_reserve_tranche("r0", 2_000);
+        pots.add_reserve_tranche("r0", 2_000);
+        assert_eq!(pots.reserve().opened_tih, 2_000);
+        assert!(pots.is_reserve_tranche("r0"));
+        assert!(!pots.is_reserve_tranche("r1"));
+        pots.deposit_reserve("https://pool", "day1", vec![proof(32), proof(8), proof(1)]);
+        pots.deposit_reserve("https://pool", "day1", vec![]);
+        assert_eq!(pots.reserve().earned["day1"], 41);
+
+        // Epoch 9 owes 1,100 TiH; at 32 TiH per ehash the 32 (1,024) fits,
+        // the 8 (256) doesn't, the 1 (32) does.
+        pots.open_epoch("k9", 9, 1_100);
+        assert_eq!(pots.queued_tih(), 1_100);
+        let rates: BTreeMap<String, u64> = [("day1".to_string(), 32)].into();
+        assert_eq!(pots.seed("k9", &rates).unwrap(), 1_056);
+        let pot = pots.get("k9").unwrap();
+        assert_eq!(pot.seeded_tih, 1_056);
+        assert_eq!(pot.held()["day1"], 33);
+        assert_eq!(pot.earned["day1"], 33);
+        assert_eq!(pot.unit_mints["day1"], "https://pool");
+        assert_eq!(pots.reserve().held()["day1"], 8);
+        assert_eq!(pots.reserve().seeded[&9], 1_056);
+        // Only the rest is waiting to be mined.
+        assert_eq!(pots.queued_tih(), 44);
+        // A pot is seeded once.
+        assert_eq!(pots.seed("k9", &rates).unwrap(), 0);
+        assert!(pots.seed("nope", &rates).is_err());
+        // A pot already mining isn't seeded; nor is one with no rate.
+        pots.open_epoch("k10", 10, 5_000);
+        assert_eq!(pots.seed("k10", &BTreeMap::new()).unwrap(), 0);
+        pots.add_tranche("k10", "t", 5_000).unwrap();
+        assert_eq!(pots.seed("k10", &rates).unwrap(), 0);
+        assert_eq!(pots.queued_tih(), 44);
+        // The last proof of a unit leaves the unit.
+        pots.open_epoch("k11", 11, 10_000);
+        assert_eq!(pots.seed("k11", &rates).unwrap(), 256);
+        assert!(pots.reserve().held().is_empty());
+        assert!(!pots.reserve().units.contains_key("day1"));
+        // Kept across a restart.
+        let again = Pots::open(Some(path)).unwrap();
+        assert_eq!(again.reserve().seeded.len(), 2);
+        assert_eq!(again.get("k9").unwrap().seeded_tih, 1_056);
     }
 
     #[test]

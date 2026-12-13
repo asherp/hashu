@@ -108,6 +108,15 @@
 //!   doesn't cover converts 1:1 into the current epoch on demand. Refused
 //!   once the epoch is mined and claimable.
 //!
+//! - `GET /api/reserve`: the ehash reserve (see [`crate::reserve`]): the
+//!   rule `owed <= planned supply + reserve` counted afresh (owed, the
+//!   operator's planned supply as a forecast, the reserve's ehash per
+//!   pool day, the gap) and whether sales are held for it.
+//!   `POST /api/reserve` `{ "on"?: bool, "public"?: bool }`: `on` turns it
+//!   on (it needs the pool for expired epochs on: the reserve is mined
+//!   there) or off; `public` publishes the view at `GET /v1/hashu/reserve`
+//!   (off by default: 404 there). Saved with the settings below.
+//!
 //! `POST /api/controls` settings are saved to `operator-settings.json` in the
 //! data dir and capacity to `capacity.json`, so both survive a restart; a
 //! saved value wins over its command-line flag.
@@ -240,6 +249,12 @@ pub struct MintControls {
     /// (`HASHU_EXPIRED_POOL_*`): where the mine starts until the operator
     /// sets one.
     expired_pool_env: Mutex<Option<ExpiredPoolSetting>>,
+    /// The ehash reserve (#257, see [`crate::reserve`]): a gap in what the
+    /// mine owes holds sales and is mined into the reserve. Off by default.
+    ehash_reserve: AtomicBool,
+    /// The reserve's view is public at `GET /v1/hashu/reserve`. Off by
+    /// default.
+    reserve_public: AtomicBool,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
@@ -345,6 +360,12 @@ struct SavedSettings {
     /// Designated pool for expired epochs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expired_pool: Option<ExpiredPoolSetting>,
+    /// The ehash reserve is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ehash_reserve: Option<bool>,
+    /// The reserve's view is public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserve_public: Option<bool>,
 }
 
 impl MintControls {
@@ -367,6 +388,8 @@ impl MintControls {
             rig_efficiency: Arc::new(RigEfficiency::new()),
             expired_pool: Mutex::new(None),
             expired_pool_env: Mutex::new(None),
+            ehash_reserve: AtomicBool::new(false),
+            reserve_public: AtomicBool::new(false),
             settings_path: Mutex::new(None),
         }
     }
@@ -435,6 +458,12 @@ impl MintControls {
         if let Some(p) = saved.expired_pool {
             *self.expired_pool.lock().unwrap() = Some(p);
         }
+        if let Some(on) = saved.ehash_reserve {
+            self.ehash_reserve.store(on, Ordering::Relaxed);
+        }
+        if let Some(on) = saved.reserve_public {
+            self.reserve_public.store(on, Ordering::Relaxed);
+        }
         match saved.price_source.as_deref().map(PriceMode::parse) {
             None => {}
             Some(Some(mode)) => {
@@ -479,6 +508,8 @@ impl MintControls {
             sat_melt_at_sats: self.sat_melt_at_sats(),
             rig_j_per_th: Some(self.rig_efficiency.stated()).filter(|m| !m.is_empty()),
             expired_pool: self.expired_pool.lock().unwrap().clone(),
+            ehash_reserve: Some(self.ehash_reserve()),
+            reserve_public: Some(self.reserve_public()),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -500,6 +531,24 @@ impl MintControls {
             .unwrap()
             .clone()
             .map(|p| (p, "env"))
+    }
+    /// Whether the ehash reserve is on.
+    pub fn ehash_reserve(&self) -> bool {
+        self.ehash_reserve.load(Ordering::Relaxed)
+    }
+    /// Turn the ehash reserve on or off, and save.
+    pub fn set_ehash_reserve(&self, on: bool) {
+        self.ehash_reserve.store(on, Ordering::Relaxed);
+        self.save();
+    }
+    /// Whether `GET /v1/hashu/reserve` answers.
+    pub fn reserve_public(&self) -> bool {
+        self.reserve_public.load(Ordering::Relaxed)
+    }
+    /// Publish the reserve's view or stop, and save.
+    pub fn set_reserve_public(&self, on: bool) {
+        self.reserve_public.store(on, Ordering::Relaxed);
+        self.save();
     }
     /// The designated pool from the environment, the starting value.
     pub fn set_expired_pool_env(&self, p: Option<ExpiredPoolSetting>) {
@@ -1019,6 +1068,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
             get(expired_pool).post(set_expired_pool),
         )
         .route("/api/expired-pool/release", post(release_expired_epoch))
+        .route("/api/reserve", get(reserve).post(set_reserve))
         .fallback(proxy_control)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
@@ -1345,6 +1395,71 @@ fn expired_pool_state(s: &OperatorState) -> Value {
         "sealed": pool.as_ref().map(|p| p.summary()["sealed"].clone()).unwrap_or_else(|| json!({})),
         "stalled": pool.as_ref().map(|p| p.summary()["stalled"].clone()).unwrap_or(Value::Null),
     })
+}
+
+/// `GET /api/reserve`: the ehash reserve's rule, as `GET /v1/hashu/reserve`
+/// shows it, counted afresh.
+async fn reserve(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(reserve_json(&s).await).into_response()
+}
+
+async fn reserve_json(s: &OperatorState) -> Value {
+    let on = s.controls.ehash_reserve();
+    if let Some(e) = &s.checkout.epochs {
+        crate::reserve::refresh(e, &s.controls.capacity, on).await;
+    }
+    let mut v = crate::reserve::view(on);
+    v["available"] = json!(crate::expired::available());
+    v["pool_on"] = json!(crate::expired::operator().is_some_and(|p| p.sealing()));
+    v["public"] = json!(s.controls.reserve_public());
+    v
+}
+
+/// `POST /api/reserve` `{ "on"?: bool, "public"?: bool }`: turn the ehash
+/// reserve on (it needs the expired-epoch pool on: the reserve is mined
+/// there) or off, and publish its view or stop.
+async fn set_reserve(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let on = v.get("on").map(Value::as_bool);
+    let public = v.get("public").map(Value::as_bool);
+    let (Some(on), Some(public)) = (
+        on.map_or(Some(None), |x| x.map(Some)),
+        public.map_or(Some(None), |x| x.map(Some)),
+    ) else {
+        return bad("expected { \"on\"?: true | false, \"public\"?: true | false }".into());
+    };
+    if on.is_none() && public.is_none() {
+        return bad("expected { \"on\"?: true | false, \"public\"?: true | false }".into());
+    }
+    if on == Some(true) && !crate::expired::available() {
+        return bad("the ehash reserve needs epochs on (HASHU_EPOCHS=true)".into());
+    }
+    if on == Some(true) && !crate::expired::operator().is_some_and(|p| p.sealing()) {
+        return bad(
+            "turn on the pool for expired epochs first: the reserve is mined there and only its ehash counts"
+                .into(),
+        );
+    }
+    if let Some(on) = on {
+        s.controls.set_ehash_reserve(on);
+        tracing::info!(
+            on,
+            "operator turned the ehash reserve {}",
+            if on { "on" } else { "off" }
+        );
+    }
+    if let Some(p) = public {
+        s.controls.set_reserve_public(p);
+        tracing::info!(
+            public = p,
+            "operator {} the ehash reserve",
+            if p { "published" } else { "stopped publishing" }
+        );
+    }
+    Json(reserve_json(&s).await).into_response()
 }
 
 /// `POST /api/expired-pool/release` `{ "epoch": n }`: release sealed epoch
@@ -2342,10 +2457,20 @@ pub async fn obligations_for(
     let mut open_count = 0;
     let mut open_remaining_tih = 0.0;
     // Each mint owes only its own redemptions.
+    // The mine's own redemptions into the ehash reserve (#257) owe no one.
+    let reserve = supplier
+        .is_none()
+        .then(crate::expired::reserve_pots)
+        .flatten();
     for r in ledger
         .all()
         .into_iter()
         .filter(|r| r.supplier.as_deref() == supplier)
+        .filter(|r| {
+            !reserve
+                .as_ref()
+                .is_some_and(|p| p.is_reserve_tranche(&r.id.to_string()))
+        })
     {
         if !r.state.is_finished() {
             let filled = r.accumulated_hashes as f64 / HASHES_PER_TIH as f64;

@@ -226,6 +226,11 @@ pub fn router(epochs: Arc<Epochs>, mint: Arc<Mint>) -> axum::Router {
         .with_state(Ctx { epochs, mint })
 }
 
+/// [`cors`] for other `/v1/hashu/*` routers.
+pub async fn cors_layer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    cors(req, next).await
+}
+
 /// Let web wallets on another origin (app.hashu.io) call these routes,
 /// as cdk does for `/v1/*`: its CORS layer covers only its own routes.
 async fn cors(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
