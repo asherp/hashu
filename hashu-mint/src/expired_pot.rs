@@ -17,10 +17,11 @@
 //!   claims full value instead, `x` TiH's worth of ehash at the pool's
 //!   share scale, until its ehash runs out ([`Pot::rolling`]).
 //! - **Rolled forward.** When a pot has no ehash to pay from (a short
-//!   pot's ehash used up, or its pool failed while it was being mined),
-//!   its vouchers convert 1:1 into the current epoch instead
-//!   ([`Pot::rolls_forward`], counted in [`Pot::rolled_tih`]). While a
-//!   pot is being mined normally, holders wait for its ehash.
+//!   pot's ehash used up, or the operator released it as a last resort
+//!   after its pool failed), its vouchers convert 1:1 into the current
+//!   epoch instead ([`Pot::rolls_forward`], counted in
+//!   [`Pot::rolled_tih`]). Otherwise holders wait for its ehash: a failed
+//!   pool is the operator's to replace, not a reason to reopen 1:1.
 //! - **Settled.** Claims open once the epoch's work is fully mined and
 //!   collected, and what the pool paid covers what is owed
 //!   ([`coverage`]): work the pool didn't pay for (a new key's entry fee,
@@ -95,6 +96,12 @@ pub struct Pot {
     /// the ehash of a short pot ran out.
     #[serde(default)]
     pub rolled_tih: u64,
+    /// The operator released the epoch to 1:1 conversion (last resort,
+    /// e.g. no ehash pool works): mining stops, claims close, and every
+    /// voucher still out converts 1:1. Ehash already held stays with the
+    /// mine, which owes the hashrate again.
+    #[serde(default)]
+    pub released: bool,
 }
 
 /// What to do with a pot whose work is mined and collected, given what the
@@ -248,11 +255,10 @@ impl Pot {
     }
 
     /// No ehash to pay the epoch's vouchers from: a short pot whose ehash
-    /// ran out, or one not mined yet while the pool has failed
-    /// (`pool_failed`). Its vouchers convert 1:1 into the current epoch
-    /// instead. A pot being mined normally waits for its ehash.
-    pub fn rolls_forward(&self, pool_failed: bool) -> bool {
-        self.rolling() || (!self.settled && pool_failed)
+    /// ran out, or one the operator released. Its vouchers convert 1:1
+    /// into the current epoch instead. Any other pot waits for its ehash.
+    pub fn rolls_forward(&self) -> bool {
+        self.released || self.rolling()
     }
 
     /// What a claim of `amount_tih` would get now, by unit.
@@ -287,6 +293,12 @@ pub fn check_claim(pot: &Pot, amount_tih: u64) -> Result<(), String> {
     if !pot.settled {
         return Err(format!(
             "epoch {}'s hashes are still being mined into the pool; claim once that is done",
+            pot.epoch
+        ));
+    }
+    if pot.released {
+        return Err(format!(
+            "epoch {} was released to 1:1 conversion: convert its vouchers into the current epoch",
             pot.epoch
         ));
     }
@@ -344,9 +356,9 @@ struct Persisted {
     #[serde(default)]
     active: Option<String>,
     /// Since when (Unix ms) mining sealed epochs into the pool has made no
-    /// progress: no work delivered, or no ehash collected.
+    /// progress, and why: for the operator's alert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    stalled_since: Option<u64>,
+    stalled: Option<(u64, String)>,
 }
 
 /// Every expired epoch's pot, kept in `expired-ehash.json`.
@@ -419,7 +431,10 @@ impl Pots {
         let pot = g.pots.get_mut(keyset_id).ok_or("no pot for that keyset")?;
         if owed_tih > pot.owed_tih {
             pot.owed_tih = owed_tih;
-            pot.settled = false;
+            // A released epoch isn't mined any more: late change converts.
+            if !pot.released {
+                pot.settled = false;
+            }
             self.save(&g);
         }
         Ok(())
@@ -714,16 +729,12 @@ impl Pots {
 
     /// Whether every sealed keyset among `ids` rolls forward now (and at
     /// least one is sealed): see [`Pot::rolls_forward`].
-    pub fn all_rolling<'a>(
-        &self,
-        ids: impl IntoIterator<Item = &'a str>,
-        pool_failed: bool,
-    ) -> bool {
+    pub fn all_rolling<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> bool {
         let g = self.inner.lock().unwrap();
         let mut any = false;
         for id in ids {
             if let Some(p) = g.pots.get(id) {
-                if !p.rolls_forward(pool_failed) {
+                if !p.rolls_forward() {
                     return false;
                 }
                 any = true;
@@ -746,29 +757,58 @@ impl Pots {
         Ok(())
     }
 
-    /// Record whether the pass at `now` made progress mining into the
-    /// pool; the stall clock starts at the first pass that didn't.
-    pub fn note_progress(&self, progressed: bool, now: u64) {
+    /// Record the pass at `now`: progress (`None`), or why it made none.
+    /// The stall clock starts at the first pass without progress.
+    pub fn note_progress(&self, stalled: Option<&str>, now: u64) {
         let mut g = self.inner.lock().unwrap();
-        let next = if progressed {
-            None
-        } else {
-            Some(g.stalled_since.unwrap_or(now))
-        };
-        if g.stalled_since != next {
-            g.stalled_since = next;
+        let next = stalled.map(|why| {
+            let since = g.stalled.as_ref().map_or(now, |(t, _)| *t);
+            (since, why.to_string())
+        });
+        if g.stalled != next {
+            g.stalled = next;
             self.save(&g);
         }
     }
 
-    /// Whether mining into the pool has made no progress for `after_ms`
-    /// up to `now`: the pool has failed, as far as holders are concerned.
-    pub fn pool_failed(&self, now: u64, after_ms: u64) -> bool {
+    /// Since when and why mining into the pool has made no progress, once
+    /// that has lasted `after_ms` up to `now`.
+    pub fn stalled(&self, now: u64, after_ms: u64) -> Option<(u64, String)> {
         self.inner
             .lock()
             .unwrap()
-            .stalled_since
-            .is_some_and(|t| now.saturating_sub(t) >= after_ms)
+            .stalled
+            .clone()
+            .filter(|(t, _)| now.saturating_sub(*t) >= after_ms)
+    }
+
+    /// Release epoch `epoch` to 1:1 conversion (the operator's last
+    /// resort): mining it stops, claims close, its vouchers convert.
+    /// Answers its keyset; refused for an epoch already settled.
+    pub fn release(&self, epoch: u64) -> Result<String, String> {
+        let mut g = self.inner.lock().unwrap();
+        let (id, pot) = g
+            .pots
+            .iter_mut()
+            .find(|(_, p)| p.epoch == epoch)
+            .ok_or_else(|| format!("epoch {epoch} isn't sealed"))?;
+        if pot.released {
+            return Ok(id.clone());
+        }
+        if pot.settled {
+            return Err(format!(
+                "epoch {epoch} is mined and its ehash is claimable: nothing to release"
+            ));
+        }
+        pot.released = true;
+        pot.settled = true;
+        pot.covered = true;
+        let id = id.clone();
+        if g.active.as_deref() == Some(id.as_str()) {
+            g.active = None;
+        }
+        self.save(&g);
+        Ok(id)
     }
 
     /// The pot being mined, if one is.
@@ -1276,10 +1316,9 @@ mod tests {
         pots.open_epoch("other", 471, 10);
         pots.deposit("ks", "u1", vec![proof(8)]).unwrap();
         pots.deposit("ks", "u2", vec![proof(4)]).unwrap();
-        // Being mined: holders wait for the ehash, unless the pool failed.
-        assert!(!pots.all_rolling(["ks"], false));
-        assert!(pots.all_rolling(["ks"], true));
-        assert!(!pots.all_rolling(["not-sealed"], true), "nothing sealed");
+        // Being mined: holders wait for the ehash.
+        assert!(!pots.all_rolling(["ks"]));
+        assert!(!pots.all_rolling(["not-sealed"]), "nothing sealed");
         assert_eq!(pots.count_rolled("ks", 1000).unwrap(), 0, "all still out");
         // Without rates a short settle is a plain one: pro rata.
         pots.settle_short("other", BTreeMap::new()).unwrap();
@@ -1287,7 +1326,7 @@ mod tests {
         pots.settle_short("ks", [("u1".into(), 32), ("u2".into(), 64)].into())
             .unwrap();
         let pot = pots.get("ks").unwrap();
-        assert!(!pot.rolls_forward(true), "ehash to claim");
+        assert!(!pot.rolls_forward(), "ehash to claim");
         // 8 × 32 + 4 × 64 = 512 TiH worth, against 1,000 owed.
         assert_eq!(pot.claimable_tih(), 512);
         assert_eq!(pot.share_of(100), [("u1".to_string(), 3)].into());
@@ -1299,8 +1338,8 @@ mod tests {
         pots.claim("ks", "c", 512).unwrap();
         let pot = pots.get("ks").unwrap();
         assert!(pot.rolling());
-        assert!(pots.all_rolling(["ks", "not-sealed"], false));
-        assert!(!pots.all_rolling(["ks", "other"], true));
+        assert!(pots.all_rolling(["ks", "not-sealed"]));
+        assert!(!pots.all_rolling(["ks", "other"]));
         // 488 TiH still out, of 488 unclaimed: nothing rolled yet; then 300
         // converted.
         assert_eq!(pots.count_rolled("ks", 488).unwrap(), 0);
@@ -1311,15 +1350,38 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_fails_after_a_stall_and_progress_clears_it() {
+    fn a_stall_is_flagged_after_a_while_and_progress_clears_it() {
         let pots = Pots::open(None).unwrap();
-        assert!(!pots.pool_failed(0, 10));
-        pots.note_progress(false, 100);
-        pots.note_progress(false, 105);
-        assert!(!pots.pool_failed(109, 10));
-        assert!(pots.pool_failed(110, 10), "stalled since the first pass");
-        pots.note_progress(true, 111);
-        assert!(!pots.pool_failed(500, 10));
+        assert_eq!(pots.stalled(0, 10), None);
+        pots.note_progress(Some("a"), 100);
+        pots.note_progress(Some("b"), 105);
+        assert_eq!(pots.stalled(109, 10), None);
+        assert_eq!(pots.stalled(110, 10), Some((100, "b".to_string())));
+        pots.note_progress(None, 111);
+        assert_eq!(pots.stalled(500, 10), None);
+    }
+
+    #[test]
+    fn the_operator_releases_an_epoch_to_one_to_one() {
+        let pots = Pots::open(None).unwrap();
+        pots.open_epoch("ks", 470, 100);
+        pots.open_epoch("done", 471, 10);
+        pots.settle("done").unwrap();
+        assert!(pots.release(469).is_err());
+        assert!(pots.release(471).unwrap_err().contains("claimable"));
+        assert_eq!(pots.take_turn().as_deref(), Some("ks"));
+        assert_eq!(pots.release(470).unwrap(), "ks");
+        assert_eq!(pots.release(470).unwrap(), "ks", "again: the same");
+        let pot = pots.get("ks").unwrap();
+        assert!(pot.released && pot.settled && pot.rolls_forward());
+        assert_eq!(pots.active(), None);
+        assert_eq!(pots.take_turn(), None, "not mined any more");
+        assert!(pots.all_rolling(["ks"]));
+        assert!(check_claim(&pot, 1).unwrap_err().contains("released"));
+        // Late change doesn't reopen it; it converts too.
+        pots.set_owed("ks", 150).unwrap();
+        assert!(pots.get("ks").unwrap().settled);
+        assert!(pots.reopen_unchecked().is_empty());
     }
 
     #[test]

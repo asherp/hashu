@@ -24,6 +24,7 @@ use cdk::nuts::{
 use cdk::wallet::Wallet;
 use cdk::Amount;
 use cdk_fake_wallet::FakeWallet;
+use hashu_cli::expired::STALL_WORK;
 use hashu_core::epoch::{EpochClock, Supply};
 use hashu_core::hashprice::{HashpriceOracle, HashpriceSample, SampleBuffer};
 use hashu_core::redemption::{RedemptionLedger, RedemptionState};
@@ -1010,7 +1011,7 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     let mut p = hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap();
     p.settle_after = Duration::ZERO;
     // The pool counts as failed at the first pass without progress.
-    p.failed_after = Duration::ZERO;
+    p.stall_after = Duration::ZERO;
     let p = Arc::new(p);
     let _one = OPERATOR_LOCK.lock().await;
     hashu_cli::expired::set_operator(p.clone());
@@ -1063,23 +1064,20 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     let r = convert(c.clone(), c_held.clone(), 1024).await;
     assert_eq!(r.status(), 400);
     assert_eq!(p.summary()["sealed"][&k10]["rolls_forward"], false);
-    // A pass with no work delivered: the pool has failed (after zero
-    // here), so there is no ehash to pay from and c's vouchers roll
-    // forward 1:1 into the current epoch.
+    // A pass with no work delivered: mining has stalled (after zero
+    // here). The operator is alerted; the vouchers still don't convert.
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
-    assert!(p.pool_failed());
-    assert_eq!(p.summary()["sealed"][&k10]["rolls_forward"], true);
-    let r = convert(c.clone(), c_held, 1024).await;
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
-        .await
-        .unwrap();
+    assert_eq!(p.stalled().map(|s| s.1), Some(STALL_WORK.to_string()));
+    assert_eq!(p.summary()["stalled"]["why"], STALL_WORK);
+    assert_eq!(p.summary()["sealed"][&k10]["rolls_forward"], false);
+    let r = convert(c.clone(), c_held.clone(), 1024).await;
+    assert_eq!(r.status(), 400);
     let pot = p.pots.get(&k10).unwrap();
     assert_eq!(
         (pot.owed_tih, pot.rolled_tih, pot.unclaimed_tih()),
-        (5120, 1024, 4096)
+        (5120, 0, 5120)
     );
 
     // The pool pays 80 ehash (2,560 TiH); the 2,560 TiH top-up earns
@@ -1090,7 +1088,8 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
         .unwrap();
-    assert!(!p.pool_failed(), "work delivered again");
+    assert!(p.stalled().is_none(), "work delivered again");
+    assert!(p.summary()["stalled"].is_null());
     let pot = p.pots.get(&k10).unwrap();
     assert_eq!(pot.topup_tih, 2560);
     let r2 = pot.tranches[1].parse().unwrap();
@@ -1167,7 +1166,7 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
         .await
         .unwrap();
     let pot = p.pots.get(&k10).unwrap();
-    assert_eq!((pot.rolled_tih, pot.unclaimed_tih()), (1536, 1024));
+    assert_eq!((pot.rolled_tih, pot.unclaimed_tih()), (512, 2048));
     assert!(hashu_mint::expired_pot::check_claim(&pot, 1024)
         .unwrap_err()
         .contains("convert"));
@@ -1185,8 +1184,11 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
         "{body}"
     );
 
-    // Holder b converts its 1,024 TiH 1:1; the next pass counts it rolled.
+    // Holders b and c convert their 1,024 TiH 1:1; the next pass counts
+    // them rolled.
     let r = convert(b.clone(), b_held, 1024).await;
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = convert(c.clone(), c_held, 1024).await;
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     p.tick(&h.mint, &h.epochs, &h.ledger, &router)
         .await
@@ -1195,4 +1197,54 @@ async fn a_short_pot_pays_full_value_then_rolls_forward() {
     assert_eq!((pot.rolled_tih, pot.owed_tih), (2560, 5120));
     assert_eq!(pot.unclaimed_tih(), 0);
     assert!(pot.settled);
+    // A mined epoch can't be released: its ehash is claimable.
+    assert!(p.release(10).unwrap_err().contains("nothing to release"));
+    assert!(p.release(99).unwrap_err().contains("isn't sealed"));
+
+    // Epoch 11's vouchers are being mined when no pool will take the work:
+    // the operator releases the epoch, and only then do they convert.
+    let d = h.wallet().await;
+    let d_held = buy(&d, 1024).await;
+    let k11 = h.active().to_string();
+    h.epochs.set_clock(tip_in(12));
+    h.sync().await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k11).unwrap();
+    let tranche = pot.tranches[0].parse().unwrap();
+    assert_eq!(p.pots.active().as_deref(), Some(k11.as_str()));
+    let r = convert(d.clone(), d_held.clone(), 1024).await;
+    assert_eq!(r.status(), 400);
+    p.release(11).unwrap();
+    p.release(11).unwrap();
+    assert_eq!(p.summary()["sealed"][&k11]["released"], true);
+    assert_eq!(p.summary()["sealed"][&k11]["rolls_forward"], true);
+    assert!(
+        hashu_mint::expired_pot::check_claim(&p.pots.get(&k11).unwrap(), 1024)
+            .unwrap_err()
+            .contains("released")
+    );
+    // Its tranche stops on the next pass.
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.ledger.get(&tranche).unwrap().state,
+        RedemptionState::Settled
+    );
+    assert_eq!(p.pots.active(), None);
+    let r = convert(d.clone(), d_held, 1024).await;
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k11).unwrap();
+    // The rest of epoch 11 (a's change, b's and c's conversions) stays
+    // out, convertible whenever its holders come.
+    assert_eq!(
+        (pot.rolled_tih, pot.owed_tih, pot.unclaimed_tih()),
+        (1024, 3584, 2560)
+    );
+    assert!(pot.rolls_forward());
 }

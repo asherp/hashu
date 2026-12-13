@@ -82,8 +82,17 @@ pub const RAMP_FACTOR: f64 = 3.0;
 pub const SETTLE_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// How long mining sealed epochs into the pool may make no progress (no
-/// work delivered, no ehash collected) before the pool counts as failed.
-pub const POOL_FAILED_AFTER: Duration = Duration::from_secs(60 * 60);
+/// work delivered, no ehash collected) before the operator is alerted.
+/// Holders keep waiting: replacing a failed pool is the operator's job,
+/// and releasing an epoch to 1:1 ([`ExpiredPool::release`]) their last
+/// resort.
+pub const POOL_STALLED_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// Why a pass made no progress: the pool's mint doesn't answer.
+pub const STALL_MINT: &str = "mint";
+/// Why a pass made no progress: no work reached the pool (it may be down
+/// or refusing it, or the mine's rigs may be idle).
+pub const STALL_WORK: &str = "work";
 
 /// Refusal code for spending a sealed epoch's vouchers.
 pub const EXPIRED_EPOCH_CODE: u32 = 11098;
@@ -266,10 +275,9 @@ pub struct ExpiredPool {
     /// How long after the last redemption finished a pot settles
     /// ([`SETTLE_AFTER`]).
     pub settle_after: Duration,
-    /// How long mining into the pool may make no progress before the pool
-    /// counts as failed ([`POOL_FAILED_AFTER`]): then sealed epochs still
-    /// waiting for ehash roll forward 1:1.
-    pub failed_after: Duration,
+    /// How long mining into the pool may make no progress before the
+    /// operator is alerted ([`POOL_STALLED_AFTER`]).
+    pub stall_after: Duration,
     /// Work delivered to the pool as of the last pass.
     last_delivered: Mutex<Option<u128>>,
     /// One claim payout at a time: each takes a unit's proofs out of a pot.
@@ -408,7 +416,7 @@ pub fn sealed_unclaimed_tih() -> u64 {
 /// Whether the vouchers from `ids` include sealed ones and none of those
 /// has ehash to claim now: they convert 1:1 into the current epoch.
 pub fn rolling_forward<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
-    operator().is_some_and(|p| p.pots.all_rolling(ids, p.pool_failed()))
+    operator().is_some_and(|p| p.pots.all_rolling(ids))
 }
 
 /// Why spending vouchers from `ids` is refused, if one is sealed.
@@ -445,18 +453,29 @@ impl ExpiredPool {
             mint_pubkeys: Mutex::default(),
             ramp: Mutex::default(),
             settle_after: SETTLE_AFTER,
-            failed_after: POOL_FAILED_AFTER,
+            stall_after: POOL_STALLED_AFTER,
             last_delivered: Mutex::default(),
             paying: paying.unwrap_or_default(),
             sealing: AtomicBool::new(true),
         })
     }
 
-    /// Whether mining into the pool has made no progress for
-    /// [`Self::failed_after`].
-    pub fn pool_failed(&self) -> bool {
+    /// Since when (Unix ms) and why mining into the pool has made no
+    /// progress, once that has lasted [`Self::stall_after`]: the
+    /// operator's alert.
+    pub fn stalled(&self) -> Option<(u64, String)> {
         self.pots
-            .pool_failed(now_ms(), self.failed_after.as_millis() as u64)
+            .stalled(now_ms(), self.stall_after.as_millis() as u64)
+    }
+
+    /// Release sealed epoch `epoch` to 1:1 conversion: the operator's last
+    /// resort when no ehash pool can mine it. Its mining stops on the next
+    /// pass ([`Self::tick`] settles its open tranches), claims close, and
+    /// every voucher still out converts 1:1 into the current epoch.
+    pub fn release(&self, epoch: u64) -> Result<(), String> {
+        let id = self.pots.release(epoch)?;
+        tracing::warn!(epoch, keyset = %id, "operator released an expired epoch to 1:1 conversion");
+        Ok(())
     }
 
     /// Whether epochs that end are sealed into the pool now.
@@ -481,11 +500,7 @@ impl ExpiredPool {
         let (id, epoch) = ids
             .into_iter()
             .find_map(|id| self.sealed_epoch(id).map(|e| (id, e)))?;
-        if self
-            .pots
-            .get(id)
-            .is_some_and(|p| p.rolls_forward(self.pool_failed()))
-        {
+        if self.pots.get(id).is_some_and(|p| p.rolls_forward()) {
             return Some((
                 epoch,
                 format!(
@@ -511,7 +526,7 @@ impl ExpiredPool {
             .pots
             .all()
             .into_iter()
-            .map(|(id, p)| (id, pot_json(&p, self.pool_failed())))
+            .map(|(id, p)| (id, pot_json(&p)))
             .collect();
         let backups: Vec<Value> = self
             .config
@@ -525,6 +540,7 @@ impl ExpiredPool {
             "backups": backups,
             "sealing": self.sealing(),
             "since_epoch": self.pots.since(),
+            "stalled": self.stalled().map(|(since, why)| json!({ "since_ms": since, "why": why })),
             "sealed": pots,
         })
     }
@@ -651,6 +667,20 @@ impl ExpiredPool {
         let mut delivered: u128 = 0;
         // The pool mint the work goes to now (the first running tranche's).
         let mut serving: Option<String> = None;
+        // Released epochs aren't mined any more: stop their tranches.
+        for (_, pot) in self.pots.all() {
+            if !pot.released {
+                continue;
+            }
+            for t in &pot.tranches {
+                let Ok(rid) = t.parse() else { continue };
+                if ledger.get(&rid).is_some_and(|r| !r.is_finished()) {
+                    if let Err(e) = ledger.settle(&rid) {
+                        tracing::warn!(redemption = %rid, error = %e, "stopping a released epoch's tranche failed");
+                    }
+                }
+            }
+        }
         // Pots settled before their pay was checked against what they owe
         // get checked (and topped up) in their turn.
         let reopened = self.pots.reopen_unchecked();
@@ -715,7 +745,7 @@ impl ExpiredPool {
 
         // Collect, then settle what is mined and collected.
         let Some(id) = active else {
-            self.pots.note_progress(true, now);
+            self.pots.note_progress(None, now);
             *self.last_delivered.lock().unwrap() = None;
             return Ok(());
         };
@@ -724,15 +754,29 @@ impl ExpiredPool {
             tracing::warn!(error = %e, "designated pool: collecting ehash failed");
         }
         // Progress: work flowing while a tranche runs, ehash collected
-        // otherwise. A pool that stalls for `failed_after` has failed, and
-        // epochs waiting on it roll forward 1:1.
-        let progressed = {
+        // always. A stall that lasts `stall_after` alerts the operator.
+        let stall = {
             let mut last = self.last_delivered.lock().unwrap();
             let flowing = last.is_none_or(|l| delivered > l);
             *last = Some(delivered);
-            collected.is_ok() && (running.is_empty() || flowing)
+            if collected.is_err() {
+                Some(STALL_MINT)
+            } else if !running.is_empty() && !flowing {
+                Some(STALL_WORK)
+            } else {
+                None
+            }
         };
-        self.pots.note_progress(progressed, now);
+        if let Some(why) = stall {
+            if self
+                .pots
+                .stalled(now, self.stall_after.as_millis() as u64)
+                .is_none()
+            {
+                tracing::debug!(why, "designated pool: no progress this pass");
+            }
+        }
+        self.pots.note_progress(stall, now);
         let pot = self.pots.get(&id).expect("the active pot exists");
         let due = pot
             .mined_ms
@@ -970,7 +1014,7 @@ fn earned_value(pot: &Pot, rates: &std::collections::BTreeMap<String, u64>) -> O
     (per > 0).then_some((sum, per))
 }
 
-fn pot_json(p: &Pot, pool_failed: bool) -> Value {
+fn pot_json(p: &Pot) -> Value {
     json!({
         "epoch": p.epoch,
         "owed_tih": p.owed_tih,
@@ -980,7 +1024,8 @@ fn pot_json(p: &Pot, pool_failed: bool) -> Value {
         "short": p.short,
         "claimable_tih": p.claimable_tih(),
         "rolling": p.rolling(),
-        "rolls_forward": p.rolls_forward(pool_failed),
+        "rolls_forward": p.rolls_forward(),
+        "released": p.released,
         "rolled_tih": p.rolled_tih,
         "tih_per": p.tih_per,
         "earned": p.earned,

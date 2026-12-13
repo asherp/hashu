@@ -99,7 +99,14 @@
 //!   sealed and mined into the pool. `{ "on": false }` stops sealing new
 //!   epochs (the pool is kept, for epochs already sealed and for turning it
 //!   back on). Saved with the settings below; the saved choice wins over
-//!   `HASHU_EXPIRED_POOL_*`.
+//!   `HASHU_EXPIRED_POOL_*`. Its `stalled` (`{ since_ms, why }`, `why`
+//!   `mint` or `work`) is the alert that mining sealed epochs has made no
+//!   progress for an hour: the operator needs another ehash pool.
+//!   `POST /api/expired-pool/release` `{ "epoch": n }` is the last resort
+//!   when none will mine it: sealed epoch `n` stops being mined, its claims
+//!   close and its vouchers convert 1:1 into the current epoch (the ehash
+//!   it already earned stays with the mine). Refused once the epoch is
+//!   mined and claimable.
 //!
 //! `POST /api/controls` settings are saved to `operator-settings.json` in the
 //! data dir and capacity to `capacity.json`, so both survive a restart; a
@@ -1011,6 +1018,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
             "/api/expired-pool",
             get(expired_pool).post(set_expired_pool),
         )
+        .route("/api/expired-pool/release", post(release_expired_epoch))
         .fallback(proxy_control)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
@@ -1275,7 +1283,28 @@ fn expired_pool_json(s: &OperatorState) -> Value {
         "current_epoch": clock.map(|c| c.current()),
         "ends_at": clock.map(|c| now_s + c.blocks_left() * hashu_core::epoch::TARGET_BLOCK_SECS),
         "sealed": pool.as_ref().map(|p| p.summary()["sealed"].clone()).unwrap_or_else(|| json!({})),
+        "stalled": pool.as_ref().map(|p| p.summary()["stalled"].clone()).unwrap_or(Value::Null),
     })
+}
+
+/// `POST /api/expired-pool/release` `{ "epoch": n }`: release sealed epoch
+/// `n` to 1:1 conversion, the operator's last resort when no ehash pool
+/// will mine it (see [`crate::expired::ExpiredPool::release`]).
+async fn release_expired_epoch(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let Some(epoch) = v["epoch"].as_u64() else {
+        return bad("expected { \"epoch\": n }".into());
+    };
+    let Some(pool) = crate::expired::operator() else {
+        return bad("no designated pool for expired epochs: nothing is sealed".into());
+    };
+    if let Err(e) = pool.release(epoch) {
+        return bad(e);
+    }
+    Json(expired_pool_json(&s)).into_response()
 }
 
 /// `POST /api/expired-pool` `{ "on": true, "mint", "stratum", "worker"? }`
