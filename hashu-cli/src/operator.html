@@ -37,6 +37,24 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 .pill { border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .pill.on { background: var(--good-bg); color: var(--good); }
 .pill.off { background: var(--bad-bg); color: var(--bad); }
+.rsv-chart { position: relative; margin: 10px 0 4px; }
+.rsv-chart svg { display: block; width: 100%; height: 200px; touch-action: pan-y; }
+.rsv-chart text { fill: var(--ink-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.rsv-chart .grid { stroke: var(--grid); stroke-width: 1; }
+.rsv-chart .res { fill: var(--s3); fill-opacity: 0.3; }
+.rsv-chart .sup { fill: url(#rsv-hatch); }
+.rsv-chart .sup-edge { fill: none; stroke: var(--s1); stroke-width: 1; stroke-dasharray: 4 3; }
+.rsv-chart .gap { fill: var(--bad); fill-opacity: 0.22; }
+.rsv-chart .owed { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.rsv-chart .dot { fill: var(--ink); stroke: var(--surface); stroke-width: 2; }
+.rsv-chart .cross { stroke: var(--ink-2); stroke-width: 1; }
+.rsv-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--ink-2); }
+.rsv-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.rsv-legend i { display: inline-block; width: 12px; height: 10px; border-radius: 2px; }
+.rsv-legend .k-res { background: var(--s3); opacity: 0.6; }
+.rsv-legend .k-sup { background: repeating-linear-gradient(135deg, var(--s1) 0 2px, transparent 2px 5px); border: 1px dashed var(--s1); }
+.rsv-legend .k-owed { height: 2px; background: var(--ink); }
+.rsv-legend .k-gap { background: var(--bad); opacity: 0.5; }
 .pill.warn { background: var(--brand-fill); color: var(--brand); }
 .pill.rail { border: 1px solid var(--line); color: var(--ink-2); font-weight: 500; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -599,6 +617,16 @@ td.num, th.num { text-align: right; }
         <span class="pill off" id="rsv-pill">off</span>
       </div>
       <p class="note">Keeps the mine solvent in hashes: everything it owes is covered by its planned supply plus ehash it holds for holders.</p>
+      <div id="rsv-chart-wrap" hidden>
+        <div class="rsv-legend" aria-hidden="true">
+          <span><i class="k-res"></i>Reserve</span>
+          <span><i class="k-sup"></i>Planned supply (forecast)</span>
+          <span><i class="k-owed"></i>Owed</span>
+          <span><i class="k-gap"></i>Gap</span>
+        </div>
+        <div class="rsv-chart" id="rsv-chart"></div>
+        <p class="note">Solvent while the owed line stays inside the stack. Counted every 10 minutes; the planned supply is your forecast, the rest is measured.</p>
+      </div>
       <dl class="kv" id="rsv"></dl>
       <div class="scroll" id="rsv-hold-wrap" hidden><table>
         <thead><tr><th>Pool day</th><th>Ehash</th><th>Counts as</th></tr></thead>
@@ -2045,8 +2073,79 @@ function renderRsv () {
     $('rsv-hold-wrap').hidden = !rows.length
     $('rsv-hold').innerHTML = rows.join('')
   }
+  drawRsv(d.ready ? (d.history || []) : [])
   $('rsv-note').innerHTML = (d.pool_on ? '' : '<strong>Turn on Expired epochs first:</strong> the reserve is mined into that pool and only ehash held at it and its backups counts. ') +
     'While there is a gap nothing new sells (stock and swaps read 0) and spare hashrate mines the gap into the pool. The reserve is the holders\': it moves into each epoch\'s pot when the epoch ends, and is never converted for you. Swaps at a reserve pool go into it too.'
+}
+// Solvency over time: what backs the debt stacked (reserve, measured, at
+// the bottom; planned supply, a forecast, hatched on top) under the owed
+// line. A gap is shaded just under the line: the part neither covers.
+function drawRsv (pts) {
+  const el = $('rsv-chart')
+  $('rsv-chart-wrap').hidden = !pts.length
+  if (!pts.length) return
+  const W = Math.max(260, el.clientWidth), H = 200, m = { l: 58, r: 12, t: 10, b: 22 }
+  const one = pts.length === 1
+  const x0 = pts[0].t_ms, x1 = one ? x0 + 1 : pts[pts.length - 1].t_ms
+  const top = Math.max(...pts.map((p) => Math.max(p.owed, p.reserve + p.supply))) * 1.05
+  const ticks = niceTicks(top, 4), y1 = ticks[ticks.length - 1] || 1
+  const pw = W - m.l - m.r
+  const X = one ? () => m.l + pw / 2 : (t) => m.l + ((t - x0) / (x1 - x0)) * pw
+  const Y = (v) => H - m.b - (v / y1) * (H - m.t - m.b)
+  const f = (n) => n.toFixed(1)
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Owed against reserve and planned supply over time"><defs><pattern id="rsv-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)"><rect width="6" height="6" fill="var(--s1)" fill-opacity="0.08"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--s1)" stroke-width="1.5" stroke-opacity="0.55"/></pattern></defs>`
+  const tih = (v) => v >= 1e6 ? `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1)}M` : v >= 1e4 ? `${Math.round(v / 1e3)}K` : Math.round(v).toLocaleString()
+  for (const v of ticks) s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${f(Y(v))}" y2="${f(Y(v))}"/><text x="${m.l - 6}" y="${f(Y(v) + 4)}" text-anchor="end">${tih(v)} TiH</text>`
+  const when = (t) => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  if (one) {
+    s += `<text x="${f(m.l + pw / 2)}" y="${H - 6}" text-anchor="middle">${esc(when(x0))}</text>`
+    const p = pts[0], cx = m.l + pw / 2, w = 24
+    const seg = (a, b, cls) => b > a ? `<rect class="${cls}" x="${f(cx - w / 2)}" y="${f(Y(b))}" width="${w}" height="${f(Y(a) - Y(b))}"/>` : ''
+    s += seg(0, p.reserve, 'res') + seg(p.reserve, p.reserve + p.supply, 'sup') + seg(p.owed - p.gap, p.owed, 'gap')
+    s += `<line class="owed" x1="${f(cx - w)}" x2="${f(cx + w)}" y1="${f(Y(p.owed))}" y2="${f(Y(p.owed))}"/>`
+  } else {
+    // Short ticks: the day when the span is a day or more, else the time.
+    const days = x1 - x0 >= 86400000
+    const tick = (t) => new Date(t).toLocaleString([], days ? { month: 'short', day: 'numeric' } : { hour: '2-digit', minute: '2-digit' })
+    const n = Math.max(1, Math.min(6, Math.floor(pw / 90)))
+    for (let i = 0; i <= n; i++) {
+      const t = x0 + ((x1 - x0) * i) / n
+      s += `<text x="${f(X(t))}" y="${H - 6}" text-anchor="${i === 0 ? 'start' : i === n ? 'end' : 'middle'}">${esc(tick(t))}</text>`
+    }
+    const band = (lo, hi, cls) => {
+      const up = pts.map((p, i) => `${i ? 'L' : 'M'}${f(X(p.t_ms))},${f(Y(hi(p)))}`).join('')
+      let down = ''
+      for (let i = pts.length - 1; i >= 0; i--) down += `L${f(X(pts[i].t_ms))},${f(Y(lo(pts[i])))}`
+      return `<path class="${cls}" d="${up}${down}Z"/>`
+    }
+    s += band(() => 0, (p) => p.reserve, 'res')
+    s += band((p) => p.reserve, (p) => p.reserve + p.supply, 'sup')
+    s += `<path class="sup-edge" d="${pts.map((p, i) => `${i ? 'L' : 'M'}${f(X(p.t_ms))},${f(Y(p.reserve + p.supply))}`).join('')}"/>`
+    if (pts.some((p) => p.gap > 0)) s += band((p) => p.owed - p.gap, (p) => p.owed, 'gap')
+    s += `<path class="owed" d="${pts.map((p, i) => `${i ? 'L' : 'M'}${f(X(p.t_ms))},${f(Y(p.owed))}`).join('')}"/>`
+  }
+  const last = pts[pts.length - 1]
+  s += `<circle class="dot" r="4" cx="${f(X(last.t_ms))}" cy="${f(Y(last.owed))}"/>`
+  s += `<g class="hover" style="display:none"><line class="cross" y1="${m.t}" y2="${H - m.b}"/></g><rect x="${m.l}" y="${m.t}" width="${pw}" height="${H - m.t - m.b}" fill="transparent"/></svg><div class="tip"></div>`
+  el.innerHTML = s
+  const svg = el.querySelector('svg'), tip = el.querySelector('.tip'), g = svg.querySelector('.hover'), cross = g.querySelector('line')
+  const show = (ev) => {
+    const r = svg.getBoundingClientRect()
+    const px = ((ev.clientX - r.left) / r.width) * W
+    const t = one ? x0 : x0 + ((px - m.l) / pw) * (x1 - x0)
+    let p = pts[0]
+    for (const q of pts) if (Math.abs(q.t_ms - t) < Math.abs(p.t_ms - t)) p = q
+    const cx = X(p.t_ms)
+    g.style.display = ''; cross.setAttribute('x1', cx); cross.setAttribute('x2', cx)
+    const row = (k, label, v) => `<div class="row-r"><span class="sw" style="background:${k}"></span>${label} ${fmtTih(v, 0)} TiH</div>`
+    tip.innerHTML = `<div>${esc(when(p.t_ms))}${p.on ? '' : ' · reserve off'}</div>` + row('var(--bg)', 'Owed', p.owed) + row('var(--s3)', 'Reserve', p.reserve) + row('var(--s1)', 'Planned supply (forecast)', p.supply) + (p.gap > 0 ? row('var(--bad)', 'Gap', p.gap) : '<div>Solvent</div>')
+    tip.style.display = 'block'
+    tip.style.left = `${Math.min(Math.max((cx / W) * r.width, 90), r.width - 90)}px`
+    tip.style.top = `${(Y(p.owed) / H) * r.height}px`
+  }
+  svg.addEventListener('mousemove', show)
+  svg.addEventListener('touchstart', (ev) => show(ev.touches[0]), { passive: true })
+  svg.addEventListener('mouseleave', () => { tip.style.display = 'none'; g.style.display = 'none' })
 }
 async function pollRsv () {
   try { rsvState.data = await api('api/reserve'); renderRsv() } catch (e) { /* the next poll retries */ }

@@ -1857,6 +1857,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             let controls = controls.clone();
             Arc::new(move || controls.ehash_reserve())
         };
+        crate::reserve::keep_history(&args.data_dir);
         tokio::spawn(crate::reserve::run(e.clone(), capacity.clone(), reserve_on));
     }
     let mut app = cdk_axum::create_mint_router(mint.clone(), router_methods)

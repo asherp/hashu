@@ -89,6 +89,92 @@ pub struct Status {
 
 static LAST: RwLock<Option<Status>> = RwLock::new(None);
 
+/// How often a point is kept for the chart.
+pub const HISTORY_EVERY_MS: u64 = 10 * 60 * 1000;
+
+/// Most points kept: a week at [`HISTORY_EVERY_MS`].
+pub const HISTORY_MAX: usize = 7 * 24 * 6;
+
+/// One counted point of the rule, for the solvency chart: all in TiH.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
+pub struct Point {
+    pub t_ms: u64,
+    pub owed: f64,
+    /// The operator's planned supply (a forecast).
+    pub supply: f64,
+    /// What the reserve counts for.
+    pub reserve: f64,
+    pub gap: f64,
+    /// The reserve was on.
+    pub on: bool,
+}
+
+/// The rule as counted over time, kept in `reserve-history.json`.
+#[derive(Debug, Default)]
+pub struct History {
+    path: Option<std::path::PathBuf>,
+    points: std::sync::Mutex<std::collections::VecDeque<Point>>,
+}
+
+impl History {
+    /// Kept at `path` (read now if it exists; a damaged file starts over),
+    /// or in memory with `None`.
+    pub fn open(path: Option<std::path::PathBuf>) -> Self {
+        let points = path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            points: std::sync::Mutex::new(points),
+        }
+    }
+
+    /// Keep `s` if the last point is [`HISTORY_EVERY_MS`] old.
+    pub fn record(&self, s: &Status) -> bool {
+        let mut g = self.points.lock().unwrap();
+        if g.back()
+            .is_some_and(|p| s.updated_ms < p.t_ms + HISTORY_EVERY_MS)
+        {
+            return false;
+        }
+        g.push_back(Point {
+            t_ms: s.updated_ms,
+            owed: s.coverage.owed_tih,
+            supply: s.coverage.planned_supply_tih,
+            reserve: s.coverage.reserve_tih,
+            gap: s.coverage.gap_tih,
+            on: s.on,
+        });
+        while g.len() > HISTORY_MAX {
+            g.pop_front();
+        }
+        if let Some(path) = &self.path {
+            let tmp = path.with_extension("json.tmp");
+            let r = serde_json::to_vec(&*g)
+                .map_err(std::io::Error::other)
+                .and_then(|b| std::fs::write(&tmp, b))
+                .and_then(|_| std::fs::rename(&tmp, path));
+            if let Err(e) = r {
+                tracing::warn!(path = %path.display(), error = %e, "could not save the reserve's history");
+            }
+        }
+        true
+    }
+
+    pub fn points(&self) -> Vec<Point> {
+        self.points.lock().unwrap().iter().copied().collect()
+    }
+}
+
+static HISTORY: std::sync::OnceLock<History> = std::sync::OnceLock::new();
+
+/// Keep the rule's history in `data_dir` (the operator's mine, once).
+pub fn keep_history(data_dir: &std::path::Path) {
+    let _ = HISTORY.set(History::open(Some(data_dir.join("reserve-history.json"))));
+}
+
 /// The rule as last counted on the operator's mine.
 pub fn last() -> Option<Status> {
     LAST.read().unwrap().clone()
@@ -174,6 +260,9 @@ pub async fn refresh(epochs: &Epochs, capacity: &CapacityBook, on: bool) -> Opti
             s.coverage.gap_tih
         )
     }));
+    if let (Some(s), Some(h)) = (&status, HISTORY.get()) {
+        h.record(s);
+    }
     store(status.clone());
     status
 }
@@ -231,6 +320,19 @@ pub fn view(on: bool) -> Value {
     v["unpaid_weight"] = json!(UNPAID_WEIGHT);
     v["planned_supply_note"] = json!(PLAN_NOTE);
     v["rule"] = json!("owed_tih <= planned_supply_tih + reserve_tih");
+    // Every 10 minutes for a week, as counted then; the last is now.
+    let mut points = HISTORY.get().map(History::points).unwrap_or_default();
+    if points.last().is_none_or(|p| p.t_ms < s.updated_ms) {
+        points.push(Point {
+            t_ms: s.updated_ms,
+            owed: s.coverage.owed_tih,
+            supply: s.coverage.planned_supply_tih,
+            reserve: s.coverage.reserve_tih,
+            gap: s.coverage.gap_tih,
+            on,
+        });
+    }
+    v["history"] = json!(points);
     v
 }
 
@@ -304,6 +406,55 @@ mod tests {
         let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
         let v: Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["on"], false);
+    }
+
+    fn status(t: u64, gap: f64) -> Status {
+        Status {
+            on: true,
+            selling_held: gap > 0.0,
+            coverage: Coverage {
+                owed_tih: 100.0,
+                planned_supply_tih: 80.0,
+                reserve_tih: 20.0 - gap,
+                gap_tih: gap,
+                ..Default::default()
+            },
+            queued_expired_tih: 0,
+            pools: vec![],
+            holdings: vec![],
+            elsewhere: vec![],
+            mined_tih: 0,
+            seeded: BTreeMap::new(),
+            epoch: 1,
+            horizon_hours: 1.0,
+            updated_ms: t,
+        }
+    }
+
+    #[test]
+    fn history_keeps_a_point_every_ten_minutes_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reserve-history.json");
+        let h = History::open(Some(path.clone()));
+        assert!(h.record(&status(1_000, 5.0)));
+        assert!(!h.record(&status(1_000 + HISTORY_EVERY_MS - 1, 0.0)));
+        assert!(h.record(&status(1_000 + HISTORY_EVERY_MS, 0.0)));
+        let again = History::open(Some(path.clone()));
+        let pts = again.points();
+        assert_eq!(pts.len(), 2);
+        assert_eq!(
+            (pts[0].gap, pts[0].reserve, pts[0].supply),
+            (5.0, 15.0, 80.0)
+        );
+        // Capped at a week.
+        for i in 2..HISTORY_MAX as u64 + 5 {
+            again.record(&status(1_000 + i * HISTORY_EVERY_MS, 0.0));
+        }
+        assert_eq!(again.points().len(), HISTORY_MAX);
+        // A damaged file starts over.
+        std::fs::write(&path, b"{").unwrap();
+        assert!(History::open(Some(path)).points().is_empty());
+        assert!(History::open(None).points().is_empty());
     }
 
     #[test]
