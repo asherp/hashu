@@ -96,6 +96,9 @@ pub struct TenantConfig {
     /// Host of the operator's mint (`mint.hashu.io`). Supplier `alice` is
     /// also served at `alice.<base>`, the name before supplier domains.
     pub base: String,
+    /// The mine's other hosts (`--mine-aliases`): supplier `alice` is
+    /// also reachable at `alice.<alias>`.
+    pub alias_bases: Vec<String>,
     /// Supplier domain (`hashu.io`): supplier `alice`'s mint is
     /// `alice.<domain>`. `None`: `alice.<base>`.
     pub domain: Option<String>,
@@ -164,6 +167,12 @@ impl Tenants {
         Arc::new_cyclic(|me| Self {
             cfg: TenantConfig {
                 base: clean_host(&cfg.base),
+                alias_bases: cfg
+                    .alias_bases
+                    .iter()
+                    .map(|b| clean_host(b))
+                    .filter(|b| !b.is_empty())
+                    .collect(),
                 domain: cfg
                     .domain
                     .as_deref()
@@ -206,8 +215,11 @@ impl Tenants {
                 }
             }
         }
-        let name = host.strip_suffix(&format!(".{}", self.cfg.base))?;
-        known(name).then(|| name.to_string())
+        std::iter::once(&self.cfg.base)
+            .chain(&self.cfg.alias_bases)
+            .filter_map(|b| host.strip_suffix(&format!(".{b}")))
+            .find(|name| known(name))
+            .map(str::to_string)
     }
 
     /// Build every registered supplier's mint. A mint that fails to build
@@ -1056,6 +1068,7 @@ mod tests {
         {
             TenantConfig {
                 base: "Mint.Example.com.".into(),
+                alias_bases: vec![],
                 domain: None,
                 dir: dir.join("mints"),
                 ledger: Arc::new(RedemptionLedger::new()),
@@ -1268,6 +1281,31 @@ mod tests {
             "bob.example.com",
             "x.alice.example.com",
             "alice.example.org",
+        ] {
+            assert_eq!(t.supplier_for_host(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn mine_aliases_also_name_suppliers() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = tenants(dir.path()).registry.clone();
+        let t = Tenants::new(
+            TenantConfig {
+                base: "mine.example.com".into(),
+                alias_bases: vec!["Mint.Example.com.".into(), " ".into()],
+                ..test_config(dir.path(), 0.0, false)
+            },
+            registry,
+        );
+        assert_eq!(t.host_for("alice"), "alice.mine.example.com");
+        for ok in ["alice.mine.example.com", "alice.mint.example.com"] {
+            assert_eq!(t.supplier_for_host(ok).as_deref(), Some("alice"), "{ok}");
+        }
+        for no in [
+            "mint.example.com",
+            "mine.example.com",
+            "bob.mint.example.com",
         ] {
             assert_eq!(t.supplier_for_host(no), None, "{no}");
         }
