@@ -1618,6 +1618,11 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     let (code, v) = api.post("/api/expired-pool", json!({ "on": false })).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert_eq!(v["source"], Value::Null);
+    let (code, v) = api
+        .post("/api/expired-pool/release", json!({ "epoch": 9 }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("nothing is sealed"));
 
     // The environment's pool shows until the operator saves one.
     let pool_server = ehash_pool(true).await;
@@ -1767,6 +1772,30 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     let kept = hashu_cli::expired::operator().expect("kept for the sealed epoch");
     assert!(!kept.sealing());
     assert_eq!(v["sealed"]["ks9"]["epoch"], 9);
+    assert_eq!(v["stalled"], Value::Null);
+
+    // The last resort: release epoch 9 to 1:1 conversion.
+    for (body, why) in [
+        (json!({ "epoch": "nine" }), "expected"),
+        (json!({ "epoch": 99 }), "isn't sealed"),
+    ] {
+        let (code, v) = api.post("/api/expired-pool/release", body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(why), "{v}");
+    }
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/expired-pool/release")
+            .header("content-type", "application/json")
+            .body("{"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, v) = api
+        .post("/api/expired-pool/release", json!({ "epoch": 9 }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["sealed"]["ks9"]["released"], true);
+    assert_eq!(v["sealed"]["ks9"]["rolls_forward"], true);
 
     // A restart reads the saved choice over the environment's, and keeps
     // the pool for the sealed epoch while off.
