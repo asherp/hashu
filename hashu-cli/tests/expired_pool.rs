@@ -262,6 +262,9 @@ struct Pool {
     owner: Mutex<Option<PublicKey>>,
     quotes: Mutex<Vec<Value>>,
     signed: Mutex<Vec<(BlindedMessage, BlindSignature)>>,
+    /// The unit's share scale as `/v1/ehash/epochs` lists it (13: one
+    /// ehash is 32 TiH; null: a flat epoch).
+    scale: Mutex<Value>,
 }
 
 impl Pool {
@@ -281,6 +284,7 @@ impl Pool {
             owner: Mutex::new(None),
             quotes: Mutex::new(Vec::new()),
             signed: Mutex::new(Vec::new()),
+            scale: Mutex::new(json!(13)),
         })
     }
 
@@ -307,6 +311,15 @@ impl Pool {
         self.quotes.lock().unwrap().push(
             json!({"quote": id, "unit": UNIT, "method": "ehash", "state": "PAID", "amount": amount}),
         );
+    }
+}
+
+struct EhashEpochs(Arc<Pool>);
+impl Respond for EhashEpochs {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
+        let scale = self.0.scale.lock().unwrap().clone();
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"epochs": [{"unit": UNIT, "share_scale": scale}]}))
     }
 }
 
@@ -404,6 +417,11 @@ async fn pool_server(pool: Arc<Pool>) -> MockServer {
     Mock::given(method("GET"))
         .and(path(format!("/v1/keys/{}", pool.keyset.id)))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keysets": [public]})))
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/ehash/epochs"))
+        .respond_with(EhashEpochs(pool.clone()))
         .mount(&s)
         .await;
     Mock::given(method("POST"))
@@ -849,4 +867,121 @@ async fn backup_pools_take_over_and_their_ehash_is_paid_from_their_mint() {
     );
     assert_eq!(u64::from(token.value().unwrap()), 32);
     drop(main_pool);
+}
+
+/// The pool pays less than the work sent (a new key's entry fee): the pot
+/// isn't settled until a top-up tranche into the same key has been paid for
+/// too. A pot settled before this check existed is reopened and topped up
+/// the same way; one whose pool gives no share scale settles on the work
+/// sent; top-ups stop at half of what is owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pot_settles_only_once_the_pools_pay_covers_what_is_owed() {
+    let pool = Pool::new();
+    let server = pool_server(pool.clone()).await;
+    let cfg = hashu_cli::expired::config(
+        Some(&server.uri()),
+        Some("stratum+tcp://pool.example:3333"),
+        "hashu",
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = hashu_cli::expired::ExpiredPool::open(cfg, &SEED, dir.path()).unwrap();
+    p.settle_after = Duration::ZERO;
+    let p = Arc::new(p);
+    let h = harness(p.clone()).await;
+    h.sync().await;
+    let k10 = h.active().to_string();
+    let router = Router::new("default:3333", h.ledger.clone());
+    let a = h.wallet().await;
+    buy(&a, 4096).await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+
+    // Epoch 11: epoch 10's 4,096 TiH are mined, but the pool pays for only
+    // 3,072 of them (96 ehash × 32 TiH): the first minutes earned nothing.
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10).unwrap();
+    let r1 = pot.tranches[0].parse().unwrap();
+    h.ledger.credit_share(&r1, 4096.0 * 256.0).unwrap();
+    pool.pays("q1", 96);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10).unwrap();
+    assert!(!pot.settled, "short by 1,024 TiH: not settled");
+    assert_eq!(pot.earned[UNIT], 96);
+    assert_eq!((pot.tranches.len(), pot.topup_tih), (2, 1024));
+    assert_eq!(pot.mined_ms, None, "the top-up is mining");
+    let r2 = pot.tranches[1].parse().unwrap();
+    let top = h.ledger.get(&r2).unwrap();
+    assert_eq!(top.amount_tih, 1024);
+    assert_eq!(top.worker_name, p.user, "into the same key");
+    // Claims wait for it.
+    assert!(p.pots.claim(&k10, "early", 1024).is_err());
+    let summary = p.summary();
+    let sealed = &summary["sealed"][&k10];
+    assert_eq!(sealed["topup_tih"], 1024);
+    assert_eq!(sealed["earned"][UNIT], 96);
+    assert_eq!(sealed["mined"], false);
+
+    // The top-up is paid for: 128 ehash = 4,096 TiH covers it; settled.
+    h.ledger.credit_share(&r2, 1024.0 * 256.0).unwrap();
+    pool.pays("q2", 32);
+    p.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = p.pots.get(&k10).unwrap();
+    assert!(pot.settled && pot.covered);
+    assert_eq!(pot.held()[UNIT], 128);
+    assert_eq!(pot.tranches.len(), 2);
+
+    // A pot settled before the check (as the live epoch 485 was): settled,
+    // not checked, short. It is reopened and topped up.
+    let mut legacy: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("expired-ehash.json")).unwrap())
+            .unwrap();
+    let pot = legacy["pots"][&k10].as_object_mut().unwrap();
+    pot.remove("covered");
+    pot.remove("earned");
+    pot.remove("topup_tih");
+    pot.insert("owed_tih".into(), json!(4096 + 512));
+    pot.insert("opened_tih".into(), json!(4096 + 512));
+    std::fs::write(
+        dir.path().join("expired-ehash.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let pots =
+        hashu_mint::expired_pot::Pots::open(Some(dir.path().join("expired-ehash.json"))).unwrap();
+    let pot = pots.get(&k10).unwrap();
+    assert!(pot.settled && !pot.covered);
+    assert_eq!(pot.earned[UNIT], 128, "counted from what it holds");
+    let mut q = hashu_cli::expired::ExpiredPool::open(p.config.clone(), &SEED, dir.path()).unwrap();
+    q.settle_after = Duration::ZERO;
+    q.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = q.pots.get(&k10).unwrap();
+    assert!(!pot.settled, "reopened");
+    assert_eq!((pot.tranches.len(), pot.topup_tih), (3, 512));
+    let r3: hashu_core::redemption::RedemptionId = pot.tranches[2].parse().unwrap();
+    assert_eq!(h.ledger.get(&r3).unwrap().amount_tih, 512);
+
+    // Mined, but the pool now gives no share scale: settled on the work
+    // sent, as before.
+    h.ledger.credit_share(&r3, 512.0 * 256.0).unwrap();
+    *pool.scale.lock().unwrap() = Value::Null;
+    q.tick(&h.mint, &h.epochs, &h.ledger, &router)
+        .await
+        .unwrap();
+    let pot = q.pots.get(&k10).unwrap();
+    assert!(pot.settled && pot.covered);
+    drop(a);
 }
