@@ -1474,21 +1474,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         ));
         onchain_rail = Some(payments);
     }
-    // cdk advertises every processor for both minting and melting. A Hashu
-    // mint sells TiH over its payment rails and redeems it only as
-    // hashrate, so keep NUT-04 to the rails and NUT-05 to `hashrate`.
     let mut info = builder.current_mint_info();
-    let hashrate = PaymentMethod::Custom(HASHRATE.into());
-    let epoch_method = PaymentMethod::Custom(EPOCH.into());
-    info.nuts
-        .nut04
-        .methods
-        .retain(|m| m.method != hashrate && m.method != epoch_method);
-    info.nuts
-        .nut05
-        .methods
-        .retain(|m| m.method == hashrate || m.method == epoch_method);
-    info.nuts.nut15.methods.clear();
+    split_mint_and_melt_methods(&mut info);
     builder = builder.with_mint_info(info.clone());
 
     if rails.is_empty() {
@@ -2238,6 +2225,30 @@ pub(crate) fn tih_keyset_ids(mint: &cdk::mint::Mint) -> Vec<String> {
     ids
 }
 
+/// The melt methods a Hashu mint takes: redemption as `hashrate`,
+/// conversion between epochs as `epoch`, and claims on an expired epoch's
+/// pool pay as `expired` (#228). Everything else is a payment rail.
+fn is_melt_method(m: &PaymentMethod) -> bool {
+    matches!(m, PaymentMethod::Custom(name)
+        if name == HASHRATE || name == EPOCH || name == hashu_mint::expired_pot::METHOD)
+}
+
+/// cdk advertises every processor for both minting and melting, and quotes
+/// only what it advertises (anything else is "Unit unsupported"). A Hashu
+/// mint sells TiH over its payment rails and lets it out only by melting,
+/// so keep NUT-04 to the rails and NUT-05 to the melt methods.
+fn split_mint_and_melt_methods(info: &mut cdk::nuts::MintInfo) {
+    info.nuts
+        .nut04
+        .methods
+        .retain(|m| !is_melt_method(&m.method));
+    info.nuts
+        .nut05
+        .methods
+        .retain(|m| is_melt_method(&m.method));
+    info.nuts.nut15.methods.clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2283,6 +2294,55 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!(c[1].method, "nostr");
         assert_eq!(c[1].info, npub);
+    }
+
+    #[test]
+    fn melts_are_advertised_only_under_nut05() {
+        use cdk::nuts::{nut04, nut05, MintInfo};
+        let m = |name: &str| PaymentMethod::Custom(name.into());
+        let names = ["hashrate", "epoch", "expired", "usdt", "bolt11"];
+        let mut info = MintInfo::default();
+        info.nuts.nut04.methods = names
+            .iter()
+            .map(|n| nut04::MintMethodSettings {
+                method: m(n),
+                unit: tih_unit(),
+                method_name: None,
+                min_amount: None,
+                max_amount: None,
+                options: None,
+            })
+            .collect();
+        info.nuts.nut05.methods = names
+            .iter()
+            .map(|n| nut05::MeltMethodSettings {
+                method: m(n),
+                unit: tih_unit(),
+                method_name: None,
+                min_amount: None,
+                max_amount: None,
+                options: None,
+            })
+            .collect();
+        split_mint_and_melt_methods(&mut info);
+        let mints: Vec<_> = info
+            .nuts
+            .nut04
+            .methods
+            .iter()
+            .map(|x| x.method.to_string())
+            .collect();
+        let melts: Vec<_> = info
+            .nuts
+            .nut05
+            .methods
+            .iter()
+            .map(|x| x.method.to_string())
+            .collect();
+        assert_eq!(mints, ["usdt", "bolt11"]);
+        // `expired` must be a melt, or cdk refuses every claim quote with
+        // "Unit unsupported".
+        assert_eq!(melts, ["hashrate", "epoch", "expired"]);
     }
 
     #[test]
