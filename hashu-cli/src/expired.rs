@@ -37,6 +37,13 @@
 //!   holds exactly what its own work earned. The pot is settled
 //!   [`SETTLE_AFTER`] after its last redemption finished, so late quotes
 //!   land in it first.
+//! - **Covered.** A pot settles only once the ehash the pool paid for it,
+//!   counted as work at the pool's share scale, covers the TiH owed (to
+//!   within one ehash). Work the pool didn't pay for (the new key's entry
+//!   fee, rejected shares) is mined again into the same key in top-up
+//!   tranches, at most [`hashu_mint::expired_pot::MAX_TOPUP_SHARE`] of
+//!   what is owed. A pool that gives no share scale settles on the work
+//!   sent. Pots settled before this check are reopened once and checked.
 //!
 //! Only the operator's mine does this; supplier mines keep 1:1 conversion.
 
@@ -52,7 +59,7 @@ use cdk::Mint;
 use hashu_core::redemption::{Redemption, RedemptionLedger};
 use hashu_mint::capacity::now_ms;
 use hashu_mint::epoch::Epochs;
-use hashu_mint::expired_pot::{Claim, Pot, Pots};
+use hashu_mint::expired_pot::{coverage, Claim, Coverage, Pot, Pots};
 use hashu_mint::hashpool;
 use hashu_proxy::router::Router;
 use serde_json::{json, Value};
@@ -587,37 +594,18 @@ impl ExpiredPool {
         let mut delivered: u128 = 0;
         // The pool mint the work goes to now (the first running tranche's).
         let mut serving: Option<String> = None;
+        // Pots settled before their pay was checked against what they owe
+        // get checked (and topped up) in their turn.
+        let reopened = self.pots.reopen_unchecked();
+        if !reopened.is_empty() {
+            tracing::info!(epochs = ?reopened, "checking settled expired epochs against what the pool paid");
+        }
         let active = self.pots.take_turn();
         if let Some(id) = &active {
             let pot = self.pots.get(id).expect("the active pot exists");
             let to_open = pot.owed_tih.saturating_sub(pot.opened_tih);
             if to_open > 0 {
-                let rid = hashu_mint::melt::redemption_id_for(&format!(
-                    "expired-epoch:{id}:{}",
-                    pot.tranches.len()
-                ));
-                let mut fallbacks = Vec::new();
-                for b in &self.config.backups {
-                    fallbacks.push(hashu_core::redemption::PoolTarget {
-                        pool_url: b.stratum_url.clone(),
-                        worker_name: self.user_at(&b.mint_url).map_err(anyhow::Error::msg)?,
-                        worker_password: None,
-                    });
-                }
-                for (m, _) in self.pools() {
-                    self.pots.add_mined_mint(&m);
-                }
-                let r = Redemption::new(
-                    rid,
-                    to_open,
-                    self.config.stratum_url.clone(),
-                    self.user.clone(),
-                )
-                .with_fallbacks(fallbacks);
-                match ledger.open(r) {
-                    Ok(()) | Err(hashu_core::redemption::LedgerError::Duplicate(_)) => {}
-                    Err(e) => bail!("open expired-epoch redemption: {e}"),
-                }
+                let rid = self.open_tranche(ledger, id, &pot, to_open)?;
                 self.pots
                     .add_tranche(id, &rid.to_string(), to_open)
                     .map_err(anyhow::Error::msg)?;
@@ -680,11 +668,96 @@ impl ExpiredPool {
         let due = pot
             .mined_ms
             .is_some_and(|t| now.saturating_sub(t) >= self.settle_after.as_millis() as u64);
-        if collected.is_ok() && due && pot.opened_tih >= pot.owed_tih {
-            self.pots.settle(&id).map_err(anyhow::Error::msg)?;
-            tracing::info!(epoch = pot.epoch, held = ?self.pots.get(&id).map(|p| p.held()), "expired epoch mined and collected: claims open");
+        if !(collected.is_ok() && due && pot.opened_tih >= pot.owed_tih) {
+            return Ok(());
         }
+        // Mined and collected: settle once the pool's pay covers what is
+        // owed. Work it didn't pay for (a new key's entry fee, rejected
+        // shares) is mined again first, into the same key.
+        let earned = match self.earned_tih(&pot).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(epoch = pot.epoch, error = %e, "designated pool: reading its share scale failed; settling waits");
+                return Ok(());
+            }
+        };
+        match coverage(pot.owed_tih, pot.topup_tih, earned) {
+            Coverage::TopUp(short) => {
+                let rid = self.open_tranche(ledger, &id, &pot, short)?;
+                self.pots
+                    .add_topup(&id, &rid.to_string(), short)
+                    .map_err(anyhow::Error::msg)?;
+                tracing::info!(epoch = pot.epoch, redemption = %rid, short_tih = short, earned_tih = ?earned.map(|e| e.0), owed_tih = pot.owed_tih, "the pool paid less than the epoch's owed work: mining the shortfall too");
+                return Ok(());
+            }
+            Coverage::GiveUp(short) => {
+                tracing::warn!(epoch = pot.epoch, short_tih = short, topup_tih = pot.topup_tih, "the pool still pays less than the epoch's owed work after top-ups; settling short");
+            }
+            Coverage::Unknown => {
+                tracing::warn!(epoch = pot.epoch, "the pool's pay can't be counted as work (no ehash, or no share scale); settling on the work sent");
+            }
+            Coverage::Covered => {}
+        }
+        self.pots.settle(&id).map_err(anyhow::Error::msg)?;
+        tracing::info!(epoch = pot.epoch, held = ?self.pots.get(&id).map(|p| p.held()), "expired epoch mined and collected: claims open");
         Ok(())
+    }
+
+    /// Open the mine's own redemption mining `tih` of pot `id`'s work into
+    /// the pool (main first, backups as its fallbacks).
+    fn open_tranche(
+        &self,
+        ledger: &RedemptionLedger,
+        id: &str,
+        pot: &Pot,
+        tih: u64,
+    ) -> anyhow::Result<hashu_core::redemption::RedemptionId> {
+        let rid = hashu_mint::melt::redemption_id_for(&format!(
+            "expired-epoch:{id}:{}",
+            pot.tranches.len()
+        ));
+        let mut fallbacks = Vec::new();
+        for b in &self.config.backups {
+            fallbacks.push(hashu_core::redemption::PoolTarget {
+                pool_url: b.stratum_url.clone(),
+                worker_name: self.user_at(&b.mint_url).map_err(anyhow::Error::msg)?,
+                worker_password: None,
+            });
+        }
+        for (m, _) in self.pools() {
+            self.pots.add_mined_mint(&m);
+        }
+        let r = Redemption::new(rid, tih, self.config.stratum_url.clone(), self.user.clone())
+            .with_fallbacks(fallbacks);
+        match ledger.open(r) {
+            Ok(()) | Err(hashu_core::redemption::LedgerError::Duplicate(_)) => {}
+            Err(e) => bail!("open expired-epoch redemption: {e}"),
+        }
+        Ok(rid)
+    }
+
+    /// The TiH `pot`'s pay stands for at each pool's share scale, and the
+    /// TiH in its largest ehash. `None` when it pays nothing yet or a unit
+    /// has no share scale at its pool.
+    async fn earned_tih(&self, pot: &Pot) -> Result<Option<(u64, u64)>, String> {
+        let mut scales: std::collections::BTreeMap<String, Vec<hashpool::Epoch>> =
+            std::collections::BTreeMap::new();
+        let (mut sum, mut per) = (0u64, 0u64);
+        for (unit, n) in &pot.earned {
+            let mint = self.unit_mint(pot, unit);
+            if !scales.contains_key(&mint) {
+                let epochs = self.client_at(&mint).epochs().await?;
+                scales.insert(mint.clone(), epochs);
+            }
+            let rate = scales[&mint]
+                .iter()
+                .find(|e| e.unit == *unit)
+                .and_then(|e| hashpool::tih_per_ehash(e.share_scale));
+            let Some(rate) = rate else { return Ok(None) };
+            sum = sum.saturating_add(rate.saturating_mul(*n));
+            per = per.max(rate);
+        }
+        Ok((per > 0).then_some((sum, per)))
     }
 
     /// The pool mint a tranche's hashrate goes to now: the pool at index
@@ -816,6 +889,8 @@ fn pot_json(p: &Pot) -> Value {
         "owed_tih": p.owed_tih,
         "claimed_tih": p.claimed_tih,
         "mining_tih": p.opened_tih,
+        "topup_tih": p.topup_tih,
+        "earned": p.earned,
         "mined": p.mined_ms.is_some(),
         "settled": p.settled,
         "ehash": p.held(),
