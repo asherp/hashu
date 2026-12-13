@@ -477,6 +477,19 @@ fn all_rails_start_without_their_backends() {
         );
     }
     assert!(op.contains("\"mint\""), "{op}");
+    // Claims on an expired epoch's pool pay are melts. cdk quotes a melt
+    // only if NUT-05 lists it, else "Unit unsupported" (11013), which is
+    // what every claim on the live mine got before this was fixed.
+    let info_json: serde_json::Value = serde_json::from_str(&info).unwrap();
+    let listed = |nut: &str| {
+        info_json["nuts"][nut]["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["method"] == "expired")
+    };
+    assert!(listed("5"), "no expired melt: {info}");
+    assert!(!listed("4"), "expired listed as a way to mint: {info}");
     let xp = get(&format!("http://{control}/api/expired-pool")).expect("expired pool");
     let xp: serde_json::Value = serde_json::from_str(&xp).unwrap();
     assert_eq!(xp["available"], true, "{xp}");
