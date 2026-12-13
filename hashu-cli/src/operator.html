@@ -37,6 +37,7 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 .pill { border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .pill.on { background: var(--good-bg); color: var(--good); }
 .pill.off { background: var(--bad-bg); color: var(--bad); }
+.pill.warn { background: var(--brand-fill); color: var(--brand); }
 .pill.rail { border: 1px solid var(--line); color: var(--ink-2); font-weight: 500; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 /* A label and its options: wrap as one unit, label always on the left. */
@@ -590,6 +591,24 @@ td.num, th.num { text-align: right; }
       </div>
       <p class="note" id="xp-warn"></p>
       <p class="note" id="xp-note"></p>
+    </section>
+
+    <section class="card" aria-labelledby="h-rsv" id="rsv-card" hidden>
+      <div class="card-head">
+        <h2 id="h-rsv">Ehash reserve</h2>
+        <span class="pill off" id="rsv-pill">off</span>
+      </div>
+      <p class="note">Keeps the mine solvent in hashes: everything it owes is covered by its planned supply plus ehash it holds for holders.</p>
+      <dl class="kv" id="rsv"></dl>
+      <div class="scroll" id="rsv-hold-wrap" hidden><table>
+        <thead><tr><th>Pool day</th><th>Ehash</th><th>Counts as</th></tr></thead>
+        <tbody id="rsv-hold"></tbody>
+      </table></div>
+      <div class="row">
+        <button class="act primary" id="btn-rsv-on" type="button">Turn on</button>
+        <button class="act" id="btn-rsv-off" type="button" hidden>Turn off</button>
+      </div>
+      <p class="note" id="rsv-note"></p>
     </section>
 
     <section class="card" aria-labelledby="h-eff" id="eff-card">
@@ -1989,6 +2008,59 @@ $('btn-xp-on').addEventListener('click', (ev) => {
 $('btn-xp-off').addEventListener('click', (ev) => xpPost({ on: false }, ev.target))
 pollXp()
 setInterval(pollXp, 60000)
+
+// ---- ehash reserve (#257) ---------------------------------------------
+// Owed vs the operator's planned supply (a forecast) plus the reserve's
+// ehash. Only figures the mine counted are shown; nothing before it has.
+const rsvState = { data: null, busy: false }
+const fmtHours = (h) => h >= 48 ? `${Math.round(h / 24)}-day` : `${Math.round(h)}-hour`
+const rsvStage = { paid: 'paid out', waiting: 'not paid out yet', mining: 'still mining' }
+function renderRsv () {
+  const d = rsvState.data
+  $('rsv-card').hidden = !d || !d.available
+  if (!d || !d.available) return
+  $('rsv-pill').textContent = !d.on ? 'off' : d.selling_held ? 'holding sales' : 'on'
+  $('rsv-pill').className = `pill ${!d.on ? 'off' : d.selling_held ? 'warn' : 'on'}`
+  $('btn-rsv-on').hidden = d.on
+  $('btn-rsv-off').hidden = !d.on
+  $('btn-rsv-on').disabled = !d.pool_on
+  if (!d.ready) {
+    $('rsv').innerHTML = kv([['Coverage', 'Not counted yet']])
+    $('rsv-hold-wrap').hidden = true
+  } else {
+    const t = (x) => `${fmtTih(x, 0)} TiH`
+    const rsv = d.reserve_full_tih > d.reserve_tih
+      ? `${t(d.reserve_tih)}<br><span class="note">of ${t(d.reserve_full_tih)} of work: unpaid days count ${Math.round(d.unpaid_weight * 100)}%</span>`
+      : t(d.reserve_tih)
+    $('rsv').innerHTML = kv([
+      ['Owed', t(d.owed_tih) + (d.queued_expired_tih ? `<br><span class="note">${t(d.queued_expired_tih)} of it expired epochs waiting to be mined</span>` : '')],
+      ['Planned supply', `${t(d.planned_supply_tih)}<br><span class="note">Your plan over the ${fmtHours(d.horizon_hours)} horizon: a forecast, not measured</span>`],
+      ['Short of plan', t(d.shortfall_tih)],
+      ['Reserve', rsv],
+      ['Gap', d.gap_tih > 0 ? `<strong>${t(d.gap_tih)}</strong>${d.on ? '<br><span class="note">Sales are held and the gap is mined into the reserve</span>' : ''}` : 'None: solvent'],
+      d.mined_tih ? ['Mined into it', t(d.mined_tih)] : null,
+      Object.keys(d.seeded || {}).length ? ['Seeded pots', Object.entries(d.seeded).map(([e, x]) => `Epoch ${e}: ${t(x)}`).join('<br>')] : null,
+    ].filter(Boolean))
+    const rows = (d.holdings || []).map((h) => `<tr><td><span class="mono" style="word-break:break-all">${esc(h.unit)}</span><br><span class="note">${esc(xpHost(h.mint))} · ${esc(rsvStage[h.stage] || 'stage unknown')}</span></td><td>${h.ehash.toLocaleString()}</td><td>${h.tih_per_ehash == null ? '—' : t(h.ehash * h.tih_per_ehash * (h.stage === 'paid' ? 1 : d.unpaid_weight))}</td></tr>`)
+    $('rsv-hold-wrap').hidden = !rows.length
+    $('rsv-hold').innerHTML = rows.join('')
+  }
+  $('rsv-note').innerHTML = (d.pool_on ? '' : '<strong>Turn on Expired epochs first:</strong> the reserve is mined into that pool and only ehash held at it and its backups counts. ') +
+    'While there is a gap nothing new sells (stock and swaps read 0) and spare hashrate mines the gap into the pool. The reserve is the holders\': it moves into each epoch\'s pot when the epoch ends, and is never converted for you. Swaps at a reserve pool go into it too.'
+}
+async function pollRsv () {
+  try { rsvState.data = await api('api/reserve'); renderRsv() } catch (e) { /* the next poll retries */ }
+}
+async function rsvPost (on, btn) {
+  if (rsvState.busy) return
+  if (on && !confirm('Turn on the ehash reserve? While the mine owes more than its planned supply and reserve cover, it stops selling and mines the difference into the expired-epoch pool first.')) return
+  rsvState.busy = true; btn.disabled = true
+  try { rsvState.data = await postJson('api/reserve', { on }); alertMsg('') } catch (e) { alertMsg(e.message) } finally { rsvState.busy = false; btn.disabled = false; renderRsv() }
+}
+$('btn-rsv-on').addEventListener('click', (ev) => rsvPost(true, ev.target))
+$('btn-rsv-off').addEventListener('click', (ev) => rsvPost(false, ev.target))
+pollRsv()
+setInterval(pollRsv, 60000)
 
 // ---- rig efficiency (operator-stated J/TH per worker) -----------------
 const effState = { data: null, busy: false, dirty: false }

@@ -1610,6 +1610,16 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     let (code, v) = api.post("/api/expired-pool", json!({ "on": true })).await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
     assert!(v["error"].as_str().unwrap().contains("epochs on"), "{v}");
+    // The ehash reserve needs epochs on too.
+    let (code, v) = api.get("/api/reserve").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        (v["available"].as_bool(), v["on"].as_bool()),
+        (Some(false), Some(false))
+    );
+    let (code, v) = api.post("/api/reserve", json!({ "on": true })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("epochs on"), "{v}");
     let pots = Arc::new(hashu_mint::expired_pot::Pots::open(None).unwrap());
     hashu_cli::expired::init(&[7u8; 64], pots.clone());
     // No pool configured: nothing to start, nothing to turn off.
@@ -1698,11 +1708,59 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["expired_pool"]["on"], false);
 
+    // The reserve is mined at the expired-epoch pool: refused while off.
+    let (code, v) = api.post("/api/reserve", json!({ "on": true })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("pool for expired epochs"),
+        "{v}"
+    );
+
     // Back on: sealing starts again from the epoch running then.
     let (code, v) = api.post("/api/expired-pool", json!({ "on": true })).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert_eq!(v["since_epoch"], Value::Null);
     assert_eq!(v["worker"], "rig1");
+
+    // The ehash reserve: on and saved, coverage counted from the plan.
+    for body in [json!({ "on": "yes" }), json!({})] {
+        let (code, v) = api.post("/api/reserve", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+    }
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/reserve")
+            .header("content-type", "application/json")
+            .body("{"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, v) = api.post("/api/reserve", json!({ "on": true })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["on"].as_bool(), v["pool_on"].as_bool()),
+        (Some(true), Some(true))
+    );
+    assert_eq!(v["ready"], true, "{v}");
+    assert_eq!(v["pools"][0], pool);
+    assert_eq!(v["holdings"], json!([]));
+    assert_eq!(v["unpaid_weight"], 0.5);
+    assert!(v["planned_supply_tih"].as_f64().is_some());
+    assert_eq!(v["rule"], "owed_tih <= planned_supply_tih + reserve_tih");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["ehash_reserve"], true);
+    assert!(api.controls.ehash_reserve());
+    let (code, v) = api.post("/api/reserve", json!({ "on": false })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["on"].as_bool(), v["selling_held"].as_bool()),
+        (Some(false), Some(false))
+    );
+    assert_eq!(hashu_cli::reserve::wanted_tih(), None);
+    let (code, _) = api.post("/api/reserve", json!({ "on": true })).await;
+    assert_eq!(code, StatusCode::OK);
 
     // Backups: each checked, listed in order, kept when left out.
     pots.open_epoch("ks9", 9, 0); // owing nothing: other tests share the pots
@@ -1808,6 +1866,9 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
         backups: Vec::new(),
     }));
     again.persist_to(path.clone()).unwrap();
+    assert!(again.ehash_reserve());
+    let (code, _) = api.post("/api/reserve", json!({ "on": false })).await;
+    assert_eq!(code, StatusCode::OK);
     let (set, source) = again.expired_pool().unwrap();
     assert_eq!(
         (set.on, set.mint.as_str(), source),

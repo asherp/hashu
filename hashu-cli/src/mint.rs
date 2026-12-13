@@ -1851,6 +1851,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             ledger.clone(),
             router.clone(),
         ));
+        // The ehash reserve (#257): counted every minute, on or off, so
+        // coverage is always published; it holds sales only when on.
+        let reserve_on: crate::reserve::OnFn = {
+            let controls = controls.clone();
+            Arc::new(move || controls.ehash_reserve())
+        };
+        tokio::spawn(crate::reserve::run(e.clone(), capacity.clone(), reserve_on));
     }
     let mut app = cdk_axum::create_mint_router(mint.clone(), router_methods)
         .await
@@ -1881,6 +1888,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .map(crate::planner::public_router)
                     .unwrap_or_default(),
             )
+            .merge(crate::reserve::public_router({
+                let controls = controls.clone();
+                Arc::new(move || controls.ehash_reserve())
+            }))
             .layer(axum::middleware::from_fn_with_state(
                 crate::epochs::Guard {
                     epochs: e.clone(),

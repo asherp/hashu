@@ -340,6 +340,12 @@ pub fn pots() -> Option<Arc<Pots>> {
     RUNTIME.get().map(|r| r.pots.clone())
 }
 
+/// The pots holding the ehash reserve (#257): the designated pool's, or
+/// with none set the mine's.
+pub fn reserve_pots() -> Option<Arc<Pots>> {
+    operator().map(|p| p.pots.clone()).or_else(pots)
+}
+
 /// Set the designated pool at startup: `config` as saved (or from the
 /// environment), sealing new epochs when `on`. Off with sealed epochs still
 /// owed, the pool stays set up for them, sealing nothing new.
@@ -659,6 +665,7 @@ impl ExpiredPool {
                 None => {
                     self.pots.open_epoch(&id, epoch, unspent);
                     tracing::info!(epoch, keyset = %id, unspent_tih = unspent, "epoch ended: sealed, mining its unspent TiH into the designated pool");
+                    self.seed_from_reserve(&id).await;
                 }
                 Some(p) => {
                     // What left holders' hands other than by a claim was
@@ -711,7 +718,10 @@ impl ExpiredPool {
         let active = self.pots.take_turn();
         if let Some(id) = &active {
             let pot = self.pots.get(id).expect("the active pot exists");
-            let to_open = pot.owed_tih.saturating_sub(pot.opened_tih);
+            let to_open = pot
+                .owed_tih
+                .saturating_sub(pot.opened_tih)
+                .saturating_sub(pot.seeded_tih);
             if to_open > 0 {
                 let rid = self.open_tranche(ledger, id, &pot, to_open)?;
                 self.pots
@@ -745,6 +755,51 @@ impl ExpiredPool {
             self.pots.set_mined(id, mined).map_err(anyhow::Error::msg)?;
         }
 
+        // The ehash reserve (#257): with no expired epoch to mine, the gap
+        // is mined into the reserve. An epoch's turn, or no gap, stops it.
+        let reserve = self.pots.reserve();
+        let want = if active.is_none() {
+            crate::reserve::wanted_tih()
+        } else {
+            None
+        };
+        let mut reserve_running = Vec::new();
+        let mut reserve_delivered: u128 = 0;
+        let mut reserve_serving = None;
+        for t in &reserve.tranches {
+            let Ok(rid) = t.parse() else { continue };
+            let Some(r) = ledger.get(&rid) else { continue };
+            reserve_delivered += r.accumulated_hashes;
+            if r.is_finished() {
+                continue;
+            }
+            if want.is_none() {
+                if let Err(e) = ledger.settle(&rid) {
+                    tracing::warn!(redemption = %rid, error = %e, "stopping the reserve's redemption failed");
+                }
+                continue;
+            }
+            if reserve_serving.is_none() {
+                reserve_serving = self.serving_mint(&r, ledger.serving_pool(&rid));
+            }
+            reserve_running.push(rid);
+        }
+        if let (Some(tih), true) = (want, reserve_running.is_empty()) {
+            let rid = self.open_redemption(
+                ledger,
+                &format!("ehash-reserve:{}", reserve.tranches.len()),
+                tih,
+            )?;
+            self.pots.add_reserve_tranche(&rid.to_string(), tih);
+            tracing::info!(redemption = %rid, tih, user = %self.user, "mining the reserve's gap into the designated pool");
+            reserve_running.push(rid);
+        }
+        if active.is_none() && !reserve_running.is_empty() {
+            running = reserve_running;
+            delivered = reserve_delivered;
+            serving = reserve_serving;
+        }
+
         // Hold each pool's proven rate: cap at a multiple of what held at
         // the pool the work goes to now. A switch to another pool starts
         // its rate afresh.
@@ -768,9 +823,16 @@ impl ExpiredPool {
         let Some(id) = active else {
             self.pots.note_progress(None, now);
             *self.last_delivered.lock().unwrap() = None;
+            // What the pool pays while no epoch mines is the reserve's,
+            // once it has mined.
+            if !self.pots.reserve().tranches.is_empty() {
+                if let Err(e) = self.collect(None).await {
+                    tracing::warn!(error = %e, "designated pool: collecting the reserve's ehash failed");
+                }
+            }
             return Ok(());
         };
-        let collected = self.collect(&id).await;
+        let collected = self.collect(Some(&id)).await;
         if let Err(e) = &collected {
             tracing::warn!(error = %e, "designated pool: collecting ehash failed");
         } else if let Some(pot) = self.pots.get(&id) {
@@ -810,7 +872,7 @@ impl ExpiredPool {
         let due = pot
             .mined_ms
             .is_some_and(|t| now.saturating_sub(t) >= self.settle_after.as_millis() as u64);
-        if !(collected.is_ok() && due && pot.opened_tih >= pot.owed_tih) {
+        if !(collected.is_ok() && due && pot.opened_tih + pot.seeded_tih >= pot.owed_tih) {
             return Ok(());
         }
         // Mined and collected: settle once the pool's pay covers what is
@@ -859,10 +921,22 @@ impl ExpiredPool {
         pot: &Pot,
         tih: u64,
     ) -> anyhow::Result<hashu_core::redemption::RedemptionId> {
-        let rid = hashu_mint::melt::redemption_id_for(&format!(
-            "expired-epoch:{id}:{}",
-            pot.tranches.len()
-        ));
+        self.open_redemption(
+            ledger,
+            &format!("expired-epoch:{id}:{}", pot.tranches.len()),
+            tih,
+        )
+    }
+
+    /// Open the mine's own redemption `label` mining `tih` into the pool
+    /// (main first, backups as its fallbacks).
+    fn open_redemption(
+        &self,
+        ledger: &RedemptionLedger,
+        label: &str,
+        tih: u64,
+    ) -> anyhow::Result<hashu_core::redemption::RedemptionId> {
+        let rid = hashu_mint::melt::redemption_id_for(label);
         let mut fallbacks = Vec::new();
         for b in &self.config.backups {
             fallbacks.push(hashu_core::redemption::PoolTarget {
@@ -878,7 +952,7 @@ impl ExpiredPool {
             .with_fallbacks(fallbacks);
         match ledger.open(r) {
             Ok(()) | Err(hashu_core::redemption::LedgerError::Duplicate(_)) => {}
-            Err(e) => bail!("open expired-epoch redemption: {e}"),
+            Err(e) => bail!("open the mine's own redemption into the pool: {e}"),
         }
         Ok(rid)
     }
@@ -944,12 +1018,13 @@ impl ExpiredPool {
     }
 
     /// Mint every share quote the mine's keys have at every pool mint it
-    /// mined into, and file them under `target`, the pot being mined: one
-    /// key per pool, but each epoch's ehash moves into its own pot as it is
-    /// collected. Ehash earned while no pot is mining waits at the pool. A
-    /// configured pool that doesn't answer fails the pass (the pot waits to
-    /// settle); a pool no longer configured only logs.
-    async fn collect(&self, target: &str) -> Result<u64, String> {
+    /// mined into, and file them under `target`, the pot being mined (or
+    /// with `None` the ehash reserve): one key per pool, but each epoch's
+    /// ehash moves into its own pot as it is collected. Ehash earned while
+    /// nothing is mining waits at the pool. A configured pool that doesn't
+    /// answer fails the pass (the pot waits to settle); a pool no longer
+    /// configured only logs.
+    async fn collect(&self, target: Option<&str>) -> Result<u64, String> {
         let configured: Vec<String> = self.pools().into_iter().map(|(m, _)| m).collect();
         let mut mints = configured.clone();
         for m in self.pots.mined_mints() {
@@ -969,7 +1044,7 @@ impl ExpiredPool {
             }
         }
         if got > 0 {
-            tracing::info!(ehash = got, keyset = %target, "collected ehash for an expired epoch");
+            tracing::info!(ehash = got, keyset = ?target, "collected ehash (no keyset: the reserve)");
         }
         if failed.is_empty() {
             Ok(got)
@@ -978,7 +1053,7 @@ impl ExpiredPool {
         }
     }
 
-    async fn collect_at(&self, mint: &str, target: &str) -> Result<u64, String> {
+    async fn collect_at(&self, mint: &str, target: Option<&str>) -> Result<u64, String> {
         let key = self.key_at(mint)?;
         let client = self.client_at(mint);
         let mint_pubkey = self.mint_pubkey(mint).await?;
@@ -987,10 +1062,36 @@ impl ExpiredPool {
         for q in quotes {
             let proofs = client.mint(&q, q.mintable(), &key).await?;
             got += hashpool::total(&proofs);
-            self.pots
-                .deposit_from(target, Some(mint), &q.unit, proofs)?;
+            match target {
+                Some(keyset) => self
+                    .pots
+                    .deposit_from(keyset, Some(mint), &q.unit, proofs)?,
+                None => self.pots.deposit_reserve(mint, &q.unit, proofs),
+            }
         }
         Ok(got)
+    }
+
+    /// Seed newly sealed `keyset`'s pot from the ehash reserve (#257): the
+    /// reserve's ehash, at each unit's share scale, covers the epoch's
+    /// owed work first, and only the rest is mined.
+    async fn seed_from_reserve(&self, keyset: &str) {
+        if self.pots.reserve().held().is_empty() {
+            return;
+        }
+        let holdings = crate::reserve::holdings(&self.pots, Some(&self.config.mint_url)).await;
+        let rates = crate::reserve::rates_of(&holdings);
+        match self.pots.seed(keyset, &rates) {
+            Ok(0) => {}
+            Ok(tih) => {
+                tracing::info!(
+                    keyset,
+                    seeded_tih = tih,
+                    "expired epoch's pot seeded from the ehash reserve"
+                )
+            }
+            Err(e) => tracing::warn!(keyset, error = %e, "seeding a pot from the reserve failed"),
+        }
     }
 
     /// The pool mint `unit`'s ehash in `pot` is held at.
@@ -1080,6 +1181,7 @@ fn pot_json(p: &Pot) -> Value {
         "rolls_forward": p.rolls_forward(),
         "released": p.released,
         "rolled_tih": p.rolled_tih,
+        "seeded_tih": p.seeded_tih,
         "tih_per": p.tih_per,
         "earned": p.earned,
         "mined": p.mined_ms.is_some(),

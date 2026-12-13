@@ -157,6 +157,9 @@ struct Inner {
     saved_ms: u64,
     /// With epochs on: the current epoch and the hours left in it.
     epoch: Option<(u64, f64)>,
+    /// The ehash reserve's gap (#257) while it holds sales: TiH owed that
+    /// neither the planned supply nor the reserve covers.
+    reserve_gap: Option<f64>,
 }
 
 /// Sales horizon with epochs on when the seller has set none: one epoch.
@@ -240,6 +243,9 @@ pub struct CapacitySnapshot {
     pub mrr_error: Option<String>,
     /// The mint's own connected rigs (see the module docs).
     pub live: LiveView,
+    /// Sales held by the ehash reserve (#257): the TiH gap it is mining
+    /// into the reserve first. Nothing sells while set.
+    pub reserve_gap_tih: Option<f64>,
 }
 
 /// Live hashrate × horizon, the part of capacity that is measured.
@@ -514,6 +520,12 @@ impl CapacityBook {
         self.inner.lock().unwrap().epoch
     }
 
+    /// Hold every sale while the ehash reserve has a gap (#257): `Some`
+    /// with the gap holds, `None` sells as usual.
+    pub fn set_reserve_hold(&self, gap_tih: Option<f64>) {
+        self.inner.lock().unwrap().reserve_gap = gap_tih.filter(|g| *g > 0.0);
+    }
+
     /// TiH already owed (from the mint's obligations).
     pub fn set_owed(&self, owed_tih: f64, now_ms: u64) {
         let mut g = self.inner.lock().unwrap();
@@ -589,19 +601,24 @@ impl CapacityBook {
             owed_tih: g.owed_tih,
             owed_updated_ms: g.owed_ms,
             headroom_tih,
-            available_tih: limit.then(|| {
-                let a = headroom_tih.max(0.0).floor() as u64;
-                if a < MIN_PURCHASE_TIH {
-                    0
-                } else {
-                    a
-                }
-            }),
+            available_tih: if g.reserve_gap.is_some() {
+                Some(0)
+            } else {
+                limit.then(|| {
+                    let a = headroom_tih.max(0.0).floor() as u64;
+                    if a < MIN_PURCHASE_TIH {
+                        0
+                    } else {
+                        a
+                    }
+                })
+            },
             below_min: limit && headroom_tih > 0.0 && headroom_tih < MIN_PURCHASE_TIH as f64,
             mrr_enabled: g.mrr_enabled,
             mrr_synced_ms: g.p.mrr_synced_ms,
             mrr_error: g.mrr_error.clone(),
             live,
+            reserve_gap_tih: g.reserve_gap,
         }
     }
 
@@ -704,6 +721,23 @@ mod tests {
             ths,
             end_ms,
         }
+    }
+
+    #[test]
+    fn a_reserve_gap_holds_every_sale() {
+        let b = CapacityBook::new();
+        b.set_limit(Some(false));
+        assert!(b.check(1_000_000, 0).is_ok());
+        b.set_reserve_hold(Some(500.0));
+        let s = b.snapshot(0);
+        assert_eq!(s.available_tih, Some(0));
+        assert_eq!(s.reserve_gap_tih, Some(500.0));
+        assert!(b.check(1, 0).is_err());
+        // No gap (or none above zero) sells again.
+        b.set_reserve_hold(Some(0.0));
+        assert!(b.check(1_000_000, 0).is_ok());
+        b.set_reserve_hold(None);
+        assert_eq!(b.snapshot(0).reserve_gap_tih, None);
     }
 
     #[test]

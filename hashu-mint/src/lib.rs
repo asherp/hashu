@@ -25,6 +25,7 @@ pub mod phoenixd;
 pub mod planner;
 pub mod pricing;
 pub mod reliability;
+pub mod reserve;
 pub mod stock;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]

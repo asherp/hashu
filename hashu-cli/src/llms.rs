@@ -156,6 +156,7 @@ mod tests {
         assert!(on.contains("\n\n## Epochs\n"));
         assert!(on.contains("[Epochs](https://example.org/v1/hashu/epochs)"));
         assert!(on.contains("[Hashrate plan](https://example.org/v1/hashu/plan)"));
+        assert!(on.contains("[Ehash reserve](https://example.org/v1/hashu/reserve)"));
         assert!(!on.contains("{{"));
     }
 

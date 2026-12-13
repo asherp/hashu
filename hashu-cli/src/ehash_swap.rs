@@ -74,6 +74,11 @@ pub struct SwapRecord {
     /// False until the TiH are minted.
     #[serde(default)]
     pub issued: bool,
+    /// The ehash went into the ehash reserve (#257): taken at a reserve
+    /// pool while the reserve is on, it backs the TiH issued for it and
+    /// is the holders', not the operator's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserve: bool,
 }
 
 /// A swap sent to the pool whose answer hasn't come back yet.
@@ -469,6 +474,30 @@ impl EhashInbox {
         })
     }
 
+    /// Move swap `id`'s ehash (`proofs`, at `mint` in `unit`) out of the
+    /// operator's holdings into the ehash reserve kept in `pots`. The
+    /// reserve gets it first: should the second write fail, the same
+    /// proofs are in both, never in neither.
+    pub fn to_reserve(
+        &self,
+        id: &str,
+        mint: &str,
+        unit: &str,
+        proofs: &Proofs,
+        pots: &hashu_mint::expired_pot::Pots,
+    ) -> Result<(), String> {
+        pots.deposit_reserve(mint, unit, proofs.clone());
+        let secrets: Vec<_> = proofs.iter().map(|p| p.secret.clone()).collect();
+        self.change(|f| {
+            if let Some(held) = f.held.get_mut(mint).and_then(|u| u.get_mut(unit)) {
+                held.retain(|p| !secrets.contains(&p.secret));
+            }
+            if let Some(r) = f.swaps.iter_mut().find(|r| r.id == id) {
+                r.reserve = true;
+            }
+        })
+    }
+
     fn begin(&self, p: PendingSwap) -> Result<(), String> {
         self.change(|f| {
             f.pending.insert(p.record.id.clone(), p);
@@ -536,6 +565,22 @@ impl EhashInbox {
         }
         landed
     }
+}
+
+/// The pots holding the ehash reserve, when it is on and `pool` is one of
+/// its pools (the expired-epoch pool and its backups).
+fn reserve_pots(
+    s: &CheckoutState,
+    pool: &str,
+) -> Option<std::sync::Arc<hashu_mint::expired_pot::Pots>> {
+    if !s.controls.ehash_reserve() {
+        return None;
+    }
+    let p = crate::expired::operator()?;
+    p.pools()
+        .iter()
+        .any(|(m, _)| m == pool)
+        .then(|| p.pots.clone())
 }
 
 /// Check that `mint_url` is an ehash pool: it publishes its epochs at
@@ -757,6 +802,7 @@ async fn run_swap(
         tih,
         quote: quote_id.clone(),
         issued: false,
+        reserve: false,
     };
     let id = record.id.clone();
     inbox
@@ -778,10 +824,23 @@ async fn run_swap(
             )));
         }
     };
+    let kept = proofs.clone();
     let record = inbox.landed(&id, proofs).map_err(|e| {
         tracing::error!(swap = %id, error = %e, "ehash swapped but not saved");
         err(StatusCode::INTERNAL_SERVER_ERROR, e)
     })?;
+    // Taken at a reserve pool while the reserve is on, it backs the TiH
+    // issued for it (#257).
+    if let Some(pots) = reserve_pots(s, pool) {
+        match inbox.to_reserve(&id, pool, &unit, &kept, &pots) {
+            Ok(()) => {
+                tracing::info!(swap = %id, pool, %unit, ehash, "swapped ehash went into the reserve")
+            }
+            Err(e) => {
+                tracing::error!(swap = %id, error = %e, "swapped ehash went into the reserve but is still listed as the operator's")
+            }
+        }
+    }
     tracing::info!(swap = %id, pool, %unit, ehash, tih, "ehash taken for TiH");
     let issued =
         mint_marked_paid(s, &s.mint, &wallet, &method, &quote_id, tih, PAYMENT_PREFIX).await;
@@ -830,7 +889,44 @@ mod tests {
             tih: 1024,
             quote: "q".into(),
             issued: false,
+            reserve: false,
         }
+    }
+
+    fn proof(amount: u64) -> cdk::nuts::Proof {
+        use std::str::FromStr;
+        let c: cdk::nuts::PublicKey = cdk::nuts::SecretKey::generate().public_key();
+        cdk::nuts::Proof::new(
+            amount.into(),
+            cdk::nuts::Id::from_str("009a1f293253e41e").unwrap(),
+            cdk::secret::Secret::generate(),
+            c,
+        )
+    }
+
+    #[test]
+    fn swapped_ehash_moves_into_the_reserve() {
+        let inbox = EhashInbox::open(None).unwrap();
+        let pots = hashu_mint::expired_pot::Pots::open(None).unwrap();
+        inbox
+            .begin(PendingSwap {
+                record: rec("a", "https://p"),
+                plan: plan(),
+            })
+            .unwrap();
+        let mine = vec![proof(16), proof(16)];
+        let other = proof(4);
+        inbox.landed("a", mine.clone()).unwrap();
+        inbox.hold("https://p", "hash_ab_1", vec![other]).unwrap();
+        inbox
+            .to_reserve("a", "https://p", "hash_ab_1", &mine, &pots)
+            .unwrap();
+        // The operator keeps only what wasn't this swap's.
+        assert_eq!(inbox.held("https://p")["hash_ab_1"], 4);
+        assert!(inbox.swaps()[0].reserve);
+        let r = pots.reserve();
+        assert_eq!(r.held()["hash_ab_1"], 32);
+        assert_eq!(r.unit_mints["hash_ab_1"], "https://p");
     }
 
     fn plan() -> SplitPlan {
