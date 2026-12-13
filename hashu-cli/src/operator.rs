@@ -1256,10 +1256,70 @@ async fn set_rig_efficiency(State(s): State<Arc<OperatorState>>, body: Bytes) ->
 
 /// `GET /api/expired-pool`: the designated pool for expired epochs.
 async fn expired_pool(State(s): State<Arc<OperatorState>>) -> Response {
-    Json(expired_pool_json(&s)).into_response()
+    Json(expired_pool_json(&s).await).into_response()
 }
 
-fn expired_pool_json(s: &OperatorState) -> Value {
+/// The ehash a sealed epoch holds, as work: `ehash_tih` per unit, the TiH
+/// its ehash stands for at the pool's published share scale (`null` while
+/// the pool doesn't answer or the epoch has no fixed work per ehash), so the
+/// operator sees how much of the epoch's unredeemed TiH the ehash covers.
+async fn add_ehash_tih(sealed: &mut Value, main: Option<&str>) {
+    let Some(pots) = sealed.as_object_mut() else {
+        return;
+    };
+    let mint_of = |p: &Value, unit: &str| {
+        p["pools"][unit]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| main.map(str::to_string))
+    };
+    let mut mints: Vec<String> = Vec::new();
+    for p in pots.values() {
+        for unit in p["ehash"].as_object().into_iter().flat_map(|m| m.keys()) {
+            if let Some(m) = mint_of(p, unit) {
+                if !mints.contains(&m) {
+                    mints.push(m);
+                }
+            }
+        }
+    }
+    let mut scales: BTreeMap<String, Vec<hashu_mint::hashpool::Epoch>> = BTreeMap::new();
+    for m in mints {
+        let epochs = tokio::time::timeout(
+            EHASH_EPOCHS_TIMEOUT,
+            hashu_mint::hashpool::Client::new(&m).epochs(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        scales.insert(m, epochs);
+    }
+    for p in pots.values_mut() {
+        let mut tih = serde_json::Map::new();
+        for (unit, n) in p["ehash"].as_object().cloned().unwrap_or_default() {
+            let rate = mint_of(p, &unit)
+                .and_then(|m| scales.get(&m))
+                .and_then(|es| es.iter().find(|e| e.unit == unit))
+                .and_then(|e| hashu_mint::hashpool::tih_per_ehash(e.share_scale));
+            let v = match (rate, n.as_u64()) {
+                (Some(r), Some(n)) => json!(r.saturating_mul(n)),
+                _ => Value::Null,
+            };
+            tih.insert(unit, v);
+        }
+        p["ehash_tih"] = Value::Object(tih);
+    }
+}
+
+async fn expired_pool_json(s: &OperatorState) -> Value {
+    let mut v = expired_pool_state(s);
+    let main = v["running_mint"].as_str().map(str::to_string);
+    add_ehash_tih(&mut v["sealed"], main.as_deref()).await;
+    v
+}
+
+fn expired_pool_state(s: &OperatorState) -> Value {
     let set = s.controls.expired_pool();
     let pool = crate::expired::operator();
     let pots = crate::expired::pots();
@@ -1304,7 +1364,7 @@ async fn release_expired_epoch(State(s): State<Arc<OperatorState>>, body: Bytes)
     if let Err(e) = pool.release(epoch).await {
         return bad(e);
     }
-    Json(expired_pool_json(&s)).into_response()
+    Json(expired_pool_json(&s).await).into_response()
 }
 
 /// `POST /api/expired-pool` `{ "on": true, "mint", "stratum", "worker"? }`
@@ -1330,7 +1390,7 @@ async fn set_expired_pool(State(s): State<Arc<OperatorState>>, body: Bytes) -> R
     let prev = s.controls.expired_pool().map(|(p, _)| p);
     if !on {
         let Some(prev) = prev else {
-            return Json(expired_pool_json(&s)).into_response();
+            return Json(expired_pool_json(&s).await).into_response();
         };
         if let Err(e) = crate::expired::apply(None) {
             return bad(e);
@@ -1338,7 +1398,7 @@ async fn set_expired_pool(State(s): State<Arc<OperatorState>>, body: Bytes) -> R
         s.controls
             .set_expired_pool(crate::operator::ExpiredPoolSetting { on: false, ..prev });
         tracing::info!("operator turned the designated pool for expired epochs off");
-        return Json(expired_pool_json(&s)).into_response();
+        return Json(expired_pool_json(&s).await).into_response();
     }
     let field = |k: &str, old: Option<&String>| -> String {
         v[k].as_str()
@@ -1392,7 +1452,7 @@ async fn set_expired_pool(State(s): State<Arc<OperatorState>>, body: Bytes) -> R
     tracing::info!(mint = %cfg.mint_url, stratum = %cfg.stratum_url, worker = %cfg.worker, backups = cfg.backups.len(), "operator turned the designated pool for expired epochs on");
     s.controls
         .set_expired_pool(crate::operator::ExpiredPoolSetting::from_config(cfg, true));
-    Json(expired_pool_json(&s)).into_response()
+    Json(expired_pool_json(&s).await).into_response()
 }
 
 /// `GET /api/sat-mints`: the sat mints whose ecash the mine takes as
@@ -2591,6 +2651,54 @@ fn heat_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each sealed epoch's ehash is turned into the TiH it stands for at its
+    /// own pool's share scale; a flat epoch, an unknown unit or a pool that
+    /// doesn't answer gives null.
+    #[tokio::test]
+    async fn sealed_ehash_is_counted_as_work_at_each_pools_scale() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let main = MockServer::start().await;
+        let backup = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/ehash/epochs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"epochs": [
+                {"unit": "a1", "share_scale": 13},
+                {"unit": "a2", "share_scale": null},
+            ]})))
+            .mount(&main)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/ehash/epochs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"epochs": [
+                {"unit": "b1", "share_scale": 10},
+            ]})))
+            .mount(&backup)
+            .await;
+        let mut sealed = json!({
+            "k1": {"epoch": 1, "ehash": {"a1": 10, "a2": 3, "a9": 1, "b1": 5},
+                   "pools": {"b1": backup.uri()}},
+            "k2": {"epoch": 2, "ehash": {}},
+            "k3": {"epoch": 3, "ehash": {"c1": 2}, "pools": {"c1": "http://127.0.0.1:9"}},
+        });
+        add_ehash_tih(&mut sealed, Some(&main.uri())).await;
+        assert_eq!(
+            sealed["k1"]["ehash_tih"],
+            json!({"a1": 320, "a2": null, "a9": null, "b1": 20})
+        );
+        assert_eq!(sealed["k2"]["ehash_tih"], json!({}));
+        assert_eq!(sealed["k3"]["ehash_tih"], json!({"c1": null}));
+        // Nothing sealed, or no main pool: nothing to look up.
+        let mut none = json!({});
+        add_ehash_tih(&mut none, None).await;
+        assert_eq!(none, json!({}));
+        let mut orphan = json!({"k": {"ehash": {"a1": 1}}});
+        add_ehash_tih(&mut orphan, None).await;
+        assert_eq!(orphan["k"]["ehash_tih"], json!({"a1": null}));
+        let mut not_obj = json!(null);
+        add_ehash_tih(&mut not_obj, None).await;
+    }
 
     /// The dashboard is split into the operator app's tabs: every tab has a
     /// button and a panel, and every card sits in exactly one panel.

@@ -565,7 +565,7 @@ td.num, th.num { text-align: right; }
       <div class="alert" id="xp-stall" style="margin-bottom:10px"></div>
       <dl class="kv" id="xp"></dl>
       <div class="scroll" id="xp-pots-wrap" hidden><table>
-        <thead><tr><th>Epoch</th><th>Unredeemed</th><th>Claimed</th><th>Ehash held</th><th></th></tr></thead>
+        <thead><tr><th>Epoch</th><th>Unredeemed</th><th>Ehash held</th></tr></thead>
         <tbody id="xp-pots"></tbody>
       </table></div>
       <div class="row">
@@ -1839,7 +1839,7 @@ function renderXp () {
     d.user ? ['Username', `<span class="mono" style="word-break:break-all">${esc(d.user)}</span>`] : null,
   ].filter(Boolean))
   $('xp-pots-wrap').hidden = !sealed.length
-  $('xp-pots').innerHTML = xpPotRows(sealed, d.mint)
+  $('xp-pots').innerHTML = xpPotRows(sealed, d.running_mint || d.mint)
   if (!xpState.dirty && !$('xp-card').contains(document.activeElement)) {
     $('xp-mint').value = d.mint || ''
     $('xp-stratum').value = d.stratum || ''
@@ -1873,13 +1873,25 @@ async function xpPost (body, btn) {
 // pool), TiH holders have claimed, the ehash the mine holds for it by pool,
 // and where the epoch is (mining, collecting, claims open). Units not in `pools` are at the main pool's mint.
 const xpHost = (u) => { try { return new URL(u).host } catch (e) { return u || '—' } }
+// Ehash held, summed by pool mint, with the TiH it stands for there
+// (`ehash_tih`, from the pool's share scale; null when unknown).
 function xpEhashByPool (p, main) {
   const by = {}
   for (const [unit, n] of Object.entries(p.ehash || {})) {
     const m = (p.pools || {})[unit] || main
-    by[m] = (by[m] || 0) + n
+    const b = by[m] || (by[m] = { ehash: 0, tih: 0 })
+    b.ehash += n
+    const t = (p.ehash_tih || {})[unit]
+    b.tih = b.tih == null || t == null ? null : b.tih + t
   }
   return Object.entries(by)
+}
+// "96%" of the epoch's TiH not claimed yet; '' when nothing is left.
+function xpPct (tih, p) {
+  const left = p.owed_tih - p.claimed_tih
+  if (tih == null || !(left > 0)) return ''
+  const pct = (100 * tih) / left
+  return `${pct >= 10 ? Math.round(pct) : pct.toFixed(1)}%`
 }
 // Mining sealed epochs has made no progress for an hour: holders can't
 // claim or convert, so the operator must find another ehash pool. Shown on
@@ -1914,11 +1926,19 @@ function xpStatus (p) {
 function xpPotRows (sealed, main) {
   return [...sealed].sort((a, b) => b.epoch - a.epoch).map((p) => {
     const held = xpEhashByPool(p, main)
-    const ehash = held.length
-      ? held.map(([m, n]) => `${n.toLocaleString()} ehash <span class="note" style="word-break:break-all">at ${esc(xpHost(m))}</span>`).join('<br>')
-      : '—'
+    const line = ([m, b]) => {
+      const pct = xpPct(b.tih, p)
+      const work = b.tih == null ? '' : ` ≈ ${fmtTih(b.tih, 0)} TiH`
+      return `${b.ehash.toLocaleString()} ehash${work}<br><span class="note">${pct ? `${pct} of unclaimed · ` : ''}${esc(xpHost(m))}</span>`
+    }
+    let ehash = held.length ? held.map(line).join('<br>') : '—'
+    if (held.length > 1 && held.every(([, b]) => b.tih != null)) {
+      const tih = held.reduce((a, [, b]) => a + b.tih, 0)
+      const pct = xpPct(tih, p)
+      ehash += `<br>In all ≈ ${fmtTih(tih, 0)} TiH${pct ? `<br><span class="note">${pct} of unclaimed</span>` : ''}`
+    }
     const release = p.settled ? '' : `<button class="act" type="button" data-xp-release="${p.epoch}" data-xp-owed="${p.owed_tih}">Release</button>`
-    return `<tr><td>${p.epoch}<br><span class="note">${esc(xpStatus(p))}</span></td><td>${fmtTih(p.owed_tih, 0)} TiH</td><td>${fmtTih(p.claimed_tih, 0)} TiH</td><td>${ehash}</td><td>${release}</td></tr>`
+    return `<tr><td>${p.epoch}<br><span class="note">${esc(xpStatus(p))}</span>${release ? `<br>${release}` : ''}</td><td>${fmtTih(p.owed_tih, 0)} TiH<br><span class="note">${fmtTih(p.claimed_tih, 0)} TiH claimed</span></td><td>${ehash}</td></tr>`
   }).join('')
 }
 // The last resort for an epoch no ehash pool will mine: release it to 1:1.
