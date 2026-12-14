@@ -387,3 +387,116 @@ async fn refused_authorize_fails_over_to_the_backup_pool() {
     assert!(m.line().await.unwrap().contains("true"));
     assert_eq!(ledger.get(&id).unwrap().delivered_tih(), 1);
 }
+
+/// A pool that accepts the authorize (with a job) and rejects every
+/// submit with `error`.
+async fn rejecting_pool(name: &'static str, seen: Seen, error: Value) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = l.accept().await.unwrap();
+            let (seen, error) = (seen.clone(), error.clone());
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut br = BufReader::new(r);
+                let mut line = String::new();
+                while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let v: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = v["id"].clone();
+                    let method = v["method"].as_str().unwrap_or_default().to_string();
+                    let out = match method.as_str() {
+                        "mining.subscribe" => vec![
+                            serde_json::json!({"id": id, "result": [[], "abcdef01", 4], "error": null}),
+                        ],
+                        "mining.authorize" => {
+                            let _ = seen.send((
+                                name,
+                                method.clone(),
+                                v["params"][0].as_str().unwrap().into(),
+                            ));
+                            vec![
+                                serde_json::json!({"id": id, "result": true, "error": null}),
+                                serde_json::json!({"id": null, "method": "mining.set_difficulty", "params": [256.0]}),
+                                serde_json::json!({"id": null, "method": "mining.notify", "params": [
+                                    "job1", HASH32_HEX, "aabbccdd", "11223344", [], "20000000", "1d00ffff", "60000000", true
+                                ]}),
+                            ]
+                        }
+                        "mining.submit" => {
+                            vec![serde_json::json!({"id": id, "result": null, "error": error})]
+                        }
+                        _ => vec![],
+                    };
+                    for o in out {
+                        w.write_all(format!("{o}\n").as_bytes()).await.unwrap();
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Twelve rejects from the redeemer's pool: returns whether the miner
+/// was moved off it (to the backup).
+async fn twelve_rejects_move_the_miner(error: Value) -> bool {
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let default_pool = fake_pool("default", 1.0, tx.clone()).await;
+    let primary = rejecting_pool("primary", tx.clone(), error).await;
+    let backup_pool = fake_pool("backup", 256.0, tx).await;
+    let ledger = Arc::new(RedemptionLedger::new());
+    let id = RedemptionId::from_bytes([5; 16]);
+    ledger
+        .open(
+            Redemption::new(
+                id,
+                4,
+                format!("stratum+tcp://{primary}"),
+                "alice.rig".into(),
+            )
+            .with_fallbacks(vec![backup(&backup_pool, "alice.backup")]),
+        )
+        .unwrap();
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            .with_private_pools(true)
+            .with_switch_mode(SwitchMode::Reconnect),
+    );
+    let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
+    let proxy = spawn_proxy(router, Some(credit)).await;
+
+    let mut m = Miner::connect(&proxy).await;
+    assert_eq!(
+        seen.recv().await.unwrap(),
+        seen_auth("primary", "alice.rig")
+    );
+    for i in 0..12u32 {
+        m.submit(10 + i).await;
+        if m.line().await.is_none() {
+            break; // dropped for the backup
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let moved = ledger.serving_pool(&id) == Some(1) || {
+        // Reconnect mode: the miner was dropped; it would land on the backup.
+        drop(m);
+        let _m = Miner::connect(&proxy).await;
+        seen.recv().await.unwrap() == seen_auth("backup", "alice.backup")
+    };
+    assert_eq!(ledger.get(&id).unwrap().delivered_tih(), 0);
+    moved
+}
+
+#[tokio::test]
+async fn duplicate_rejects_do_not_fail_the_pool_over() {
+    // A rig re-sending shares the pool already took (BG02 after a
+    // reconnect) is not the pool refusing work.
+    assert!(!twelve_rejects_move_the_miner(serde_json::json!([22, "duplicate share", null])).await);
+}
+
+#[tokio::test]
+async fn other_rejects_fail_the_pool_over() {
+    assert!(twelve_rejects_move_the_miner(serde_json::json!([21, "Stale share", null])).await);
+}

@@ -492,8 +492,14 @@ impl Leg {
                 reason,
             } => {
                 let (bound, _pool) = self.submits.remove(&id).unwrap_or_default();
-                self.reject_streak = self.reject_streak.saturating_add(1);
-                self.last_reject.clone_from(&reason);
+                // A duplicate is work the pool already credited (rigs
+                // such as the BG02 re-send shares they missed the answer
+                // to after a reconnect): no sign the pool refuses work, so
+                // it neither counts toward nor breaks the streak.
+                if !is_duplicate_reject(reason.as_deref()) {
+                    self.reject_streak = self.reject_streak.saturating_add(1);
+                    self.last_reject.clone_from(&reason);
+                }
                 if let (Some(credit), Some(rid)) = (&ctx.credit, bound) {
                     // Kept for the redeemer's wallet; never credited.
                     let header = match (job, extranonce1) {
@@ -817,6 +823,14 @@ async fn relay(
     );
 
     Ok(())
+}
+
+/// A pool's "duplicate share" answer (stratum error 22, or its text).
+fn is_duplicate_reject(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| {
+        let r = r.trim();
+        r == "[22]" || r.to_ascii_lowercase().contains("duplicate")
+    })
 }
 
 /// Why a pool that rejected [`REJECT_LIMIT`] shares in a row was dropped,
@@ -1444,6 +1458,17 @@ fn response_id(line: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicates_are_told_apart() {
+        use super::is_duplicate_reject as dup;
+        assert!(dup(Some("duplicate share")));
+        assert!(dup(Some("Duplicate share")));
+        assert!(dup(Some(" [22] ")));
+        assert!(!dup(Some("Stale share")));
+        assert!(!dup(Some("[21]")));
+        assert!(!dup(None));
+    }
+
     #[test]
     fn reject_streak_reason_quotes_the_pool() {
         assert_eq!(
