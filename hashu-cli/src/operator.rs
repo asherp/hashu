@@ -102,11 +102,11 @@
 //!   `HASHU_EXPIRED_POOL_*`. Its `stalled` (`{ since_ms, why }`, `why`
 //!   `mint` or `work`) is the alert that mining sealed epochs has made no
 //!   progress for an hour: the operator needs another ehash pool.
-//!   `POST /api/expired-pool/release` `{ "epoch": n }` is the last resort
-//!   when none will mine it: sealed epoch `n` stops being mined, holders
-//!   claim the ehash it already earned at full value, and what that
-//!   doesn't cover converts 1:1 into the current epoch on demand. Refused
-//!   once the epoch is mined and claimable.
+//!   `POST /api/expired-pool/release` `{ "epoch": n }` opens claims on
+//!   sealed epoch `n` early: holders claim the ehash it already earned at
+//!   full value, and the rest keeps being mined for it. Nothing converts
+//!   1:1. Refused once the epoch is mined and claimable, or while it holds
+//!   no ehash.
 //!
 //! - `GET /api/reserve`: the ehash reserve (see [`crate::reserve`]): the
 //!   rule `owed <= planned supply + reserve` counted afresh (owed, the
@@ -1572,8 +1572,8 @@ async fn set_rig_sessions_setting(State(s): State<Arc<OperatorState>>, body: Byt
 }
 
 /// `POST /api/expired-pool/release` `{ "epoch": n }`: release sealed epoch
-/// `n` (its ehash claimed first, the rest 1:1), the operator's last resort when no ehash pool
-/// will mine it (see [`crate::expired::ExpiredPool::release`]).
+/// `n`: claims open now on its ehash at full value, the rest is still mined
+/// (see [`crate::expired::ExpiredPool::release`]).
 async fn release_expired_epoch(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     let v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,

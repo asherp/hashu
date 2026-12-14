@@ -9,10 +9,10 @@
 //!
 //! - **Sealed.** Once the epoch ends, its keyset no longer swaps, converts
 //!   1:1 or redeems as hashrate ([`sealed_refusal`]): its unspent TiH are
-//!   the pool work now. The exception: when there is no ehash to pay
-//!   them from (a short pot's ehash used up, or the pool failed, making no
-//!   progress for [`POOL_FAILED_AFTER`]), its vouchers convert 1:1 into
-//!   the current epoch. While an epoch is mined normally, holders wait.
+//!   the pool work now, and its pot's ehash is all they pay. They never
+//!   roll forward 1:1: ehash is priced when it is mined, while a 1:1 roll
+//!   let a holder wait and pick whichever of the two was worth more.
+//!   Holders wait while an epoch is mined.
 //!   Epochs that ended before the pool was configured keep the 1:1
 //!   conversion they were sold with, and so do epochs that end while the
 //!   operator has the pool turned off. Turning it off never unseals an
@@ -44,9 +44,10 @@
 //!   counted as work at the pool's share scale, covers the TiH owed (to
 //!   within one ehash). Work the pool didn't pay for (the new key's entry
 //!   fee, rejected shares) is mined again into the same key in top-up
-//!   tranches, at most [`hashu_mint::expired_pot::MAX_TOPUP_SHARE`] of
-//!   what is owed. A pool that gives no share scale settles on the work
-//!   sent. Pots settled before this check are reopened once and checked.
+//!   tranches, as many as it takes. A pool that gives no share scale
+//!   settles on the work sent. Pots settled before this check are reopened
+//!   once and checked. A released pot (claims opened early, at full value)
+//!   is mined the same way until its ehash covers what is unclaimed.
 //!
 //! Only the operator's mine does this; supplier mines keep 1:1 conversion.
 
@@ -83,9 +84,9 @@ pub const SETTLE_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// How long mining sealed epochs into the pool may make no progress (no
 /// work delivered, no ehash collected) before the operator is alerted.
-/// Holders keep waiting: replacing a failed pool is the operator's job,
-/// and releasing an epoch to 1:1 ([`ExpiredPool::release`]) their last
-/// resort.
+/// Holders keep waiting: replacing a failed pool is the operator's job;
+/// releasing an epoch ([`ExpiredPool::release`]) only opens claims early
+/// on the ehash it already holds.
 pub const POOL_STALLED_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// Why a pass made no progress: the pool's mint doesn't answer.
@@ -419,12 +420,6 @@ pub fn sealed_unclaimed_tih() -> u64 {
     operator().map(|p| p.pots.unclaimed_tih()).unwrap_or(0)
 }
 
-/// Whether the vouchers from `ids` include sealed ones and none of those
-/// has ehash to claim now: they convert 1:1 into the current epoch.
-pub fn rolling_forward<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
-    operator().is_some_and(|p| p.pots.all_rolling(ids))
-}
-
 /// Why spending vouchers from `ids` is refused, if one is sealed.
 pub fn sealed_refusal<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<(u64, String)> {
     let p = operator()?;
@@ -474,13 +469,11 @@ impl ExpiredPool {
             .stalled(now_ms(), self.stall_after.as_millis() as u64)
     }
 
-    /// Release sealed epoch `epoch`: the operator's last resort when no
-    /// ehash pool can mine it. Its mining stops on the next pass
-    /// ([`Self::tick`] settles its open tranches) and it settles short:
-    /// holders claim the ehash it already earned at full value, valued at
-    /// each unit's share scale (read now, or as last read when its pool's
-    /// mint is down), and what that doesn't cover converts 1:1 into the
-    /// current epoch on demand.
+    /// Release sealed epoch `epoch`: open claims now, before its pay covers
+    /// what is owed. Holders claim the ehash it already earned at full
+    /// value, valued at each unit's share scale (read now, or as last read
+    /// when its pool's mint is down); the rest keeps being mined for it
+    /// in its turn. Nothing converts 1:1.
     pub async fn release(&self, epoch: u64) -> Result<(), String> {
         let pot = self
             .pots
@@ -501,7 +494,7 @@ impl ExpiredPool {
             .into_keys()
             .filter(|u| !pot.tih_per.contains_key(u))
             .collect();
-        tracing::warn!(epoch, keyset = %id, claimable_tih = pot.claimable_tih(), ?unvalued, "operator released an expired epoch: its ehash is claimed first, the rest converts 1:1");
+        tracing::warn!(epoch, keyset = %id, claimable_tih = pot.claimable_tih(), ?unvalued, "operator released an expired epoch: claims open on its ehash at full value, the rest is still mined");
         Ok(())
     }
 
@@ -524,18 +517,7 @@ impl ExpiredPool {
 
     /// Why spending vouchers from `ids` is refused, if one is sealed.
     pub fn refusal<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Option<(u64, String)> {
-        let (id, epoch) = ids
-            .into_iter()
-            .find_map(|id| self.sealed_epoch(id).map(|e| (id, e)))?;
-        if self.pots.get(id).is_some_and(|p| p.rolls_forward()) {
-            return Some((
-                epoch,
-                format!(
-                    "epoch {epoch} has ended and there is no ehash to pay it from: \
-                     convert its vouchers 1:1 into the current epoch (method epoch)."
-                ),
-            ));
-        }
+        let epoch = ids.into_iter().find_map(|id| self.sealed_epoch(id))?;
         Some((
             epoch,
             format!(
@@ -668,8 +650,8 @@ impl ExpiredPool {
                     self.seed_from_reserve(&id).await;
                 }
                 Some(p) => {
-                    // What left holders' hands other than by a claim was
-                    // converted forward 1:1.
+                    // What left holders' hands other than by a claim (a
+                    // 1:1 roll forward, before those were removed).
                     let rolled = self
                         .pots
                         .count_rolled(&id, unspent)
@@ -678,7 +660,7 @@ impl ExpiredPool {
                         tracing::info!(
                             epoch,
                             rolled_tih = rolled,
-                            "expired vouchers rolled forward 1:1 (no ehash to claim for them)"
+                            "sealed vouchers spent other than by a claim"
                         );
                     }
                     self.pots
@@ -695,20 +677,6 @@ impl ExpiredPool {
         let mut delivered: u128 = 0;
         // The pool mint the work goes to now (the first running tranche's).
         let mut serving: Option<String> = None;
-        // Released epochs aren't mined any more: stop their tranches.
-        for (_, pot) in self.pots.all() {
-            if !pot.released {
-                continue;
-            }
-            for t in &pot.tranches {
-                let Ok(rid) = t.parse() else { continue };
-                if ledger.get(&rid).is_some_and(|r| !r.is_finished()) {
-                    if let Err(e) = ledger.settle(&rid) {
-                        tracing::warn!(redemption = %rid, error = %e, "stopping a released epoch's tranche failed");
-                    }
-                }
-            }
-        }
         // Pots settled before their pay was checked against what they owe
         // get checked (and topped up) in their turn.
         let reopened = self.pots.reopen_unchecked();
@@ -885,21 +853,28 @@ impl ExpiredPool {
                 return Ok(());
             }
         };
-        let earned = rates.as_ref().and_then(|r| earned_value(&pot, r));
-        match coverage(pot.owed_tih, pot.topup_tih, earned) {
+        // A full-value pot (released early) owes what is unclaimed, paid
+        // from the ehash it holds now; any other owes its whole work.
+        let (owed, earned) = if pot.full_value() {
+            if let Some(r) = &rates {
+                self.pots.add_rates(&id, r).map_err(anyhow::Error::msg)?;
+            }
+            let pot = self.pots.get(&id).expect("the active pot exists");
+            let least = pot.tih_per.values().copied().min().unwrap_or(1).max(1);
+            (pot.unclaimed_tih(), Some((pot.claimable_tih(), least)))
+        } else {
+            (
+                pot.owed_tih,
+                rates.as_ref().and_then(|r| earned_value(&pot, r)),
+            )
+        };
+        match coverage(owed, earned) {
             Coverage::TopUp(short) => {
                 let rid = self.open_tranche(ledger, &id, &pot, short)?;
                 self.pots
                     .add_topup(&id, &rid.to_string(), short)
                     .map_err(anyhow::Error::msg)?;
-                tracing::info!(epoch = pot.epoch, redemption = %rid, short_tih = short, earned_tih = ?earned.map(|e| e.0), owed_tih = pot.owed_tih, "the pool paid less than the epoch's owed work: mining the shortfall too");
-                return Ok(());
-            }
-            Coverage::GiveUp(short) => {
-                tracing::warn!(epoch = pot.epoch, short_tih = short, topup_tih = pot.topup_tih, "the pool still pays less than the epoch's owed work after top-ups; settling short: claims get full value until the ehash runs out, then the rest converts 1:1");
-                self.pots
-                    .settle_short(&id, rates.unwrap_or_default())
-                    .map_err(anyhow::Error::msg)?;
+                tracing::info!(epoch = pot.epoch, redemption = %rid, short_tih = short, earned_tih = ?earned.map(|e| e.0), owed_tih = owed, "the pool paid less than the epoch's owed work: mining the shortfall too");
                 return Ok(());
             }
             Coverage::Unknown => {
@@ -1177,8 +1152,7 @@ fn pot_json(p: &Pot) -> Value {
         "topup_tih": p.topup_tih,
         "short": p.short,
         "claimable_tih": p.claimable_tih(),
-        "rolling": p.rolling(),
-        "rolls_forward": p.rolls_forward(),
+        "mining_more": p.wants_more(),
         "released": p.released,
         "rolled_tih": p.rolled_tih,
         "seeded_tih": p.seeded_tih,

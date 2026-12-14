@@ -668,28 +668,15 @@ async fn claim_inputs_ok(mint: &Mint, v: &Value) -> Result<(), String> {
         ));
     }
     let total: u64 = inputs.iter().filter_map(|p| p["amount"].as_u64()).sum();
-    // A short pot pays full value until its ehash runs out: a claim that
-    // takes the last of it may spend more, and the rest comes back 1:1 as
-    // change in the current epoch (NUT-08 blank outputs).
-    let pot = pool.pots.get(&keyset);
-    let takes_the_rest = pot
-        .as_ref()
-        .is_some_and(|p| p.full_value() && req.amount_tih == p.claimable_tih());
-    if total != req.amount_tih && !(takes_the_rest && total > req.amount_tih) {
+    // No change: change would be a 1:1 roll into the current epoch, and
+    // sealed vouchers pay ehash only.
+    if total != req.amount_tih {
         return Err(format!(
             "the inputs add up to {total} TiH; the claim is for {} TiH (no change is given)",
             req.amount_tih
         ));
     }
-    let outputs = v["outputs"].as_array().is_some_and(|o| !o.is_empty());
-    if total > req.amount_tih && !outputs {
-        return Err(format!(
-            "the last {} TiH of ehash leaves {} TiH to come back as change: send blank outputs (NUT-08)",
-            req.amount_tih,
-            total - req.amount_tih
-        ));
-    }
-    if total == req.amount_tih && outputs {
+    if v["outputs"].as_array().is_some_and(|o| !o.is_empty()) {
         return Err("a claim gives no change: send no outputs".into());
     }
     Ok(())
@@ -698,9 +685,6 @@ async fn claim_inputs_ok(mint: &Mint, v: &Value) -> Result<(), String> {
 /// Melt path that claims a sealed epoch's share of the designated pool's
 /// pay (#228): the one way to spend a sealed epoch's vouchers.
 pub const CLAIM_PATH: &str = "/v1/melt/expired";
-
-/// Where a conversion between epochs is paid.
-pub const CONVERT_PATH: &str = "/v1/melt/epoch";
 
 /// Why inputs from keysets `ids` can't be spent yet, if any of them is
 /// dated to an epoch that hasn't started: the earliest such epoch and the
@@ -949,11 +933,8 @@ pub async fn guard(
                             .into_response(),
                     );
                 }
-            } else if !(parts.uri.path() == CONVERT_PATH
-                && crate::expired::rolling_forward(ids.iter().copied()))
-            {
-                // A short pot whose ehash ran out rolls its vouchers forward
-                // 1:1: only a conversion spends them then.
+            } else {
+                // Sealed vouchers pay ehash only: they never convert 1:1.
                 if let Some((epoch, detail)) = crate::expired::sealed_refusal(ids.iter().copied()) {
                     tracing::debug!(epoch, path = %parts.uri.path(), "refused sealed-epoch inputs");
                     return with_cors(

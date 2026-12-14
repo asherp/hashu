@@ -1979,10 +1979,12 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     assert_eq!(v["sealed"]["ks9"]["epoch"], 9);
     assert_eq!(v["stalled"], Value::Null);
 
-    // The last resort: release epoch 9 to 1:1 conversion.
+    // Release: claims open early on the ehash epoch 9 holds; nothing
+    // converts 1:1. With no ehash yet there is nothing to release.
     for (body, why) in [
         (json!({ "epoch": "nine" }), "expected"),
         (json!({ "epoch": 99 }), "isn't sealed"),
+        (json!({ "epoch": 9 }), "no ehash"),
     ] {
         let (code, v) = api.post("/api/expired-pool/release", body).await;
         assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
@@ -1995,12 +1997,21 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     )
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
+    let ehash: cdk::nuts::Proofs = serde_json::from_value(json!([{
+        "amount": 1,
+        "id": "009a1f293253e41e",
+        "secret": "operator-api-release",
+        "C": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    }]))
+    .unwrap();
+    pots.deposit("ks9", "hash_release_test", ehash).unwrap();
+    pots.note_rates(&[("hash_release_test".to_string(), 32)].into());
     let (code, v) = api
         .post("/api/expired-pool/release", json!({ "epoch": 9 }))
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert_eq!(v["sealed"]["ks9"]["released"], true);
-    assert_eq!(v["sealed"]["ks9"]["rolls_forward"], true);
+    assert_eq!(v["sealed"]["ks9"]["mining_more"], false, "owes nothing");
 
     // A restart reads the saved choice over the environment's, and keeps
     // the pool for the sealed epoch while off.

@@ -130,6 +130,15 @@ impl Pool {
         }
     }
 
+    /// Put `day` in place of day 7's listing (`None`: still being mined,
+    /// nothing paid); answers the listing it had.
+    fn day7_as(&self, day: Option<Value>) -> Value {
+        let mut epochs = self.epochs.lock().unwrap();
+        let d = epochs.iter_mut().find(|e| e["unit"] == DAY7).unwrap();
+        let open = json!({"unit": DAY7, "number": 7, "share_scale": 13});
+        std::mem::replace(d, day.unwrap_or(open))
+    }
+
     fn day7(&self, key: &str) -> u64 {
         let epochs = self.epochs.lock().unwrap();
         let day = epochs.iter().find(|e| e["unit"] == DAY7).unwrap();
@@ -726,15 +735,31 @@ async fn held_ehash_converts_to_msat_or_is_withdrawn() {
     let wallets = hashu_cli::sat_mints::SatInbox::in_memory(&[2u8; 64])
         .await
         .unwrap();
+    // Only a day still being mined swaps: the mine takes it while open
+    // (the pool settles the day later in this test).
     let take = |amount: u64| {
         let url = m.url.clone();
         let body = json!({ "mint": pool_url, "proofs": pool.pay(DAY7, amount) });
+        let pool = pool.clone();
         async move {
+            let was = pool.day7_as(None);
             let (code, v) = swap(&url, body).await;
+            pool.day7_as(Some(was));
             assert_eq!(code, 200, "{v}");
         }
     };
     let msat_held = || wallets.balance_in(&pool_url, CurrencyUnit::Msat);
+    // An ended day is refused: its pay is fixed, so 1:1 by work would be
+    // a free option on hashprice. Nothing is spent.
+    let open = pool.day7_as(Some(
+        json!({"unit": DAY7, "number": 7, "share_scale": 13, "settled_at": 1}),
+    ));
+    let ended = pool.pay(DAY7, 64);
+    let (code, v) = swap(&m.url, json!({ "mint": pool_url, "proofs": ended })).await;
+    assert_eq!(code, 400, "{v}");
+    assert!(error(&v).contains("has ended"), "{v}");
+    assert!(!pool.is_spent(&ended));
+    pool.day7_as(Some(open));
     take(64).await;
 
     // Nothing held of that day; the day not paid out yet.
