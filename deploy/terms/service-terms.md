@@ -96,6 +96,8 @@ A supplier is a miner who sells their own hashrate through a supplier mint we ho
 - Keep your rig secret (pw=) private. Anyone with it can mine as you.
 - If you stop selling, follow section 9: give notice, stop new sales, keep your rigs serving redemptions through the notice period, and mine out what is still owed.
 
+**Rig records.** For each rig that mines through our proxy, we record when it connected and disconnected and the IP address it connected from, along with its on-chain payment addresses and its work. We keep these as an audit trail for disputes and operations. Connection records are deleted 90 days after a session ends, unless we tell you of a different period, and per-rig telemetry after 30 days. They are not public. We may share them with you, with a buyer in a dispute with you, or when the law requires it.
+
 We may delist a supplier, or stop routing to their rigs, if they abuse the service or leave buyers undelivered. Except in an emergency (such as stolen hashrate or a legal order), we will delist only as section 9 describes, so holders get notice and their work is mined out. Miners who mine through the proxy without registering are sent to their own home pool, and their hashrate is never sold.
 
 ## 6. Vouchers are bearer items: custody
@@ -120,7 +122,7 @@ Blind signatures mean the mint cannot tell which purchase paid for a voucher, or
 | Hourly reliability record | For each mint and each hour: the 16 best shares and any blocks found, total work, redemption counts, uptime, and hashrate. Signed, posted to public Nostr relays, and timestamped in Bitcoin with OpenTimestamps. It names no redeemer, pool, or worker. | Anyone, permanently; it cannot be deleted once published |
 | Messages to the Hashu mint | Nostr direct messages you send the mint, decrypted, with your Nostr public key. Messages to a supplier mint go to the supplier, not us. | Us |
 | Waitlist and supplier sign-up | What you type: contact (email or Nostr), mint name, hashrate, horizon, payout preferences, a note; for suppliers, also price, Lightning address, Nostr key, and a hash of the rig secret. No IP address is stored. | Us; a supplier's name, price, and live hashrate are public |
-| Rig sessions, server logs, and rig telemetry | For each rig: when it connected and disconnected, and the IP address it connected from, kept 90 days after the session ends (unless we tell you of a different period) as an audit trail for disputes and operations. Also on-chain payment addresses and per-rig work. Telemetry is deleted after 30 days. Logs are rotated at 50 MB per service and deleted whenever that service is redeployed, which in practice keeps them days to a few weeks. | Us |
+| Server logs | Lines written by our services while they run. Logs are rotated at 50 MB per service and deleted whenever that service is redeployed, which in practice keeps them days to a few weeks. Records about miners' rigs are covered in section 5. | Us |
 
 Pools you redeem to see our proxy's IP address, not yours, and the worker name in section 4. Payment providers (our Lightning node's channel partner, blockchains, RPC providers) see what their role requires. We may share records when the law requires it, or with a buyer and supplier in a dispute (section 5). This section is our privacy notice.
 

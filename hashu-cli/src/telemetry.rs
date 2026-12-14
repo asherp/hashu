@@ -47,7 +47,7 @@ const FULL_RES_MS: u64 = 3_600_000;
 pub const KEEP_DAYS: u64 = 30;
 /// Days ended rig sessions (with their IP addresses) are kept unless the
 /// operator sets another period (`POST /api/rig-sessions`). The service
-/// terms (deploy/terms/service-terms.md, section 7) state this default.
+/// terms (deploy/terms/service-terms.md, section 5) state this default.
 pub const DEFAULT_SESSION_KEEP_DAYS: u64 = 90;
 /// Periods the operator may choose, in days.
 pub const SESSION_KEEP_DAYS_RANGE: std::ops::RangeInclusive<u64> = 1..=3650;
