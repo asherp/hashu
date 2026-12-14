@@ -106,7 +106,7 @@ Where you keep vouchers is up to you. The hashu.me wallet, or any other Cashu wa
 
 ## 7. Privacy and the records we keep
 
-Blind signatures mean the mint cannot tell which purchase paid for a voucher, or who holds one. A redemption is different: it names a pool account, and we keep a permanent record of the work sent to it. We have no user accounts, do not sell data, and do not use analytics or ad trackers. Today the records below are kept indefinitely, except where the table says otherwise.
+Blind signatures mean the mint cannot tell which purchase paid for a voucher, or who holds one. A redemption is different: it names a pool account, and we keep a permanent record of the work sent to it. We have no user accounts, do not sell data, and do not use analytics or ad trackers. We do not log the IP addresses of buyers or redeemers: the sites, checkout, and mint keep no log of visits. Today the records below are kept indefinitely, except where the table says otherwise.
 
 | Record | What it holds | Who can see it |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ Blind signatures mean the mint cannot tell which purchase paid for a voucher, or
 | Hourly reliability record | For each mint and each hour: the 16 best shares and any blocks found, total work, redemption counts, uptime, and hashrate. Signed, posted to public Nostr relays, and timestamped in Bitcoin with OpenTimestamps. It names no redeemer, pool, or worker. | Anyone, permanently; it cannot be deleted once published |
 | Messages to the Hashu mint | Nostr direct messages you send the mint, decrypted, with your Nostr public key. Messages to a supplier mint go to the supplier, not us. | Us |
 | Waitlist and supplier sign-up | What you type: contact (email or Nostr), mint name, hashrate, horizon, payout preferences, a note; for suppliers, also price, Lightning address, Nostr key, and a hash of the rig secret. No IP address is stored. | Us; a supplier's name, price, and live hashrate are public |
-| Server logs and rig telemetry | IP addresses of miners connecting to the proxy, and when they connect; on-chain payment addresses; per-rig work and sessions. Telemetry is deleted after 30 days. Logs are rotated at 50 MB per service and deleted whenever that service is redeployed, which in practice keeps them days to a few weeks. The server that delivers the website and wallet keeps no log of visits. | Us |
+| Server logs and rig telemetry | IP addresses of miners connecting to the proxy, and when they connect; on-chain payment addresses; per-rig work and sessions. Telemetry is deleted after 30 days. Logs are rotated at 50 MB per service and deleted whenever that service is redeployed, which in practice keeps them days to a few weeks. | Us |
 
 Pools you redeem to see our proxy's IP address, not yours, and the worker name in section 4. Payment providers (our Lightning node's channel partner, blockchains, RPC providers) see what their role requires. We may share records when the law requires it, or with a buyer and supplier in a dispute (section 5). This section is our privacy notice.
 
