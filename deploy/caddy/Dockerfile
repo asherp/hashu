@@ -22,14 +22,17 @@ RUN node build.mjs /docs/redeem /out
 # hashu.me wallet (github.com/asherp/hashu.me, a fork of Cashu.me): a
 # static PWA served at $HASHU_APP_DOMAIN when that is set. HASHU_APP_REF is
 # a branch, tag or commit; the images workflow passes the wallet's current
-# main commit so a new wallet commit busts this layer's cache.
+# main commit so a new wallet commit busts this layer's cache. Depth 100
+# lets the wallet count the day's commits for its calendar version
+# (YYYY.MM.DD.N, hashu.me scripts/calver.cjs); with depth 1 it shows the
+# date alone.
 FROM node:22-bookworm AS wallet
 ARG HASHU_APP_REPO=https://github.com/asherp/hashu.me.git
 ARG HASHU_APP_REF=main
 WORKDIR /wallet
 RUN git init -q . \
  && git remote add origin "$HASHU_APP_REPO" \
- && git fetch -q --depth 1 origin "$HASHU_APP_REF" \
+ && git fetch -q --depth 100 origin "$HASHU_APP_REF" \
  && git checkout -q FETCH_HEAD
 RUN npm ci --no-audit --no-fund
 RUN npx quasar build -m pwa
