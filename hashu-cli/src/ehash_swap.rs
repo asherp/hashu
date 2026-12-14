@@ -8,6 +8,10 @@
 //! and gets TiH back: one more way in, like Lightning or USDT. Hashu still
 //! never pays sats out.
 //!
+//! - **Today's day only.** Ehash of a day the pool still mines
+//!   (`settled_at` unset) swaps; an ended day's doesn't. Its pay is fixed
+//!   by then, so taking it 1:1 by work would be a free option on hashprice
+//!   (swap only if it rose). Ended days go to sats at the pool instead.
 //! - **Rate: 1:1 by work, as the pool defines it at the time.** Each
 //!   pool publishes `share_scale` per epoch at `GET /v1/ehash/epochs`; one
 //!   ehash of an epoch with scale `s` is the work of a share at difficulty
@@ -716,6 +720,14 @@ async fn run_swap(
     let day = epoch
         .number
         .map_or_else(String::new, |n| format!(" (day {n})"));
+    // Only the day still being mined: its ehash is worth today's hashprice.
+    // An ended day's pay is fixed by then, so taking it 1:1 by work would
+    // let a holder wait and swap only when hashprice rose (a free option).
+    if epoch.stage() != "mining" {
+        return Err(bad(nothing_spent(format!(
+            "{unit}{day} has ended at {pool}: only today's ehash swaps for TiH. Convert it to sats at the pool, then buy TiH with them"
+        ))));
+    }
     let (Some(scale), Some(rate)) = (
         epoch.share_scale,
         hashpool::tih_per_ehash(epoch.share_scale),
