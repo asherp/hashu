@@ -341,6 +341,19 @@ struct MinerFacts {
 /// is harmless: each miner connection has its own pool session.
 pub const RESUME_METHOD: &str = "hashu.resume";
 
+/// Sent by a Stratum relay (`hashu-relay`) as the first line of every
+/// connection it makes for a miner:
+/// `{"id":null,"method":"hashu.peer","params":["<miner IP address>"]}`.
+/// The proxy records that address with the rig's session (the relay's
+/// own address is all the TCP connection shows), believing it only on a
+/// connection from a private network. Never forwarded to a pool.
+pub const PEER_METHOD: &str = "hashu.peer";
+
+/// The miner address a [`PEER_METHOD`] line gives.
+fn peer_param(params: Option<&Value>) -> Option<std::net::IpAddr> {
+    params?.as_array()?.first()?.as_str()?.trim().parse().ok()
+}
+
 /// When the miner first connected to the relay (Unix ms), the optional
 /// third param of a [`RESUME_METHOD`] line.
 fn resume_since(params: Option<&Value>) -> Option<u64> {
@@ -845,6 +858,12 @@ impl Conn {
         let params = v.as_ref().and_then(|v| v.get("params")).cloned();
         let m = &mut self.miner;
         match method {
+            Some(PEER_METHOD) => {
+                if let (Some(router), Some(ip)) = (&self.ctx.router, peer_param(params.as_ref())) {
+                    router.peer(self.ctx.conn, ip, true);
+                }
+                return Ok(()); // for this proxy only
+            }
             Some(RESUME_METHOD) => {
                 m.resume = resume_request(params.as_ref());
                 // The miner's own connection carries on: its session too.

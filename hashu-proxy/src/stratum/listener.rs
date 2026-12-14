@@ -103,6 +103,7 @@ pub async fn run_routed_on(
         let metrics = metrics.clone();
         let credit = credit.clone();
         let conn = ConnectionId::next();
+        router.peer(conn, peer.ip(), false);
         tokio::spawn(async move {
             tracing::info!(%peer, %conn, "miner connected");
             match proxy_routed_connection(sock, router, metrics, conn, credit).await {

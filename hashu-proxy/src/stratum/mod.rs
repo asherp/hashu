@@ -14,7 +14,7 @@ pub mod session;
 pub mod startdiff;
 
 pub use connection::{
-    proxy_connection, proxy_connection_with, proxy_routed_connection, RESUME_METHOD,
+    proxy_connection, proxy_connection_with, proxy_routed_connection, PEER_METHOD, RESUME_METHOD,
 };
 pub use listener::{
     run as run_listener, run_routed as run_routed_listener,

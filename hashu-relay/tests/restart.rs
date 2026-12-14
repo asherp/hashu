@@ -263,6 +263,8 @@ async fn miner_stays_connected_across_a_daemon_restart() {
     assert_eq!(before.len(), 1, "{before:?}");
     assert_eq!(before[0].rig, "alice.rig1");
     assert_eq!(before[0].end_ms, None);
+    // The miner's own address, which the relay passed on.
+    assert_eq!(before[0].ip.as_deref(), Some("127.0.0.1"));
 
     // Deploy: the daemon process goes away...
     let saved = daemon.stop();

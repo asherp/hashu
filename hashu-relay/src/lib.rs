@@ -47,6 +47,12 @@ use tokio::time::Instant;
 /// counting a restart as a disconnect. Must match `hashu_proxy::stratum::RESUME_METHOD`.
 pub const RESUME_METHOD: &str = "hashu.resume";
 
+/// First line of every connection the relay makes to the daemon:
+/// `{"id":null,"method":"hashu.peer","params":["<miner IP address>"]}`, so
+/// the daemon records where the miner really connected from (it only sees
+/// the relay). Must match `hashu_proxy::stratum::PEER_METHOD`.
+pub const PEER_METHOD: &str = "hashu.peer";
+
 /// Request ids the relay uses for a replayed handshake. Within 32 bits
 /// (some pools read ids as `u32`) and apart from the daemon's own
 /// (734_000_001..=734_000_004).
@@ -110,7 +116,7 @@ pub async fn serve(listener: TcpListener, cfg: Config) -> Result<()> {
         let cfg = cfg.clone();
         tokio::spawn(async move {
             tracing::info!(%peer, "miner connected");
-            match session(sock, &cfg).await {
+            match session(sock, peer, &cfg).await {
                 Ok(why) => tracing::info!(%peer, reason = %why, "miner connection closed"),
                 Err(e) => tracing::warn!(%peer, error = %e, "miner connection ended with error"),
             }
@@ -166,6 +172,8 @@ struct Facts {
     pending: HashMap<String, (Value, String)>,
     /// When the miner connected to the relay (Unix ms).
     connected_ms: u64,
+    /// The miner's address, passed on to the daemon ([`PEER_METHOD`]).
+    peer: Option<SocketAddr>,
 }
 
 impl Facts {
@@ -275,12 +283,13 @@ enum Lost {
 }
 
 /// One miner, for as long as it stays connected. Returns why it closed.
-async fn session(sock: TcpStream, cfg: &Config) -> Result<String> {
+async fn session(sock: TcpStream, peer: SocketAddr, cfg: &Config) -> Result<String> {
     sock.set_nodelay(true).ok();
     let (r, mut mw) = sock.into_split();
     let mut miner: MinerLines = BufReader::new(r).lines();
     let mut f = Facts {
         connected_ms: unix_ms(),
+        peer: Some(peer),
         ..Facts::default()
     };
 
@@ -299,6 +308,9 @@ async fn session(sock: TcpStream, cfg: &Config) -> Result<String> {
             Err(e) => return Ok(format!("daemon unreachable: {e}")),
         }
     };
+    if let Err(e) = send_peer(&mut daemon, &f).await {
+        return Ok(format!("daemon closed before the handshake: {e}"));
+    }
 
     let mut resumes: VecDeque<Instant> = VecDeque::new();
     loop {
@@ -498,10 +510,25 @@ async fn resume(
     Ok(Ok(r.daemon))
 }
 
+/// Tell the daemon where the miner connected from ([`PEER_METHOD`]).
+async fn send_peer(d: &mut Daemon, f: &Facts) -> std::io::Result<()> {
+    match f.peer {
+        Some(p) => {
+            d.send(
+                &json!({"id": null, "method": PEER_METHOD, "params": [p.ip().to_string()]})
+                    .to_string(),
+            )
+            .await
+        }
+        None => Ok(()),
+    }
+}
+
 /// One attempt: dial, send the miner's handshake under relay ids, and
 /// read until the subscribe and every authorize are answered.
 async fn replay(upstream: &str, f: &Facts) -> std::io::Result<Replayed> {
     let mut d = Daemon::dial(upstream).await?;
+    send_peer(&mut d, f).await?;
     if let Some((en1, en2)) = &f.extranonce {
         d.send(
             &json!({"id": null, "method": RESUME_METHOD, "params": [en1, en2, f.connected_ms]})
