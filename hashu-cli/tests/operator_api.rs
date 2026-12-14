@@ -771,6 +771,7 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
             "price_source": "astrology",
             "rig_j_per_th": { "ok.rig": 18.0, "typo.rig": 0.0 },
             "rig_session_keep_days": 0,
+            "terms": { "NOPE": "x" },
         })
         .to_string(),
     )
@@ -787,6 +788,80 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
     std::fs::write(&path, "not json").unwrap();
     assert!(controls.persist_to(path.clone()).is_err());
     assert!(controls.persist_to(tmp.path().to_path_buf()).is_err());
+}
+
+/// Seller and terms values: the environment's until the operator saves
+/// one; saved with the settings, cleared back with null.
+#[tokio::test]
+async fn terms_values_are_set_saved_and_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+    api.controls
+        .terms
+        .configure(
+            Some("By {{SELLER_NAME}}, {{CONTACT}}.".into()),
+            Some("/terms/".into()),
+            [
+                ("SELLER_NAME", "Env Co".to_string()),
+                ("CONTACT", "env@example.com".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+
+    let (code, v) = api.get("/api/terms").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["served"], true);
+    assert_eq!(v["fields"][0]["key"], "SELLER_NAME");
+    assert_eq!(v["fields"][0]["source"], "env");
+    assert_eq!(v["fields"][0]["env"], "HASHU_SELLER_NAME");
+
+    for body in [
+        json!({}),
+        json!({ "set": [] }),
+        json!({ "set": { "SELLER_NAME": 5 } }),
+        json!({ "set": { "NOPE": "x" } }),
+    ] {
+        let (code, v) = api.post("/api/terms", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+    }
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/terms")
+            .header("content-type", "application/json")
+            .body("{"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    let (code, v) = api
+        .post(
+            "/api/terms",
+            json!({ "set": { "SELLER_NAME": "Saved Co" } }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["fields"][0]["value"], "Saved Co");
+    assert_eq!(v["fields"][0]["source"], "saved");
+    assert_eq!(api.controls.terms.seller().unwrap().name, "Saved Co");
+    assert!(api.controls.terms.page().unwrap().contains("By Saved Co"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["terms"]["SELLER_NAME"], "Saved Co");
+
+    // A restart loads it.
+    let controls = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
+    controls.persist_to(path.clone()).unwrap();
+    assert_eq!(controls.terms.saved()["SELLER_NAME"], "Saved Co");
+
+    // Null goes back to the environment's.
+    let (code, v) = api
+        .post("/api/terms", json!({ "set": { "SELLER_NAME": null } }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["fields"][0]["value"], "Env Co");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.get("terms"), None);
 }
 
 /// Rig sessions (with IP addresses) are kept 90 days unless the operator

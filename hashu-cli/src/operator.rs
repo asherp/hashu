@@ -117,6 +117,11 @@
 //!   there) or off; `public` publishes the view at `GET /v1/hashu/reserve`
 //!   (off by default: 404 there). Saved with the settings below.
 //!
+//! - `GET /api/terms`: the seller and terms values (seller name, entity,
+//!   governing law, arbitration rules and venue, contact), each from the
+//!   environment unless the operator saved one. `POST /api/terms`
+//!   `{ "set": { "CONTACT": "…" | null } }` saves or clears them.
+//!
 //! - `GET /api/rig-sessions`: how long ended rig sessions (with the IP
 //!   address each rig connected from) are kept, 90 days by default.
 //!   `POST /api/rig-sessions` `{ "keep_days": n }` sets it (1 to 3650).
@@ -259,6 +264,9 @@ pub struct MintControls {
     /// The reserve's view is public at `GET /v1/hashu/reserve`. Off by
     /// default.
     reserve_public: AtomicBool,
+    /// The seller and terms values (see [`crate::terms::Terms`]): the
+    /// environment's, with the operator's saved ones over them.
+    pub terms: Arc<crate::terms::Terms>,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
@@ -373,6 +381,9 @@ struct SavedSettings {
     /// Days ended rig sessions (with IP addresses) are kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rig_session_keep_days: Option<u64>,
+    /// Seller and terms values the operator set, by placeholder name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    terms: BTreeMap<String, String>,
 }
 
 impl MintControls {
@@ -397,6 +408,7 @@ impl MintControls {
             expired_pool_env: Mutex::new(None),
             ehash_reserve: AtomicBool::new(false),
             reserve_public: AtomicBool::new(false),
+            terms: Arc::new(crate::terms::Terms::default()),
             settings_path: Mutex::new(None),
         }
     }
@@ -471,6 +483,9 @@ impl MintControls {
         if let Some(on) = saved.reserve_public {
             self.reserve_public.store(on, Ordering::Relaxed);
         }
+        for name in self.terms.load_saved(&saved.terms) {
+            tracing::warn!(path = %path.display(), "ignoring saved terms value {name}");
+        }
         if let Some(d) = saved.rig_session_keep_days {
             if let Err(e) = crate::telemetry::set_session_keep_days(d) {
                 tracing::warn!(path = %path.display(), "ignoring saved rig session period: {e}");
@@ -523,6 +538,7 @@ impl MintControls {
             ehash_reserve: Some(self.ehash_reserve()),
             reserve_public: Some(self.reserve_public()),
             rig_session_keep_days: Some(crate::telemetry::session_keep_days()),
+            terms: self.terms.saved(),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -1089,6 +1105,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         )
         .route("/api/expired-pool/release", post(release_expired_epoch))
         .route("/api/reserve", get(reserve).post(set_reserve))
+        .route("/api/terms", get(terms_setting).post(set_terms_setting))
         .route(
             "/api/rig-sessions",
             get(rig_sessions_setting).post(set_rig_sessions_setting),
@@ -1484,6 +1501,41 @@ async fn set_reserve(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respon
         );
     }
     Json(reserve_json(&s).await).into_response()
+}
+
+/// `GET /api/terms`: the seller and terms values, each with where it
+/// comes from (`env`, `saved` or `unset`) and whether the served terms use
+/// it.
+async fn terms_setting(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(s.controls.terms.json()).into_response()
+}
+
+/// `POST /api/terms` `{ "set": { "SELLER_NAME": "…", "CONTACT": null } }`:
+/// save values (null or blank goes back to the environment's). The page at
+/// `/terms/` and the checkout's seller line change at once. All or
+/// nothing: refused when the terms would use a blank value.
+async fn set_terms_setting(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let Some(set) = v.get("set").and_then(Value::as_object) else {
+        return bad("expected { \"set\": { NAME: value or null } }".into());
+    };
+    let mut changes = BTreeMap::new();
+    for (k, v) in set {
+        match v {
+            Value::Null => changes.insert(k.clone(), None),
+            Value::String(t) => changes.insert(k.clone(), Some(t.clone())),
+            _ => return bad(format!("{k} must be text or null")),
+        };
+    }
+    if let Err(e) = s.controls.terms.set(&changes) {
+        return bad(e);
+    }
+    s.controls.save();
+    tracing::info!(names = ?changes.keys().collect::<Vec<_>>(), "operator changed the terms values");
+    Json(s.controls.terms.json()).into_response()
 }
 
 /// `GET /api/rig-sessions`: how long ended rig sessions, with the IP

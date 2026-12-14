@@ -1547,13 +1547,30 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     } else {
         format!("http://{}", args.listen)
     };
-    let terms_page = args
+    // The seller and terms: the environment's values, with any the
+    // operator saved over them (see crate::terms::Terms).
+    let terms_file = args
         .terms_file
         .as_deref()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| crate::terms::load(p, &terms_vars(&args)))
-        .transpose()?
-        .map(Arc::new);
+        .filter(|p| !p.as_os_str().is_empty());
+    let terms_md = terms_file.map(crate::terms::read).transpose()?;
+    {
+        let env = terms_vars(&args);
+        let name = controls.terms.effective(&env).get("SELLER_NAME").cloned();
+        let link = seller(
+            name.as_deref(),
+            args.terms_url.as_deref(),
+            terms_md.is_some(),
+        )?
+        .and_then(|s| s.terms_url);
+        controls
+            .terms
+            .configure(terms_md, link, env)
+            .with_context(|| match terms_file {
+                Some(p) => format!("--terms-file {}", p.display()),
+                None => "terms".into(),
+            })?;
+    }
     // Ehash taken for TiH from the pools the operator trusts (#227); swaps
     // whose pool answer was lost are retried every ten minutes.
     let ehash_inbox = Arc::new(
@@ -1616,11 +1633,6 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             ),
         )
         .with_app_url(app_url(args.app_url.as_deref())?)
-        .with_seller(seller(
-            args.seller_name.as_deref(),
-            args.terms_url.as_deref(),
-            terms_page.is_some(),
-        )?)
         .with_encrypted_pools_only(args.encrypted_pools_only)
         .with_rigs(rigs.clone())
         .with_onchain(onchain_rail.clone())
@@ -1856,7 +1868,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             crate::melt_change::fill,
         ))
         .merge(checkout::router(checkout.clone()))
-        .merge(crate::terms::router(terms_page.clone()))
+        .merge(crate::terms::router(controls.terms.clone()))
         .merge(crate::reliability::router(reliability.clone(), ""))
         .merge(tip_routes.unwrap_or_default())
         .merge(landing::router())
@@ -1864,7 +1876,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             name: args.name.clone(),
             description: args.description.clone(),
             mint_url: args.mint_url.clone(),
-            terms: terms_page.is_some(),
+            terms: controls.terms.served(),
             epochs: epochs.is_some(),
         }));
     if let Some(e) = &epochs {

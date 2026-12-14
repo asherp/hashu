@@ -57,6 +57,10 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 .rsv-legend .k-gap { background: var(--bad); opacity: 0.5; }
 .pill.warn { background: var(--brand-fill); color: var(--brand); }
 .pill.rail { border: 1px solid var(--line); color: var(--ink-2); font-weight: 500; }
+.terms-field { display: grid; grid-template-columns: 150px 1fr auto; gap: 8px; align-items: center; margin: 6px 0; }
+.terms-field input[type=text] { width: 100%; min-width: 0; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; font: inherit; }
+.terms-field .src { grid-column: 2 / 4; margin-top: -4px; overflow-wrap: anywhere; font-size: 12px; color: var(--ink-3); }
+@media (max-width: 560px) { .terms-field { grid-template-columns: 1fr auto; } .terms-field label { grid-column: 1 / 3; } .terms-field .src { grid-column: 1 / 3; } }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 /* A label and its options: wrap as one unit, label always on the left. */
 .ctl { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
@@ -671,6 +675,18 @@ td.num, th.num { text-align: right; }
         <button class="act primary" id="btn-eff" type="button">Save</button>
       </div>
       <p class="note" id="eff-note">The mine measures hashrate, not power. State each rig's efficiency and the mine publishes its own (at <span class="mono">/v1/hashu/efficiency</span>, weighted by hashrate) so wallets can show hashes as energy and hashrate as watts. A blank rig has no efficiency: nothing is assumed, and the mine reports none until every rig filling its orders has one. Delivered work keeps the efficiency of the rigs that mined it, as stated when each share came in.</p>
+    </section>
+
+    <section class="card" aria-labelledby="h-terms" id="terms-card">
+      <div class="card-head">
+        <h2 id="h-terms">Seller and terms</h2>
+        <span class="pill rail" id="terms-pill">from the environment</span>
+      </div>
+      <div id="terms-fields"></div>
+      <div class="row" style="margin-top:8px;justify-content:flex-end">
+        <button class="act primary" id="btn-terms" type="button" disabled>Save</button>
+      </div>
+      <p class="note" id="terms-note">The checkout names the seller, and the terms at <a href="/terms/" target="_blank" rel="noopener" class="mono">/terms/</a> are filled in with these. Each starts as its environment variable; a value saved here wins, and × goes back to the environment's. Changes apply at once, so give holders the notice your terms promise first.</p>
     </section>
   </div>
 </div>
@@ -2263,6 +2279,55 @@ $('btn-rigrec').addEventListener('click', async (ev) => {
 })
 pollRigRec()
 setInterval(pollRigRec, 60000)
+
+// ---- seller and terms values ------------------------------------------
+const termsSt = { data: null, draft: {}, busy: false }
+function termsChanges () {
+  const out = {}
+  for (const f of (termsSt.data && termsSt.data.fields) || []) {
+    if (!(f.key in termsSt.draft)) continue
+    const v = termsSt.draft[f.key].trim()
+    if (v !== (f.saved ?? '') && !(v === '' && f.saved == null)) out[f.key] = v === '' ? null : v
+  }
+  return out
+}
+function renderTerms () {
+  const d = termsSt.data
+  if (!d) return
+  const saved = d.fields.filter((f) => f.source === 'saved').length
+  $('terms-pill').textContent = saved ? `${saved} set here` : 'from the environment'
+  $('btn-terms').disabled = termsSt.busy || !Object.keys(termsChanges()).length
+  if ($('terms-fields').contains(document.activeElement)) return
+  const fields = d.fields.filter((f) => f.used || f.value != null)
+  $('terms-fields').innerHTML = fields.map((f) => {
+    const typed = termsSt.draft[f.key] ?? (f.saved ?? '')
+    const src = f.source === 'saved'
+      ? `Set here. Environment (${esc(f.env)}): ${f.env_value == null ? 'unset' : esc(f.env_value)}`
+      : f.source === 'env' ? `From ${esc(f.env)}` : `Unset (${esc(f.env)})`
+    return `<div class="terms-field"><label for="terms-${f.key}">${esc(f.label)}</label>` +
+      `<input type="text" id="terms-${f.key}" data-terms-key="${f.key}" value="${esc(typed)}" placeholder="${esc(f.env_value ?? '')}" spellcheck="false" autocomplete="off">` +
+      `<button class="act" type="button" data-terms-clear="${f.key}" title="Use the environment's" aria-label="Use the environment's ${esc(f.label)}"${f.saved == null && !typed ? ' disabled' : ''}>×</button>` +
+      `<div class="src">${src}${f.used ? '' : ' · not used by the served terms'}</div></div>`
+  }).join('') || '<p class="note">No seller or terms are set for this mine.</p>'
+}
+async function pollTerms () {
+  try { termsSt.data = await api('api/terms'); renderTerms() } catch (e) { /* the next poll retries */ }
+}
+async function termsPost (set) {
+  termsSt.busy = true; renderTerms()
+  try { termsSt.data = await postJson('api/terms', { set }); termsSt.draft = {}; alertMsg('') } catch (e) { alertMsg(e.message) } finally { termsSt.busy = false; document.activeElement && document.activeElement.blur(); renderTerms() }
+}
+$('terms-fields').addEventListener('input', (ev) => {
+  const k = ev.target.dataset.termsKey
+  if (k) { termsSt.draft[k] = ev.target.value; $('btn-terms').disabled = !Object.keys(termsChanges()).length }
+})
+$('terms-fields').addEventListener('click', (ev) => {
+  const k = ev.target.dataset && ev.target.dataset.termsClear
+  if (k) termsPost({ [k]: null })
+})
+$('btn-terms').addEventListener('click', () => { const set = termsChanges(); if (Object.keys(set).length) termsPost(set) })
+pollTerms()
+setInterval(pollTerms, 60000)
 
 // ---- direct messages (NIP-17) ------------------------------------------
 const inbox = { data: null, peer: null, draftNpub: '' }

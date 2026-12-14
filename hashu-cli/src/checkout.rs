@@ -311,9 +311,6 @@ pub struct CheckoutState {
     pub orders: Arc<OrderBook>,
     /// The operator's Hashu wallet, linked from the landing and checkout.
     pub app_url: Option<String>,
-    /// Who sells this mint's vouchers and where their terms of sale are,
-    /// shown at purchase and redemption. Unset: no seller line.
-    pub seller: Option<Seller>,
     /// Redeem only to `stratum+ssl://` or `stratum2+tcp://` pools
     /// (`HASHU_ENCRYPTED_POOLS_ONLY`).
     pub encrypted_pools_only: bool,
@@ -376,7 +373,6 @@ impl CheckoutState {
             meter,
             orders,
             app_url: None,
-            seller: None,
             encrypted_pools_only: false,
             rigs: None,
             router: std::sync::OnceLock::new(),
@@ -406,12 +402,6 @@ impl CheckoutState {
 
     pub fn with_app_url(mut self, app_url: Option<String>) -> Self {
         self.app_url = app_url;
-        self
-    }
-
-    /// The seller named on the checkout page, with their terms of sale.
-    pub fn with_seller(mut self, seller: Option<Seller>) -> Self {
-        self.seller = seller;
         self
     }
 
@@ -912,9 +902,10 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         // The operator's Hashu wallet; null when it runs none.
         "app_url": s.app_url,
         // `{name, terms_url}`: who sells these vouchers and their terms of
-        // sale (HASHU_SELLER_NAME, and HASHU_TERMS_URL or `/terms/` with
-        // HASHU_TERMS_FILE); null when unset.
-        "seller": s.seller,
+        // sale (HASHU_SELLER_NAME or the operator's saved name, and
+        // HASHU_TERMS_URL or `/terms/` with HASHU_TERMS_FILE); null when
+        // unset.
+        "seller": s.controls.terms.seller(),
         "hashes_per_tih": HASHES_PER_TIH as f64,
         // The operator-stated efficiency of the rigs now (see
         // GET /v1/hashu/efficiency); its j_per_th is null unless every rig

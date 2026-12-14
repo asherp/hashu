@@ -11,6 +11,12 @@
 //! `{{SELLER_NAME}}`, filled from the settings in [`PLACEHOLDERS`]. A
 //! placeholder whose setting is unset, or one the mint doesn't know, fails
 //! startup: nothing defaults to anyone's name or courts.
+//!
+//! The environment's values are where the mine starts. The operator can
+//! change any of them from the dashboard or the operator app
+//! (`POST /api/terms`, see [`Terms::set`]); a saved value wins over the
+//! environment's, and clearing it goes back to the environment's. The
+//! page and the checkout's seller line follow at once.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,8 +57,29 @@ pub const PLACEHOLDERS: &[(&str, &str, &str)] = &[
 /// as unset.
 pub type Vars = BTreeMap<&'static str, String>;
 
-/// `--terms-file` read, filled in, and rendered as a full HTML page.
-pub fn load(path: &Path, vars: &Vars) -> Result<String> {
+/// What the operator screens call each placeholder.
+pub fn label(key: &str) -> &'static str {
+    match key {
+        "SELLER_NAME" => "Seller name",
+        "SELLER_ENTITY" => "Seller entity",
+        "GOVERNING_LAW" => "Governing law",
+        "ARBITRATION_RULES" => "Arbitration rules",
+        "ARBITRATION_VENUE" => "Arbitration venue",
+        "CONTACT" => "Terms contact",
+        _ => "",
+    }
+}
+
+/// The placeholder key `name` stands for, if it is one.
+fn key_of(name: &str) -> Option<&'static str> {
+    PLACEHOLDERS
+        .iter()
+        .find(|(k, ..)| *k == name)
+        .map(|(k, ..)| *k)
+}
+
+/// `--terms-file` read: its Markdown, refused when missing or empty.
+pub fn read(path: &Path) -> Result<String> {
     let md = std::fs::read_to_string(path)
         .with_context(|| format!("read --terms-file {}", path.display()))?;
     anyhow::ensure!(
@@ -60,8 +87,212 @@ pub fn load(path: &Path, vars: &Vars) -> Result<String> {
         "--terms-file {} is empty",
         path.display()
     );
+    Ok(md)
+}
+
+/// `--terms-file` read, filled in, and rendered as a full HTML page.
+pub fn load(path: &Path, vars: &Vars) -> Result<String> {
+    let md = read(path)?;
     let md = fill(&md, vars).with_context(|| format!("--terms-file {}", path.display()))?;
     Ok(render(&md))
+}
+
+/// The placeholders `md` uses, known ones only.
+pub fn used(md: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let mut rest = md;
+    while let Some(i) = rest.find("{{") {
+        let after = &rest[i + 2..];
+        let Some(j) = after.find("}}") else { break };
+        if let Some(k) = key_of(after[..j].trim()) {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        rest = &after[j + 2..];
+    }
+    out
+}
+
+/// The seller and terms as the mine serves them now: the environment's
+/// values with the operator's saved ones over them.
+#[derive(Default, Debug)]
+pub struct Terms {
+    inner: std::sync::RwLock<Inner>,
+}
+
+#[derive(Default, Debug)]
+struct Inner {
+    /// The terms file's Markdown, when the mine serves one.
+    template: Option<String>,
+    /// Where the checkout links the terms: `/terms/` or an outside URL.
+    link: Option<String>,
+    /// The environment's values (flags and env vars).
+    env: Vars,
+    /// Values the operator saved; these win.
+    saved: Vars,
+    /// The rendered page, when a file is served.
+    page: Option<Arc<String>>,
+}
+
+fn merged(env: &Vars, saved: &Vars) -> Vars {
+    let mut v: Vars = env
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| (*k, v.trim().to_string()))
+        .collect();
+    for (k, val) in saved {
+        v.insert(k, val.clone());
+    }
+    v
+}
+
+impl Terms {
+    /// Values saved in the operator settings, before [`Terms::configure`].
+    /// Returns the names it didn't know (ignored).
+    pub fn load_saved(&self, saved: &BTreeMap<String, String>) -> Vec<String> {
+        let mut inner = self.inner.write().unwrap();
+        let mut unknown = Vec::new();
+        for (name, v) in saved {
+            match key_of(name) {
+                Some(k) if !v.trim().is_empty() => {
+                    inner.saved.insert(k, v.trim().to_string());
+                }
+                Some(_) => {}
+                None => unknown.push(name.clone()),
+            }
+        }
+        unknown
+    }
+
+    /// The operator's saved values, for the settings file.
+    pub fn saved(&self) -> BTreeMap<String, String> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .saved
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    /// The environment's values with the saved ones over them.
+    pub fn effective(&self, env: &Vars) -> Vars {
+        merged(env, &self.inner.read().unwrap().saved)
+    }
+
+    /// Start serving: the file's Markdown (if any), where the checkout
+    /// links the terms, and the environment's values. Fails when the file
+    /// uses a placeholder with no value.
+    pub fn configure(
+        &self,
+        template: Option<String>,
+        link: Option<String>,
+        env: Vars,
+    ) -> Result<()> {
+        let mut inner = self.inner.write().unwrap();
+        let vars = merged(&env, &inner.saved);
+        let page = match &template {
+            Some(md) => Some(Arc::new(render(&fill(md, &vars).context("--terms-file")?))),
+            None => None,
+        };
+        inner.template = template;
+        inner.link = link;
+        inner.env = env;
+        inner.page = page;
+        Ok(())
+    }
+
+    /// Change values: `Some` saves one, `None` or blank clears it back to
+    /// the environment's. All or nothing; refused when the terms would
+    /// be left using a blank value, or linked with no seller named.
+    pub fn set(&self, changes: &BTreeMap<String, Option<String>>) -> Result<(), String> {
+        let mut inner = self.inner.write().unwrap();
+        let mut saved = inner.saved.clone();
+        for (name, v) in changes {
+            let Some(k) = key_of(name) else {
+                return Err(format!("unknown terms setting {name}"));
+            };
+            match v.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(v) => {
+                    if v.len() > 300 {
+                        return Err(format!("{} is too long", label(k)));
+                    }
+                    saved.insert(k, v.to_string());
+                }
+                None => {
+                    saved.remove(k);
+                }
+            }
+        }
+        let vars = merged(&inner.env, &saved);
+        if inner.link.is_some() && !vars.contains_key("SELLER_NAME") {
+            return Err("the terms need a seller name".into());
+        }
+        let page = match &inner.template {
+            Some(md) => {
+                if let Some(k) = used(md).into_iter().find(|k| !vars.contains_key(k)) {
+                    return Err(format!("the terms use {}: it can't be blank", label(k)));
+                }
+                Some(Arc::new(render(
+                    &fill(md, &vars).map_err(|e| e.to_string())?,
+                )))
+            }
+            None => None,
+        };
+        inner.saved = saved;
+        inner.page = page;
+        Ok(())
+    }
+
+    /// The seller the checkout names, with the terms link; none when no
+    /// seller name is set.
+    pub fn seller(&self) -> Option<crate::checkout::Seller> {
+        let inner = self.inner.read().unwrap();
+        let vars = merged(&inner.env, &inner.saved);
+        vars.get("SELLER_NAME").map(|n| crate::checkout::Seller {
+            name: n.clone(),
+            terms_url: inner.link.clone(),
+        })
+    }
+
+    /// The rendered terms page, when the mine serves a file.
+    pub fn page(&self) -> Option<Arc<String>> {
+        self.inner.read().unwrap().page.clone()
+    }
+
+    /// The mine serves a terms file at [`PATH`].
+    pub fn served(&self) -> bool {
+        self.inner.read().unwrap().template.is_some()
+    }
+
+    /// `GET /api/terms`: each value, where it comes from, and whether the
+    /// served terms use it.
+    pub fn json(&self) -> serde_json::Value {
+        let inner = self.inner.read().unwrap();
+        let used = inner.template.as_deref().map(used).unwrap_or_default();
+        let fields: Vec<_> = PLACEHOLDERS
+            .iter()
+            .map(|(k, _, env)| {
+                let env_value = inner.env.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
+                let saved = inner.saved.get(k);
+                serde_json::json!({
+                    "key": k,
+                    "label": label(k),
+                    "env": env,
+                    "env_value": env_value,
+                    "saved": saved,
+                    "value": saved.map(String::as_str).or(env_value),
+                    "source": if saved.is_some() { "saved" } else if env_value.is_some() { "env" } else { "unset" },
+                    "used": used.contains(k) || (*k == "SELLER_NAME" && inner.link.is_some()),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "served": inner.template.is_some(),
+            "terms_url": inner.link,
+            "fields": fields,
+        })
+    }
 }
 
 /// Replace each `{{NAME}}` in `md` with its value, Markdown-escaped so a
@@ -133,17 +364,24 @@ fn escape(s: &str) -> String {
 }
 
 /// `/terms` and `/terms/`; nothing when no terms file is set.
-pub fn router(page: Option<Arc<String>>) -> axum::Router {
-    let Some(page) = page else {
+pub fn router(terms: Arc<Terms>) -> axum::Router {
+    if !terms.served() {
         return axum::Router::new();
-    };
+    }
     axum::Router::new()
         .route("/terms", get(|| async { Redirect::permanent(PATH) }))
         .route(
             PATH,
             get(move || {
-                let page = page.clone();
-                async move { Html(page.as_str().to_owned()) }
+                let terms = terms.clone();
+                async move {
+                    Html(
+                        terms
+                            .page()
+                            .map(|p| p.as_str().to_owned())
+                            .unwrap_or_default(),
+                    )
+                }
             }),
         )
 }
@@ -250,6 +488,118 @@ mod tests {
         let odd = Vars::from([("SELLER_NAME", "*Bold* <b>x</b>".to_string())]);
         let page = render(&fill("Hi {{SELLER_NAME}}", &odd).unwrap());
         assert!(page.contains("*Bold* &lt;b&gt;x&lt;/b&gt;"), "{page}");
+    }
+
+    #[test]
+    fn operator_values_win_and_clear_back_to_the_environment() {
+        let t = Terms::default();
+        // Saved before start: unknown names reported, blanks skipped.
+        let unknown = t.load_saved(&BTreeMap::from([
+            ("CONTACT".to_string(), "saved@example.com".to_string()),
+            ("SELLER_ENTITY".to_string(), " ".to_string()),
+            ("NOPE".to_string(), "x".to_string()),
+        ]));
+        assert_eq!(unknown, vec!["NOPE".to_string()]);
+        let md = "# T\n\nBy {{SELLER_NAME}}, write {{CONTACT}}.".to_string();
+        let env = Vars::from([
+            ("SELLER_NAME", "Env Co".to_string()),
+            ("CONTACT", "env@example.com".to_string()),
+        ]);
+        assert_eq!(t.effective(&env)["CONTACT"], "saved@example.com");
+        t.configure(Some(md), Some(PATH.into()), env).unwrap();
+        assert!(t.served());
+        assert!(t.page().unwrap().contains("saved@example.com"));
+        assert_eq!(t.seller().unwrap().name, "Env Co");
+        assert_eq!(t.seller().unwrap().terms_url.as_deref(), Some(PATH));
+        let j = t.json();
+        assert_eq!(j["fields"][5]["source"], "saved");
+        assert_eq!(j["fields"][5]["env_value"], "env@example.com");
+        assert_eq!(j["fields"][0]["used"], true);
+        assert_eq!(j["fields"][1]["used"], false);
+        assert_eq!(j["fields"][1]["source"], "unset");
+
+        // Changes apply at once; clearing goes back to the environment.
+        let set = |pairs: &[(&str, Option<&str>)]| {
+            t.set(
+                &pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.map(String::from)))
+                    .collect(),
+            )
+        };
+        set(&[("SELLER_NAME", Some(" New Co ")), ("CONTACT", None)]).unwrap();
+        assert!(t
+            .page()
+            .unwrap()
+            .contains("By New Co, write env@example.com."));
+        assert_eq!(t.seller().unwrap().name, "New Co");
+        assert_eq!(
+            t.saved(),
+            BTreeMap::from([("SELLER_NAME".to_string(), "New Co".to_string())])
+        );
+        // Refused, nothing changed: unknown, too long.
+        assert!(set(&[("NOPE", Some("x"))]).is_err());
+        assert!(set(&[("CONTACT", Some(&"x".repeat(301)))]).is_err());
+        assert_eq!(t.seller().unwrap().name, "New Co");
+
+        // With no environment value, clearing a value the terms use is refused.
+        let t = Terms::default();
+        t.configure(
+            Some("{{CONTACT}}".into()),
+            None,
+            Vars::from([("CONTACT", "a@example.com".to_string())]),
+        )
+        .unwrap();
+        assert!(t.seller().is_none());
+        set_ok(&t, "CONTACT", Some("b@example.com"));
+        let t2 = Terms::default();
+        t2.configure(Some("{{CONTACT}}".into()), None, Vars::new())
+            .unwrap_err();
+        // A linked URL needs a seller; a name alone needs no terms.
+        let t = Terms::default();
+        t.load_saved(&BTreeMap::from([(
+            "SELLER_NAME".to_string(),
+            "S".to_string(),
+        )]));
+        t.configure(None, Some("https://example.com/t".into()), Vars::new())
+            .unwrap();
+        assert!(!t.served());
+        let err = t
+            .set(&BTreeMap::from([("SELLER_NAME".to_string(), None)]))
+            .unwrap_err();
+        assert!(err.contains("seller name"), "{err}");
+        let t = Terms::default();
+        t.configure(Some("{{CONTACT}}".into()), None, Vars::new())
+            .unwrap_err();
+        t.load_saved(&BTreeMap::from([(
+            "CONTACT".to_string(),
+            "c@example.com".to_string(),
+        )]));
+        t.configure(Some("{{CONTACT}}".into()), None, Vars::new())
+            .unwrap();
+        let err = t
+            .set(&BTreeMap::from([(
+                "CONTACT".to_string(),
+                Some(" ".to_string()),
+            )]))
+            .unwrap_err();
+        assert!(err.contains("Terms contact"), "{err}");
+        assert!(t.page().unwrap().contains("c@example.com"));
+    }
+
+    fn set_ok(t: &Terms, k: &str, v: Option<&str>) {
+        t.set(&BTreeMap::from([(k.to_string(), v.map(String::from))]))
+            .unwrap();
+        assert!(t.page().unwrap().contains(v.unwrap_or("")));
+    }
+
+    #[test]
+    fn used_lists_known_placeholders_once() {
+        assert_eq!(
+            used("{{CONTACT}} {{ SELLER_NAME }} {{CONTACT}} {{NOPE}} {{open"),
+            vec!["CONTACT", "SELLER_NAME"]
+        );
+        assert_eq!(label("NOPE"), "");
     }
 
     #[test]
