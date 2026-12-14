@@ -252,7 +252,7 @@ pub async fn proxy_routed_connection(
                         error = %e,
                         "redeemer's pool unreachable; trying its next fallback pool, else the default pool",
                     );
-                    route = router.fail_over(conn);
+                    route = router.fail_over(conn, &format!("can't connect: {e}"));
                 }
                 Err(e) => {
                     return Err(e)
@@ -429,6 +429,8 @@ struct Leg {
     submits: HashMap<i64, Bound>,
     /// Shares rejected in a row since the last accepted one.
     reject_streak: u32,
+    /// The pool's reason for the latest rejected share, if it gave one.
+    last_reject: Option<String>,
 }
 
 impl Leg {
@@ -444,6 +446,7 @@ impl Leg {
             map: None,
             submits: HashMap::new(),
             reject_streak: 0,
+            last_reject: None,
         }
     }
 
@@ -490,6 +493,7 @@ impl Leg {
             } => {
                 let (bound, _pool) = self.submits.remove(&id).unwrap_or_default();
                 self.reject_streak = self.reject_streak.saturating_add(1);
+                self.last_reject.clone_from(&reason);
                 if let (Some(credit), Some(rid)) = (&ctx.credit, bound) {
                     // Kept for the redeemer's wallet; never credited.
                     let header = match (job, extranonce1) {
@@ -815,6 +819,15 @@ async fn relay(
     Ok(())
 }
 
+/// Why a pool that rejected [`REJECT_LIMIT`] shares in a row was dropped,
+/// with the pool's own words for the last one when it gave any.
+fn reject_streak_reason(last: Option<&str>) -> String {
+    match last.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => format!("{REJECT_LIMIT} shares rejected in a row ({r})"),
+        None => format!("{REJECT_LIMIT} shares rejected in a row"),
+    }
+}
+
 impl Conn {
     /// The current pool failed while serving a redemption: let the router
     /// fail it over to the redemption's next pool.
@@ -948,7 +961,7 @@ impl Conn {
             self.work.accepted(Instant::now(), d);
         }
         if self.cur.reject_streak == REJECT_LIMIT {
-            self.report_pool_failed(&format!("{REJECT_LIMIT} shares rejected in a row"));
+            self.report_pool_failed(&reject_streak_reason(self.cur.last_reject.as_deref()));
         }
         let v = parse(line);
         let method = v
@@ -1153,7 +1166,7 @@ impl Conn {
                     "switch to new pool failed; miner stays on current pool",
                 );
                 if let Some(r) = &self.ctx.router {
-                    r.switch_failed(self.ctx.conn, &sw.target);
+                    r.switch_failed(self.ctx.conn, &sw.target, &why);
                 }
                 // Leaving the default pool can wait; leaving a finished
                 // redemption can't, so if even the default pool failed,
@@ -1427,4 +1440,23 @@ fn response_id(line: &str) -> Option<i64> {
         return None;
     }
     v.get("id").and_then(|x| x.as_i64())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reject_streak_reason_quotes_the_pool() {
+        assert_eq!(
+            super::reject_streak_reason(Some("Stale share")),
+            "10 shares rejected in a row (Stale share)"
+        );
+        assert_eq!(
+            super::reject_streak_reason(Some("  ")),
+            "10 shares rejected in a row"
+        );
+        assert_eq!(
+            super::reject_streak_reason(None),
+            "10 shares rejected in a row"
+        );
+    }
 }

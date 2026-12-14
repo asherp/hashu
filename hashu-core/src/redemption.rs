@@ -600,6 +600,8 @@ pub struct RedemptionLedger {
     /// is receiving its hashrate right now, as the router last reported.
     /// Not journaled.
     serving: Mutex<HashMap<RedemptionId, usize>>,
+    /// Why each redemption's rigs left the pool before the one serving it.
+    pool_faults: Mutex<HashMap<RedemptionId, String>>,
     journal: Option<Journal>,
     /// Called once per redemption as it ends (see [`Self::on_finished`]).
     finished_hooks: FinishedHooks,
@@ -1014,6 +1016,25 @@ impl RedemptionLedger {
             .serving
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = serving;
+    }
+
+    /// Record why each redemption on a fallback pool left the pool before
+    /// it, replacing the previous report.
+    pub fn set_pool_faults(&self, faults: HashMap<RedemptionId, String>) {
+        *self
+            .pool_faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = faults;
+    }
+
+    /// Why `id`'s rigs left the pool before the one serving it, if they
+    /// are on a fallback and the proxy knows.
+    pub fn pool_fault(&self, id: &RedemptionId) -> Option<String> {
+        self.pool_faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
     }
 
     /// The pool (index into [`Redemption::pools`]) `id`'s hashrate is

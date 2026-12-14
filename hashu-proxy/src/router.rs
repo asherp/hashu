@@ -448,6 +448,10 @@ struct Inner {
     /// When each (redemption, pool index) last failed. Skipped while
     /// younger than [`FALLBACK_HOLD`].
     pool_down: HashMap<(RedemptionId, usize), Instant>,
+    /// Why each (redemption, pool index) was last marked down. Outlives
+    /// the hold, so a status page can say why the rigs are on a later
+    /// pool for as long as they are.
+    pool_why: HashMap<(RedemptionId, usize), String>,
     /// Recent session drops per (redemption, pool index), for
     /// [`DROP_LIMIT`].
     pool_drops: HashMap<(RedemptionId, usize), Vec<Instant>>,
@@ -782,7 +786,7 @@ impl Router {
     /// redemption's next healthy fallback pool, or, with none left, to
     /// its idle route (its home pool if it has one, else the default
     /// pool) so the miner keeps working. The redemption stays open.
-    pub fn fail_over(&self, conn: ConnectionId) -> Route {
+    pub fn fail_over(&self, conn: ConnectionId, why: &str) -> Route {
         let now = Instant::now();
         let current = self.lock().conns.get(&conn).map(|b| b.route.clone());
         let Some(current) = current else {
@@ -791,7 +795,7 @@ impl Router {
         let next = current.redemption_pool().and_then(|(id, pool)| {
             let r = self.ledger.get(&id)?;
             let mut inner = self.lock();
-            inner.mark_down(id, pool, now);
+            inner.mark_down(id, pool, now, why);
             redemption_route(&r, &inner, now)
         });
         let mut inner = self.lock();
@@ -823,7 +827,7 @@ impl Router {
             return;
         };
         tracing::warn!(%conn, redemption = %id, pool, upstream = route.upstream(), reason = %why, "redeemer's pool failed; marking it down");
-        self.lock().mark_down(id, pool, Instant::now());
+        self.lock().mark_down(id, pool, Instant::now(), why);
     }
 
     /// The redeemer's pool `route` points at closed this connection's
@@ -852,7 +856,8 @@ impl Router {
         if n >= DROP_LIMIT {
             inner.pool_drops.remove(&(id, pool));
             tracing::warn!(%conn, redemption = %id, pool, upstream = route.upstream(), reason = %why, drops = n, "redeemer's pool keeps closing sessions; marking it down");
-            inner.mark_down(id, pool, now);
+            let why = format!("closed the session {n} times ({why})");
+            inner.mark_down(id, pool, now, &why);
             return;
         }
         tracing::info!(%conn, redemption = %id, pool, upstream = route.upstream(), reason = %why, drops = n, limit = DROP_LIMIT, "redeemer's pool closed the session; the rig will retry it");
@@ -1333,12 +1338,12 @@ impl Router {
     /// redemption for [`FALLBACK_HOLD`], so the next reconcile tries its
     /// next fallback pool; with none left, this connection is not moved
     /// to a redemption for that long.
-    pub fn switch_failed(&self, conn: ConnectionId, target: &Route) {
+    pub fn switch_failed(&self, conn: ConnectionId, target: &Route, why: &str) {
         let now = Instant::now();
         let left = target.redemption_pool().and_then(|(id, pool)| {
             let r = self.ledger.get(&id)?;
             let mut inner = self.lock();
-            inner.mark_down(id, pool, now);
+            inner.mark_down(id, pool, now, why);
             redemption_route(&r, &inner, now)
         });
         if let Some(b) = self.lock().conns.get_mut(&conn) {
@@ -1376,6 +1381,7 @@ impl Router {
             if inner.pools_rev.get(&r.id).copied().unwrap_or(0) != r.pools_rev {
                 inner.pools_rev.insert(r.id, r.pools_rev);
                 inner.pool_down.retain(|(id, _), _| *id != r.id);
+                inner.pool_why.retain(|(id, _), _| *id != r.id);
             }
         }
         inner.track_unserved(&active, now);
@@ -1486,8 +1492,23 @@ impl Router {
         inner.pool_down.retain(|(id, _), t| {
             active.iter().any(|r| r.id == *id) && now.saturating_duration_since(*t) < FALLBACK_HOLD
         });
+        inner
+            .pool_why
+            .retain(|(id, _), _| active.iter().any(|r| r.id == *id));
+        // Why the rigs left the pool just before the one they're on: the
+        // latest earlier pool that failed.
+        let why: HashMap<RedemptionId, String> = serving
+            .iter()
+            .filter_map(|(id, s)| {
+                (0..*s)
+                    .rev()
+                    .find_map(|p| inner.pool_why.get(&(*id, p)))
+                    .map(|w| (*id, w.clone()))
+            })
+            .collect();
         drop(inner);
         self.ledger.set_serving_pools(serving);
+        self.ledger.set_pool_faults(why);
         signalled
     }
 
@@ -1568,8 +1589,9 @@ impl RedemptionBinding for Router {
 }
 
 impl Inner {
-    fn mark_down(&mut self, id: RedemptionId, pool: usize, now: Instant) {
+    fn mark_down(&mut self, id: RedemptionId, pool: usize, now: Instant, why: &str) {
         self.pool_down.insert((id, pool), now);
+        self.pool_why.insert((id, pool), why.to_string());
     }
 
     fn is_down(&self, id: RedemptionId, pool: usize, now: Instant) -> bool {
@@ -2213,7 +2235,7 @@ mod tests {
         let router = Router::new("default:3333", ledger);
         let a = router.assign(ConnectionId::next());
         assert_eq!(router.current(a.conn), Some(rid(1)));
-        let r = router.fail_over(a.conn);
+        let r = router.fail_over(a.conn, "dial: refused");
         assert_eq!(router.current(a.conn), None);
         assert_eq!(r.redemption_id(), None);
         assert_eq!(router.route_of(a.conn), Some(r));
@@ -2254,7 +2276,7 @@ mod tests {
         let a = router.assign(ConnectionId::next());
         assert_eq!(a.route.redemption_pool(), Some((rid(1), 0)));
         // Dial fails: next pool, with its own worker, same redemption.
-        let r = router.fail_over(a.conn);
+        let r = router.fail_over(a.conn, "dial: refused");
         assert_eq!(r.redemption_pool(), Some((rid(1), 1)));
         assert_eq!(r.upstream(), "backup:3333");
         assert_eq!(r.credentials(), Some(("w1", "x")));
@@ -2264,10 +2286,13 @@ mod tests {
         assert_eq!(b.route.redemption_pool(), Some((rid(1), 1)));
         // Then the third pool, then the default pool.
         assert_eq!(
-            router.fail_over(a.conn).redemption_pool(),
+            router.fail_over(a.conn, "dial: refused").redemption_pool(),
             Some((rid(1), 2))
         );
-        assert_eq!(router.fail_over(a.conn).redemption_id(), None);
+        assert_eq!(
+            router.fail_over(a.conn, "dial: refused").redemption_id(),
+            None
+        );
         assert_eq!(router.reconcile(), 1, "b moves off the dead backup");
     }
 
@@ -2295,6 +2320,8 @@ mod tests {
         }
         assert_eq!(router.reconcile(), 0);
         assert_eq!(ledger.serving_pool(&rid(1)), Some(1));
+        // The status page can say why.
+        assert_eq!(ledger.pool_fault(&rid(1)).as_deref(), Some("rejects"));
         // Shares on the fallback still fill the same redemption.
         assert_eq!(router.current(a.conn), Some(rid(1)));
 
@@ -2303,12 +2330,47 @@ mod tests {
         assert_eq!(router.reconcile_at(later), 2);
         assert_eq!(switch_target(&a).redemption_pool(), Some((rid(1), 0)));
         // That probe fails: the rig stays on the fallback.
-        router.switch_failed(a.conn, &switch_target(&a));
+        router.switch_failed(a.conn, &switch_target(&a), "no job");
         assert_eq!(
             router.route_of(a.conn).unwrap().redemption_pool(),
             Some((rid(1), 1))
         );
         assert_eq!(router.current(a.conn), Some(rid(1)));
+        // The latest failure is the one reported.
+        router.reconcile_at(later);
+        assert_eq!(ledger.pool_fault(&rid(1)).as_deref(), Some("no job"));
+    }
+
+    #[test]
+    fn repeated_session_drops_name_the_drop_count() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        open_with_fallbacks(
+            &ledger,
+            1,
+            &["stratum+tcp://main:3333", "stratum+tcp://backup:3333"],
+        );
+        let router = Router::new("default:3333", ledger.clone());
+        let a = router.assign(ConnectionId::next());
+        let t0 = Instant::now();
+        for i in 0..DROP_LIMIT as u64 {
+            router.pool_dropped_at(
+                a.conn,
+                &a.route,
+                "pool closed",
+                t0 + DROP_DEBOUNCE * (i as u32 + 1),
+            );
+        }
+        assert_eq!(router.reconcile(), 1);
+        router.switched(a.conn, switch_target(&a));
+        router.reconcile();
+        assert_eq!(ledger.serving_pool(&rid(1)), Some(1));
+        assert_eq!(
+            ledger.pool_fault(&rid(1)).as_deref(),
+            Some("closed the session 3 times (pool closed)")
+        );
+        // Back on the primary (after a pool change), nothing to explain.
+        ledger.set_pool_faults(HashMap::new());
+        assert_eq!(ledger.pool_fault(&rid(1)), None);
     }
 
     #[test]
@@ -2324,7 +2386,7 @@ mod tests {
         assert_eq!(router.reconcile(), 1);
         let t = switch_target(&a);
         assert_eq!(t.redemption_pool(), Some((rid(1), 0)));
-        router.switch_failed(a.conn, &t);
+        router.switch_failed(a.conn, &t, "no job");
         // Not held on the default pool: the backup is tried right away.
         assert_eq!(router.reconcile(), 1);
         assert_eq!(switch_target(&a).redemption_pool(), Some((rid(1), 1)));
@@ -2342,7 +2404,7 @@ mod tests {
             Router::new("default:3333", ledger.clone()).with_switch_mode(SwitchMode::Reconnect);
         let a = router.assign(ConnectionId::next());
         assert_eq!(
-            router.fail_over(a.conn).redemption_pool(),
+            router.fail_over(a.conn, "dial: refused").redemption_pool(),
             Some((rid(1), 1))
         );
         let later = Instant::now() + FALLBACK_HOLD + Duration::from_secs(1);
@@ -2477,7 +2539,7 @@ mod tests {
         open(&ledger, 1, "stratum+tcp://dead:3333", "a");
         assert_eq!(router.reconcile(), 1);
         let target = switch_target(&a);
-        router.switch_failed(a.conn, &target);
+        router.switch_failed(a.conn, &target, "no job");
         // The dead pool is not retried straight away.
         assert_eq!(router.reconcile(), 0);
         assert_eq!(router.current(a.conn), None);
@@ -2495,7 +2557,7 @@ mod tests {
         assert_eq!(router.reconcile(), 1);
         let t = switch_target(&a);
         assert_eq!(t.redemption_id(), Some(rid(2)));
-        router.switch_failed(a.conn, &t);
+        router.switch_failed(a.conn, &t, "no job");
         // Still bound to the finished redemption: next try is the default pool.
         assert_eq!(router.reconcile(), 1);
         assert_eq!(switch_target(&a).redemption_id(), None);
@@ -3074,7 +3136,7 @@ mod tests {
         open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
         let a = router.assign_with(ConnectionId::next(), Some(&serde_json::json!([ADDR, "x"])));
         assert_eq!(a.route.redemption_id(), Some(rid(1)));
-        let r = router.fail_over(a.conn);
+        let r = router.fail_over(a.conn, "dial: refused");
         assert!(matches!(r, Route::Home { .. }), "{r:?}");
     }
 
