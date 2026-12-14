@@ -1075,6 +1075,15 @@ impl Router {
         (now.saturating_sub(since) >= DOWN_AFTER.as_millis() as u64).then_some(since)
     }
 
+    /// Connection `conn` comes from `ip`, recorded with its rig's session:
+    /// the TCP peer (`relayed` false), or the miner's own address passed on
+    /// by a relay in front of the daemon (`relayed` true, believed only on
+    /// a connection from a private network; see
+    /// [`crate::sessions::SessionLog::set_ip`]).
+    pub fn peer(&self, conn: ConnectionId, ip: std::net::IpAddr, relayed: bool) {
+        self.sessions().set_ip(conn, ip, relayed);
+    }
+
     /// A Stratum relay resumed this connection's miner, which first
     /// connected at `since` (Unix ms) if the relay said: it continues that
     /// miner's session rather than starting one.

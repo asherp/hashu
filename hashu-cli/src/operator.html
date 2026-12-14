@@ -290,6 +290,19 @@ td.num, th.num { text-align: right; }
       <h2 id="h-proxy">Proxy</h2>
       <dl class="kv" id="proxy"></dl>
     </section>
+
+    <section class="card" aria-labelledby="h-rigrec" id="rigrec-card">
+      <div class="card-head">
+        <h2 id="h-rigrec">Rig records</h2>
+        <span class="pill rail" id="rigrec-pill">90 days</span>
+      </div>
+      <div class="row">
+        <label for="rigrec-days">Keep rig sessions</label>
+        <input type="number" id="rigrec-days" step="1" min="1" max="3650"> <span>days</span>
+        <button class="act" id="btn-rigrec" type="button">Save</button>
+      </div>
+      <p class="note" id="rigrec-note">Each rig's connect and disconnect times and the IP address it connected from are kept in the ops database as an audit trail for disputes and operations, then deleted this many days after the session ends. The service terms state 90 days by default; tell your miners if you change it.</p>
+    </section>
   </div>
 </div>
 
@@ -2227,6 +2240,29 @@ $('btn-eff-add').addEventListener('click', (ev) => {
 })
 pollEff()
 setInterval(pollEff, 10000)
+
+// ---- rig records (how long rig sessions with IPs are kept) --------------
+const rigRec = { data: null }
+function renderRigRec () {
+  const d = rigRec.data
+  if (!d) return
+  $('rigrec-pill').textContent = `${d.keep_days} day${d.keep_days === 1 ? '' : 's'}` + (d.keep_days === d.default_days ? '' : ' (changed)')
+  $('rigrec-days').min = d.min_days
+  $('rigrec-days').max = d.max_days
+  $('rigrec-days').placeholder = String(d.default_days)
+  if (document.activeElement !== $('rigrec-days')) $('rigrec-days').value = d.keep_days
+}
+async function pollRigRec () {
+  try { rigRec.data = await api('api/rig-sessions'); renderRigRec() } catch (e) { /* the next poll retries */ }
+}
+$('btn-rigrec').addEventListener('click', async (ev) => {
+  const v = $('rigrec-days').value.trim(), n = Number(v)
+  if (!v || !Number.isInteger(n)) return alertMsg('Enter a whole number of days.')
+  ev.target.disabled = true
+  try { rigRec.data = await postJson('api/rig-sessions', { keep_days: n }); alertMsg('') } catch (e) { alertMsg(e.message) } finally { ev.target.disabled = false; renderRigRec() }
+})
+pollRigRec()
+setInterval(pollRigRec, 60000)
 
 // ---- direct messages (NIP-17) ------------------------------------------
 const inbox = { data: null, peer: null, draftNpub: '' }

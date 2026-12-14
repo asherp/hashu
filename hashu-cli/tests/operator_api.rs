@@ -770,6 +770,7 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
             "fixed_msat_per_pih": -3.0,
             "price_source": "astrology",
             "rig_j_per_th": { "ok.rig": 18.0, "typo.rig": 0.0 },
+            "rig_session_keep_days": 0,
         })
         .to_string(),
     )
@@ -786,6 +787,58 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
     std::fs::write(&path, "not json").unwrap();
     assert!(controls.persist_to(path.clone()).is_err());
     assert!(controls.persist_to(tmp.path().to_path_buf()).is_err());
+}
+
+/// Rig sessions (with IP addresses) are kept 90 days unless the operator
+/// sets another period; the period is checked and saved with the settings.
+/// The only test that changes the period (it is process-wide).
+#[tokio::test]
+async fn rig_session_period_defaults_to_90_days_and_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let api = start(false, Some(&path)).await;
+
+    let (code, v) = api.get("/api/rig-sessions").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({ "keep_days": 90, "default_days": 90, "min_days": 1, "max_days": 3650 })
+    );
+    for body in [
+        json!({}),
+        json!({ "keep_days": 0 }),
+        json!({ "keep_days": 3651 }),
+        json!({ "keep_days": -1 }),
+        json!({ "keep_days": 1.5 }),
+        json!({ "keep_days": "30" }),
+    ] {
+        let (code, v) = api.post("/api/rig-sessions", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+    }
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/rig-sessions")
+            .header("content-type", "application/json")
+            .body("{"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(hashu_cli::telemetry::session_keep_days(), 90);
+
+    let (code, v) = api
+        .post("/api/rig-sessions", json!({ "keep_days": 30 }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["keep_days"], 30);
+    assert_eq!(hashu_cli::telemetry::session_keep_days(), 30);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["rig_session_keep_days"], 30);
+
+    // A restart loads the saved period.
+    hashu_cli::telemetry::set_session_keep_days(90).unwrap();
+    let controls = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
+    controls.persist_to(path.clone()).unwrap();
+    assert_eq!(hashu_cli::telemetry::session_keep_days(), 30);
+    hashu_cli::telemetry::set_session_keep_days(90).unwrap();
 }
 
 /// Rig efficiency: stated per worker, checked, cleared with null, saved

@@ -22,9 +22,14 @@
 //!   relay resumes straight away reopens the same session.
 //!
 //! Sessions are keyed by rig label (the miner's authorize user) and start
-//! time. Nothing here feeds redemption metering or the reliability record.
+//! time, and record the IP address the miner connected from: the miner's
+//! own address, which a relay on a private network passes on with a
+//! [`crate::stratum::PEER_METHOD`] line ([`SessionLog::set_ip`]). They are
+//! the operator's audit trail of which rig connected from where and when.
+//! Nothing here feeds redemption metering or the reliability record.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +55,9 @@ pub struct Session {
     pub start_ms: u64,
     /// Unix ms it disconnected; `None` while connected.
     pub end_ms: Option<u64>,
+    /// IP address the miner connected from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
 }
 
 /// Every rig's sessions. See the module docs.
@@ -59,6 +67,8 @@ pub struct SessionLog {
     next: u64,
     /// The session each live connection belongs to.
     open: HashMap<ConnectionId, u64>,
+    /// Where each live connection comes from (see [`Self::set_ip`]).
+    ips: HashMap<ConnectionId, IpAddr>,
     /// Sessions saved open by an earlier run that no connection has
     /// claimed yet, with when they stop waiting (Unix ms).
     held: HashMap<u64, u64>,
@@ -77,6 +87,7 @@ impl SessionLog {
             sessions: BTreeMap::new(),
             next: 0,
             open: HashMap::new(),
+            ips: HashMap::new(),
             held: HashMap::new(),
             alive_ms: now_ms,
             since_ms: now_ms,
@@ -157,10 +168,33 @@ impl SessionLog {
                     rig: rig.to_string(),
                     start_ms,
                     end_ms: None,
+                    ip: None,
                 })
             }
         };
+        if let (Some(ip), Some(s)) = (self.ips.get(&conn), self.sessions.get_mut(&id)) {
+            s.ip = Some(ip.to_string());
+        }
         self.open.insert(conn, id);
+    }
+
+    /// Connection `conn` comes from `ip`: the TCP peer when it connects,
+    /// or the miner's own address that a relay passed on. A relay's word
+    /// counts only on a connection from loopback or a private network
+    /// (where the relay runs), so a miner connecting directly can't claim
+    /// another address.
+    pub fn set_ip(&mut self, conn: ConnectionId, ip: IpAddr, relayed: bool) {
+        if relayed && !self.ips.get(&conn).is_some_and(|p| is_local(*p)) {
+            return;
+        }
+        self.ips.insert(conn, ip);
+        if let Some(s) = self
+            .open
+            .get(&conn)
+            .and_then(|id| self.sessions.get_mut(id))
+        {
+            s.ip = Some(ip.to_string());
+        }
     }
 
     /// A relay said connection `conn` resumes a miner that connected at
@@ -203,6 +237,7 @@ impl SessionLog {
     /// Connection `conn` closed. While the daemon shuts down its sessions
     /// stay open (the miner may well still be connected to a relay).
     pub fn close(&mut self, conn: ConnectionId, now_ms: u64) {
+        self.ips.remove(&conn);
         if let Some(id) = self.open.remove(&conn) {
             if !self.shutting_down {
                 self.end(id, now_ms);
@@ -274,6 +309,20 @@ impl SessionLog {
     }
 }
 
+/// Loopback, private (RFC 1918), link-local, or IPv6 unique-local: where
+/// a relay in front of the daemon connects from.
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local(IpAddr::V4(v4));
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,12 +344,14 @@ mod tests {
                 Session {
                     rig: "a.rig1".into(),
                     start_ms: 1_000,
-                    end_ms: Some(5_000)
+                    end_ms: Some(5_000),
+                    ip: None,
                 },
                 Session {
                     rig: "a.rig1".into(),
                     start_ms: 9_000,
-                    end_ms: None
+                    end_ms: None,
+                    ip: None,
                 },
             ]
         );
@@ -327,7 +378,8 @@ mod tests {
             vec![Session {
                 rig: "a.rig1".into(),
                 start_ms: 1_000,
-                end_ms: None
+                end_ms: None,
+                ip: None,
             }]
         );
         assert_eq!(second.since_ms(), 0);
@@ -343,6 +395,7 @@ mod tests {
                 rig: "a.rig1".into(),
                 start_ms: 1_000,
                 end_ms: None,
+                ip: None,
             }],
             50_000,
             0,
@@ -355,7 +408,8 @@ mod tests {
             vec![Session {
                 rig: "a.rig1".into(),
                 start_ms: 1_000,
-                end_ms: None
+                end_ms: None,
+                ip: None,
             }]
         );
     }
@@ -369,6 +423,7 @@ mod tests {
                 rig: "a.rig1".into(),
                 start_ms: 1_000,
                 end_ms: None,
+                ip: None,
             }],
             50_000,
             0,
@@ -382,12 +437,14 @@ mod tests {
                 Session {
                     rig: "a.rig1".into(),
                     start_ms: 1_000,
-                    end_ms: Some(50_000)
+                    end_ms: Some(50_000),
+                    ip: None,
                 },
                 Session {
                     rig: "a.rig1".into(),
                     start_ms: 58_000,
-                    end_ms: None
+                    end_ms: None,
+                    ip: None,
                 },
             ]
         );
@@ -401,6 +458,7 @@ mod tests {
                 rig: "a.rig1".into(),
                 start_ms: 1_000,
                 end_ms: None,
+                ip: None,
             }],
             50_000,
             0,
@@ -414,7 +472,8 @@ mod tests {
             vec![Session {
                 rig: "a.rig1".into(),
                 start_ms: 1_000,
-                end_ms: None
+                end_ms: None,
+                ip: None,
             }]
         );
     }
@@ -430,7 +489,8 @@ mod tests {
             vec![Session {
                 rig: "a.rig1".into(),
                 start_ms: 1_000,
-                end_ms: None
+                end_ms: None,
+                ip: None,
             }]
         );
     }
@@ -448,10 +508,59 @@ mod tests {
             vec![Session {
                 rig: "a.rig1".into(),
                 start_ms: 1_000,
-                end_ms: None
+                end_ms: None,
+                ip: None,
             }]
         );
         log.close(c(2), 40_000);
         assert_eq!(log.list(41_000, 0)[0].end_ms, Some(40_000));
+    }
+
+    #[test]
+    fn records_the_miners_ip() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut log = SessionLog::new(0);
+        // Direct: the TCP peer, set before the rig is known.
+        log.set_ip(c(1), ip("203.0.113.7"), false);
+        log.open(c(1), "a.rig1", 1_000, None);
+        // A miner connecting directly can't claim another address.
+        log.set_ip(c(1), ip("198.51.100.1"), true);
+        assert_eq!(log.list(2_000, 0)[0].ip.as_deref(), Some("203.0.113.7"));
+
+        // Behind a relay on a private network: the relay's word counts,
+        // even after the session is open.
+        log.set_ip(c(2), ip("172.18.0.5"), false);
+        log.open(c(2), "a.rig2", 3_000, None);
+        log.set_ip(c(2), ip("198.51.100.9"), true);
+        let v = log.list(4_000, 0);
+        let rig2 = v.iter().find(|s| s.rig == "a.rig2").unwrap();
+        assert_eq!(rig2.ip.as_deref(), Some("198.51.100.9"));
+
+        // Closing forgets the connection, not the session's record.
+        log.close(c(2), 5_000);
+        log.set_ip(c(2), ip("198.51.100.10"), true);
+        let v = log.list(6_000, 0);
+        let rig2 = v.iter().find(|s| s.rig == "a.rig2").unwrap();
+        assert_eq!(rig2.ip.as_deref(), Some("198.51.100.9"));
+        assert_eq!(rig2.end_ms, Some(5_000));
+    }
+
+    #[test]
+    fn local_addresses() {
+        for (a, local) in [
+            ("127.0.0.1", true),
+            ("10.1.2.3", true),
+            ("172.18.0.2", true),
+            ("192.168.1.1", true),
+            ("169.254.1.1", true),
+            ("::1", true),
+            ("fd00::1", true),
+            ("::ffff:10.0.0.1", true),
+            ("203.0.113.7", false),
+            ("2001:db8::1", false),
+            ("::ffff:8.8.8.8", false),
+        ] {
+            assert_eq!(is_local(a.parse().unwrap()), local, "{a}");
+        }
     }
 }

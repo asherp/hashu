@@ -17,9 +17,12 @@
 //!   (`sessions_since`).
 //! - `hashu_rig_sessions`: when each rig connected and disconnected (see
 //!   `hashu_proxy::sessions`), so the chart tells downtime from a low
-//!   hashrate. Sessions still open at shutdown are saved open and carried
-//!   on if the rig's relay resumes them. Dropped [`KEEP_DAYS`] after they
-//!   end.
+//!   hashrate, with the IP address the rig connected from: the operator's
+//!   audit trail of which rig connected from where, to compare with a
+//!   miner's own records in a dispute. Sessions still open at shutdown are
+//!   saved open and carried on if the rig's relay resumes them. Dropped
+//!   [`session_keep_days`] after they end ([`DEFAULT_SESSION_KEEP_DAYS`]
+//!   unless the operator sets another period).
 //!
 //! Without a URL nothing is saved and the feed starts empty, as before.
 
@@ -42,6 +45,34 @@ pub const FLUSH_EVERY: Duration = Duration::from_secs(10);
 const FULL_RES_MS: u64 = 3_600_000;
 /// Samples older than this many days are dropped.
 pub const KEEP_DAYS: u64 = 30;
+/// Days ended rig sessions (with their IP addresses) are kept unless the
+/// operator sets another period (`POST /api/rig-sessions`). The service
+/// terms (deploy/terms/service-terms.md, section 5) state this default.
+pub const DEFAULT_SESSION_KEEP_DAYS: u64 = 90;
+/// Periods the operator may choose, in days.
+pub const SESSION_KEEP_DAYS_RANGE: std::ops::RangeInclusive<u64> = 1..=3650;
+
+static SESSION_KEEP_DAYS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_SESSION_KEEP_DAYS);
+
+/// Days ended rig sessions are kept now.
+pub fn session_keep_days() -> u64 {
+    SESSION_KEEP_DAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keep ended rig sessions `days` days (the next prune applies it).
+/// Refused outside [`SESSION_KEEP_DAYS_RANGE`].
+pub fn set_session_keep_days(days: u64) -> Result<(), String> {
+    if !SESSION_KEEP_DAYS_RANGE.contains(&days) {
+        return Err(format!(
+            "keep rig sessions between {} and {} days",
+            SESSION_KEEP_DAYS_RANGE.start(),
+            SESSION_KEEP_DAYS_RANGE.end()
+        ));
+    }
+    SESSION_KEEP_DAYS.store(days, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
 /// Prune once every this many flushes (10 minutes).
 const PRUNE_EVERY: u64 = 60;
 
@@ -68,6 +99,7 @@ CREATE TABLE IF NOT EXISTS hashu_rig_sessions (
     end_ms BIGINT,
     PRIMARY KEY (rig, start_ms)
 );
+ALTER TABLE hashu_rig_sessions ADD COLUMN IF NOT EXISTS ip TEXT;
 ";
 
 fn now_ms() -> u64 {
@@ -244,7 +276,7 @@ impl Telemetry {
         let from = now.saturating_sub(KEEP_CLOSED.as_millis() as u64) as i64;
         let rows = c
             .query(
-                "SELECT rig, start_ms, end_ms FROM hashu_rig_sessions \
+                "SELECT rig, start_ms, end_ms, ip FROM hashu_rig_sessions \
                  WHERE end_ms IS NULL OR end_ms >= $1 ORDER BY start_ms",
                 &[&from],
             )
@@ -255,6 +287,7 @@ impl Telemetry {
                 rig: r.get(0),
                 start_ms: r.get::<_, i64>(1) as u64,
                 end_ms: r.get::<_, Option<i64>>(2).map(|v| v as u64),
+                ip: r.get(3),
             })
             .collect();
         let alive = state("alive").await?.and_then(|v| v.parse::<u64>().ok());
@@ -354,14 +387,20 @@ impl Telemetry {
             .await?;
         let ses = tx
             .prepare(
-                "INSERT INTO hashu_rig_sessions (rig, start_ms, end_ms) VALUES ($1, $2, $3) \
-                 ON CONFLICT (rig, start_ms) DO UPDATE SET end_ms = $3",
+                "INSERT INTO hashu_rig_sessions (rig, start_ms, end_ms, ip) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (rig, start_ms) DO UPDATE SET end_ms = $3, \
+                 ip = COALESCE($4, hashu_rig_sessions.ip)",
             )
             .await?;
         for s in &sessions {
             tx.execute(
                 &ses,
-                &[&s.rig, &(s.start_ms as i64), &s.end_ms.map(|e| e as i64)],
+                &[
+                    &s.rig,
+                    &(s.start_ms as i64),
+                    &s.end_ms.map(|e| e as i64),
+                    &s.ip,
+                ],
             )
             .await?;
         }
@@ -370,9 +409,10 @@ impl Telemetry {
             let floor = now.saturating_sub(KEEP_DAYS * 86_400_000) as i64;
             tx.execute("DELETE FROM hashu_samples WHERE t_ms < $1", &[&floor])
                 .await?;
+            let session_floor = now.saturating_sub(session_keep_days() * 86_400_000) as i64;
             tx.execute(
                 "DELETE FROM hashu_rig_sessions WHERE end_ms IS NOT NULL AND end_ms < $1",
-                &[&floor],
+                &[&session_floor],
             )
             .await?;
             // One sample per minute past the first hour; only look back a
@@ -468,6 +508,7 @@ mod tests {
         let (meter, metrics, router) = parts();
         let t = Telemetry::open(&url, meter, metrics, router.clone(), Duration::from_secs(5)).await;
         let conn = ConnectionId(1);
+        router.peer(conn, "203.0.113.7".parse().unwrap(), false);
         router.assign_with(conn, Some(&serde_json::json!(["alice.rig1", "x"])));
         router.begin_shutdown();
         router.release(conn);
@@ -475,6 +516,7 @@ mod tests {
         let (before, since) = router.rig_sessions(0);
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].end_ms, None, "saved open across the restart");
+        assert_eq!(before[0].ip.as_deref(), Some("203.0.113.7"));
 
         let (meter, metrics, router2) = parts();
         let _t2 = Telemetry::open(
