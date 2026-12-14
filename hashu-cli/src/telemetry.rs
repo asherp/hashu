@@ -21,7 +21,8 @@
 //!   audit trail of which rig connected from where, to compare with a
 //!   miner's own records in a dispute. Sessions still open at shutdown are
 //!   saved open and carried on if the rig's relay resumes them. Dropped
-//!   [`SESSION_KEEP_DAYS`] after they end.
+//!   [`session_keep_days`] after they end ([`DEFAULT_SESSION_KEEP_DAYS`]
+//!   unless the operator sets another period).
 //!
 //! Without a URL nothing is saved and the feed starts empty, as before.
 
@@ -44,9 +45,34 @@ pub const FLUSH_EVERY: Duration = Duration::from_secs(10);
 const FULL_RES_MS: u64 = 3_600_000;
 /// Samples older than this many days are dropped.
 pub const KEEP_DAYS: u64 = 30;
-/// Days ended rig sessions (with their IP addresses) are kept. The
-/// service terms (deploy/terms/service-terms.md, section 7) state this.
-pub const SESSION_KEEP_DAYS: u64 = 90;
+/// Days ended rig sessions (with their IP addresses) are kept unless the
+/// operator sets another period (`POST /api/rig-sessions`). The service
+/// terms (deploy/terms/service-terms.md, section 7) state this default.
+pub const DEFAULT_SESSION_KEEP_DAYS: u64 = 90;
+/// Periods the operator may choose, in days.
+pub const SESSION_KEEP_DAYS_RANGE: std::ops::RangeInclusive<u64> = 1..=3650;
+
+static SESSION_KEEP_DAYS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_SESSION_KEEP_DAYS);
+
+/// Days ended rig sessions are kept now.
+pub fn session_keep_days() -> u64 {
+    SESSION_KEEP_DAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keep ended rig sessions `days` days (the next prune applies it).
+/// Refused outside [`SESSION_KEEP_DAYS_RANGE`].
+pub fn set_session_keep_days(days: u64) -> Result<(), String> {
+    if !SESSION_KEEP_DAYS_RANGE.contains(&days) {
+        return Err(format!(
+            "keep rig sessions between {} and {} days",
+            SESSION_KEEP_DAYS_RANGE.start(),
+            SESSION_KEEP_DAYS_RANGE.end()
+        ));
+    }
+    SESSION_KEEP_DAYS.store(days, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
 /// Prune once every this many flushes (10 minutes).
 const PRUNE_EVERY: u64 = 60;
 
@@ -383,7 +409,7 @@ impl Telemetry {
             let floor = now.saturating_sub(KEEP_DAYS * 86_400_000) as i64;
             tx.execute("DELETE FROM hashu_samples WHERE t_ms < $1", &[&floor])
                 .await?;
-            let session_floor = now.saturating_sub(SESSION_KEEP_DAYS * 86_400_000) as i64;
+            let session_floor = now.saturating_sub(session_keep_days() * 86_400_000) as i64;
             tx.execute(
                 "DELETE FROM hashu_rig_sessions WHERE end_ms IS NOT NULL AND end_ms < $1",
                 &[&session_floor],

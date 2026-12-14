@@ -117,6 +117,10 @@
 //!   there) or off; `public` publishes the view at `GET /v1/hashu/reserve`
 //!   (off by default: 404 there). Saved with the settings below.
 //!
+//! - `GET /api/rig-sessions`: how long ended rig sessions (with the IP
+//!   address each rig connected from) are kept, 90 days by default.
+//!   `POST /api/rig-sessions` `{ "keep_days": n }` sets it (1 to 3650).
+//!
 //! `POST /api/controls` settings are saved to `operator-settings.json` in the
 //! data dir and capacity to `capacity.json`, so both survive a restart; a
 //! saved value wins over its command-line flag.
@@ -366,6 +370,9 @@ struct SavedSettings {
     /// The reserve's view is public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserve_public: Option<bool>,
+    /// Days ended rig sessions (with IP addresses) are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rig_session_keep_days: Option<u64>,
 }
 
 impl MintControls {
@@ -464,6 +471,11 @@ impl MintControls {
         if let Some(on) = saved.reserve_public {
             self.reserve_public.store(on, Ordering::Relaxed);
         }
+        if let Some(d) = saved.rig_session_keep_days {
+            if let Err(e) = crate::telemetry::set_session_keep_days(d) {
+                tracing::warn!(path = %path.display(), "ignoring saved rig session period: {e}");
+            }
+        }
         match saved.price_source.as_deref().map(PriceMode::parse) {
             None => {}
             Some(Some(mode)) => {
@@ -510,6 +522,7 @@ impl MintControls {
             expired_pool: self.expired_pool.lock().unwrap().clone(),
             ehash_reserve: Some(self.ehash_reserve()),
             reserve_public: Some(self.reserve_public()),
+            rig_session_keep_days: Some(crate::telemetry::session_keep_days()),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -549,6 +562,13 @@ impl MintControls {
     pub fn set_reserve_public(&self, on: bool) {
         self.reserve_public.store(on, Ordering::Relaxed);
         self.save();
+    }
+    /// Keep ended rig sessions (with their IP addresses) `days` days, and
+    /// save.
+    pub fn set_rig_session_keep_days(&self, days: u64) -> Result<(), String> {
+        crate::telemetry::set_session_keep_days(days)?;
+        self.save();
+        Ok(())
     }
     /// The designated pool from the environment, the starting value.
     pub fn set_expired_pool_env(&self, p: Option<ExpiredPoolSetting>) {
@@ -1069,6 +1089,10 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         )
         .route("/api/expired-pool/release", post(release_expired_epoch))
         .route("/api/reserve", get(reserve).post(set_reserve))
+        .route(
+            "/api/rig-sessions",
+            get(rig_sessions_setting).post(set_rig_sessions_setting),
+        )
         .fallback(proxy_control)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
@@ -1460,6 +1484,39 @@ async fn set_reserve(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respon
         );
     }
     Json(reserve_json(&s).await).into_response()
+}
+
+/// `GET /api/rig-sessions`: how long ended rig sessions, with the IP
+/// address each rig connected from, are kept in the ops database.
+async fn rig_sessions_setting() -> Response {
+    Json(rig_sessions_json()).into_response()
+}
+
+fn rig_sessions_json() -> Value {
+    json!({
+        "keep_days": crate::telemetry::session_keep_days(),
+        "default_days": crate::telemetry::DEFAULT_SESSION_KEEP_DAYS,
+        "min_days": crate::telemetry::SESSION_KEEP_DAYS_RANGE.start(),
+        "max_days": crate::telemetry::SESSION_KEEP_DAYS_RANGE.end(),
+    })
+}
+
+/// `POST /api/rig-sessions` `{ "keep_days": n }`: keep ended rig sessions
+/// `n` days (1 to 3650). Saved with the operator settings; the next prune
+/// applies it.
+async fn set_rig_sessions_setting(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let Some(days) = v.get("keep_days").and_then(Value::as_u64) else {
+        return bad("expected { \"keep_days\": whole number of days }".into());
+    };
+    if let Err(e) = s.controls.set_rig_session_keep_days(days) {
+        return bad(e);
+    }
+    tracing::info!(days, "operator set how long rig sessions are kept");
+    Json(rig_sessions_json()).into_response()
 }
 
 /// `POST /api/expired-pool/release` `{ "epoch": n }`: release sealed epoch
