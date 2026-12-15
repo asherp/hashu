@@ -239,7 +239,7 @@ async fn miner_stays_connected_across_a_daemon_restart() {
     let sub = m.answer(s).await;
     let en1 = sub["result"][1].as_str().unwrap().to_string();
     let en2_size = sub["result"][2].as_u64().unwrap();
-    assert_eq!(en2_size, 4, "proxy hands miners its own extranonce");
+    assert_eq!(en2_size, 3, "proxy hands miners its own extranonce");
     let a = m.send("mining.authorize", json!(["alice.rig1", "x"])).await;
     assert_eq!(m.answer(a).await["result"], true);
     let job1 = m.job().await;
@@ -247,7 +247,7 @@ async fn miner_stays_connected_across_a_daemon_restart() {
     let sid = m
         .send(
             "mining.submit",
-            json!(["alice.rig1", job1, "00000001", "60000000", "00000000"]),
+            json!(["alice.rig1", job1, "000001", "60000000", "00000000"]),
         )
         .await;
     assert_eq!(m.answer(sid).await["result"], true);
@@ -274,7 +274,7 @@ async fn miner_stays_connected_across_a_daemon_restart() {
     let gap = m
         .send(
             "mining.submit",
-            json!(["alice.rig1", job1, "00000002", "60000000", "00000000"]),
+            json!(["alice.rig1", job1, "000002", "60000000", "00000000"]),
         )
         .await;
     let r = m.answer(gap).await;
@@ -289,7 +289,7 @@ async fn miner_stays_connected_across_a_daemon_restart() {
     let sid = m
         .send(
             "mining.submit",
-            json!(["alice.rig1", job2, "00000003", "60000000", "00000000"]),
+            json!(["alice.rig1", job2, "000003", "60000000", "00000000"]),
         )
         .await;
     assert_eq!(m.answer(sid).await["result"], true);

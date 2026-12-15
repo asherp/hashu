@@ -456,7 +456,7 @@ async fn redemption_switches_pool_without_reconnecting() {
     let mut m = Miner::connect(&s.proxy, Some("1fffe000"), false).await;
     assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
     // The miner gets a small proxy-owned extranonce, not the pool's.
-    assert_eq!((m.en1.len(), m.en2_size), (2, 4));
+    assert_eq!((m.en1.len(), m.en2_size), (1, 3));
 
     let cb = m.submit_on(None).await;
     expect_submit(&mut s.seen, "default", "miner.1", &cb).await;
@@ -524,9 +524,28 @@ async fn late_share_on_old_job_goes_to_old_pool() {
 }
 
 #[tokio::test]
+async fn a_four_byte_extranonce2_pool_is_switched_in_place() {
+    // Hashpool hands out 4 bytes of extranonce2: the miner's 1 + 3 fit.
+    let mut cfg = redeemer_cfg();
+    cfg.en2_size = 4;
+    let mut s = setup(cfg).await;
+    let mut m = Miner::connect(&s.proxy, None, false).await;
+    assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
+
+    open_redemption(&s, &s.redeemer.clone());
+    m.until_job("rj1").await;
+    assert_eq!(recv(&mut s.seen).await, auth("redeemer", "alice.rig"));
+    let cb = m.submit_on(None).await;
+    expect_submit(&mut s.seen, "redeemer", "alice.rig", &cb).await;
+    assert_eq!(m.submit_result().await, true);
+    // Same connection: no reconnect.
+    assert_eq!(s.metrics.connections_accepted.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn small_extranonce_pool_falls_back_to_reconnect() {
     let mut cfg = redeemer_cfg();
-    cfg.en2_size = 4; // can't hold the miner's 2 + 4 bytes
+    cfg.en2_size = 3; // can't hold the miner's 1 + 3 bytes
     let mut s = setup(cfg).await;
     let mut m = Miner::connect(&s.proxy, None, false).await;
     assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
@@ -545,7 +564,7 @@ async fn small_extranonce_pool_falls_back_to_reconnect() {
 #[tokio::test]
 async fn small_extranonce_pool_uses_set_extranonce_when_miner_supports_it() {
     let mut cfg = redeemer_cfg();
-    cfg.en2_size = 4;
+    cfg.en2_size = 3;
     let mut s = setup(cfg).await;
     let mut m = Miner::connect(&s.proxy, None, true).await;
     assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
@@ -553,7 +572,7 @@ async fn small_extranonce_pool_uses_set_extranonce_when_miner_supports_it() {
     open_redemption(&s, &s.redeemer.clone());
     m.until_job("rj1").await;
     // The miner was told the redeemer's own extranonce.
-    assert_eq!((hex::encode(&m.en1), m.en2_size), ("e1e2e3e4e5".into(), 4));
+    assert_eq!((hex::encode(&m.en1), m.en2_size), ("e1e2e3e4e5".into(), 3));
     assert_eq!(recv(&mut s.seen).await, auth("redeemer", "alice.rig"));
     let cb = m.submit_on(None).await;
     expect_submit(&mut s.seen, "redeemer", "alice.rig", &cb).await;
