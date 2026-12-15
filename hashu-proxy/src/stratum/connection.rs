@@ -1101,7 +1101,7 @@ impl Conn {
         let virt = if resumed.is_some() {
             resumed
         } else if self.ctx.seamless {
-            virtual_downstream(&up, self.ctx.conn.0 as u8).and_then(|d| {
+            virtual_downstream(&up, self.ctx.conn.0 as u16).and_then(|d| {
                 let l = rewrite_subscribe_result(line, &d)?;
                 Some((ExtranonceMap::new(up.clone(), d)?, l))
             })
