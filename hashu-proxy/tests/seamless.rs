@@ -528,26 +528,19 @@ async fn late_share_on_old_job_goes_to_old_pool() {
 }
 
 #[tokio::test]
-async fn a_miner_that_starts_on_a_four_byte_pool_switches_in_place() {
-    // Hashpool hands out 4 bytes of extranonce2: a miner starting there
-    // gets the narrow 1 + 3, which other 4-byte pools hold too.
+async fn a_miner_that_starts_on_a_four_byte_pool_sees_the_pools_own_extranonce() {
+    // Hashpool hands out 4 bytes of extranonce2. Rigs (Bitaxe, BG02) were
+    // seen submitting 4 bytes even when told 3 (live 12-15), so a rig
+    // that starts there gets the pool's own values, untranslated.
     let mut dcfg = default_cfg();
     dcfg.en2_size = 4;
-    let mut rcfg = redeemer_cfg();
-    rcfg.en2_size = 4;
-    let mut s = setup_with(dcfg, rcfg).await;
+    let mut s = setup_with(dcfg, redeemer_cfg()).await;
     let mut m = Miner::connect(&s.proxy, None, false).await;
     assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
-    assert_eq!((m.en1.len(), m.en2_size), (1, 3));
-
-    open_redemption(&s, &s.redeemer.clone());
-    m.until_job("rj1").await;
-    assert_eq!(recv(&mut s.seen).await, auth("redeemer", "alice.rig"));
+    assert_eq!((hex::encode(&m.en1), m.en2_size), ("d0d0d0d0".into(), 4));
     let cb = m.submit_on(None).await;
-    expect_submit(&mut s.seen, "redeemer", "alice.rig", &cb).await;
+    expect_submit(&mut s.seen, "default", "miner.1", &cb).await;
     assert_eq!(m.submit_result().await, true);
-    // Same connection: no reconnect.
-    assert_eq!(s.metrics.connections_accepted.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -565,6 +558,8 @@ async fn small_extranonce_pool_falls_back_to_reconnect() {
     m.wait_closed().await;
     let mut m = Miner::connect(&s.proxy, None, false).await;
     assert_eq!(recv(&mut s.seen).await, auth("redeemer", "alice.rig"));
+    // Back on the 4-byte pool's own extranonce, untranslated.
+    assert_eq!((hex::encode(&m.en1), m.en2_size), ("e1e2e3e4e5".into(), 4));
     let cb = m.submit_on(None).await;
     expect_submit(&mut s.seen, "redeemer", "alice.rig", &cb).await;
 }
