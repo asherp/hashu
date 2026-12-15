@@ -497,8 +497,17 @@ async fn duplicate_rejects_do_not_fail_the_pool_over() {
 }
 
 #[tokio::test]
+async fn stale_rejects_right_after_a_new_session_do_not_fail_the_pool_over() {
+    // Late work on old jobs is expected for a few seconds after a
+    // reconnect, switch or new block.
+    assert!(!twelve_rejects_move_the_miner(serde_json::json!([21, "Stale share", null])).await);
+}
+
+#[tokio::test]
 async fn other_rejects_fail_the_pool_over() {
-    assert!(twelve_rejects_move_the_miner(serde_json::json!([21, "Stale share", null])).await);
+    assert!(
+        twelve_rejects_move_the_miner(serde_json::json!([24, "Unauthorized worker", null])).await
+    );
 }
 
 #[tokio::test]

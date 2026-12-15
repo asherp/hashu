@@ -434,6 +434,9 @@ struct Leg {
     /// The latest shares this pool accepted on this session, so a rig's
     /// re-send of one is answered here instead of going back to the pool.
     accepted: std::collections::VecDeque<ShareKey>,
+    /// When this session started or the pool last sent a clean job: for
+    /// [`SETTLE_GRACE`] after it, late shares on old work don't count.
+    settled_from: Instant,
 }
 
 impl Leg {
@@ -451,6 +454,7 @@ impl Leg {
             reject_streak: 0,
             last_reject: None,
             accepted: std::collections::VecDeque::new(),
+            settled_from: Instant::now(),
         }
     }
 
@@ -502,6 +506,9 @@ impl Leg {
     /// share, rebuild its header and credit the redemption the share was
     /// sent for (which also appends it to that redemption's tree). Returns an accepted share's difficulty.
     fn ingest_pool(&mut self, line: &str, ctx: &Ctx) -> Option<f64> {
+        if is_clean_notify(line) {
+            self.settled_from = Instant::now();
+        }
         self.session.try_absorb_subscribe_response(line);
         match self.session.ingest(line, Direction::P2M) {
             SessionEvent::SubmitRejected {
@@ -516,7 +523,7 @@ impl Leg {
                 // such as the BG02 re-send shares they missed the answer
                 // to after a reconnect): no sign the pool refuses work, so
                 // it neither counts toward nor breaks the streak.
-                if !is_duplicate_reject(reason.as_deref()) {
+                if counts_toward_failover(reason.as_deref(), self.settled_from.elapsed()) {
                     self.reject_streak = self.reject_streak.saturating_add(1);
                     self.last_reject.clone_from(&reason);
                 }
@@ -851,6 +858,49 @@ async fn relay(
 
 /// Accepted shares a leg remembers for [`Leg::is_resend`].
 const ACCEPTED_KEPT: usize = 64;
+
+/// After a new pool session or a clean job, how long a rig's late shares
+/// on the old work (stale, unknown job, below a raised difficulty) are
+/// expected and don't count toward [`REJECT_LIMIT`].
+const SETTLE_GRACE: Duration = Duration::from_secs(10);
+
+/// Whether a reject with `reason`, `since` the session started or the
+/// last clean job, is a sign the pool refuses the work: not a duplicate
+/// (work it already took), and not late work on an old job inside
+/// [`SETTLE_GRACE`].
+fn counts_toward_failover(reason: Option<&str>, since: Duration) -> bool {
+    !is_duplicate_reject(reason) && !(since < SETTLE_GRACE && is_late_work_reject(reason))
+}
+
+/// A reject any rig sends a few of right after a reconnect, switch or new
+/// block: stale / job not found (error 21) or low difficulty (23).
+fn is_late_work_reject(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| {
+        let r = r.trim().to_ascii_lowercase();
+        r == "[21]"
+            || r == "[23]"
+            || [
+                "stale",
+                "job not found",
+                "unknown job",
+                "low difficulty",
+                "above target",
+            ]
+            .iter()
+            .any(|w| r.contains(w))
+    })
+}
+
+/// A pool's `mining.notify` with clean_jobs set.
+fn is_clean_notify(line: &str) -> bool {
+    parse(line).is_some_and(|v| {
+        v.get("method").and_then(Value::as_str) == Some("mining.notify")
+            && v.get("params")
+                .and_then(|p| p.get(8))
+                .and_then(Value::as_bool)
+                == Some(true)
+    })
+}
 
 /// A pool's "duplicate share" answer (stratum error 22, or its text).
 fn is_duplicate_reject(reason: Option<&str>) -> bool {
@@ -1504,6 +1554,39 @@ fn response_id(line: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_work_rejects_count_only_after_the_grace() {
+        use super::{counts_toward_failover as counts, SETTLE_GRACE};
+        use std::time::Duration;
+        let early = Duration::from_secs(2);
+        let late = SETTLE_GRACE + Duration::from_secs(1);
+        for r in [
+            "Stale share",
+            "Job not found",
+            "[21]",
+            "Low difficulty share",
+            "[23]",
+        ] {
+            assert!(!counts(Some(r), early), "{r} early");
+            assert!(counts(Some(r), late), "{r} late");
+        }
+        // Duplicates never count; other reasons always do.
+        assert!(!counts(Some("duplicate share"), late));
+        assert!(counts(Some("unauthorized worker"), early));
+        assert!(counts(None, early));
+    }
+
+    #[test]
+    fn clean_notifies_are_spotted() {
+        assert!(super::is_clean_notify(
+            r#"{"id":null,"method":"mining.notify","params":["j","p","c1","c2",[],"v","b","t",true]}"#
+        ));
+        assert!(!super::is_clean_notify(
+            r#"{"id":null,"method":"mining.notify","params":["j","p","c1","c2",[],"v","b","t",false]}"#
+        ));
+        assert!(!super::is_clean_notify(r#"{"id":1,"result":true}"#));
+    }
+
     #[test]
     fn duplicates_are_told_apart() {
         use super::is_duplicate_reject as dup;
