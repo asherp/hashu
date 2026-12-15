@@ -500,3 +500,57 @@ async fn duplicate_rejects_do_not_fail_the_pool_over() {
 async fn other_rejects_fail_the_pool_over() {
     assert!(twelve_rejects_move_the_miner(serde_json::json!([21, "Stale share", null])).await);
 }
+
+#[tokio::test]
+async fn a_resent_accepted_share_is_answered_without_the_pool() {
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let default_pool = fake_pool("default", 1.0, tx.clone()).await;
+    let pool = fake_pool("redeemer", 256.0, tx).await;
+    let ledger = Arc::new(RedemptionLedger::new());
+    let id = RedemptionId::from_bytes([6; 16]);
+    ledger
+        .open(Redemption::new(
+            id,
+            4,
+            format!("stratum+tcp://{pool}"),
+            "alice.rig".into(),
+        ))
+        .unwrap();
+    let router = Arc::new(
+        Router::new(default_pool, ledger.clone())
+            .with_private_pools(true)
+            .with_switch_mode(SwitchMode::Reconnect),
+    );
+    let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
+    let proxy = spawn_proxy(router, Some(credit)).await;
+
+    let mut m = Miner::connect(&proxy).await;
+    assert_eq!(
+        seen.recv().await.unwrap(),
+        seen_auth("redeemer", "alice.rig")
+    );
+    let share = |rid: u32| {
+        format!(
+            r#"{{"id":{rid},"method":"mining.submit","params":["miner.1","job1","00000000","60000000","0000abcd"]}}"#
+        )
+    };
+    m.send(&share(10)).await;
+    assert!(m.line().await.unwrap().contains("true"));
+    assert_eq!(seen.recv().await.unwrap().1, "mining.submit");
+    // The BG02 re-sends it with fresh ids: answered "accepted" here, with
+    // the rig's own id, and never sent to the pool.
+    for rid in 11..14 {
+        m.send(&share(rid)).await;
+        let l: Value = serde_json::from_str(m.line().await.unwrap().trim()).unwrap();
+        assert_eq!(l["id"], rid);
+        assert_eq!(l["result"], true);
+    }
+    // A new share still goes through.
+    m.submit(20).await;
+    assert!(m.line().await.unwrap().contains("true"));
+    let next = seen.recv().await.unwrap();
+    assert_eq!(next.1, "mining.submit");
+    assert!(seen.try_recv().is_err(), "no re-send reached the pool");
+    // Credited once per real share.
+    assert_eq!(ledger.get(&id).unwrap().delivered_tih(), 2);
+}

@@ -62,7 +62,7 @@ use super::extranonce::{
 use super::header::{build_block_header, SubmitFields};
 use super::observe::{observe_line, Direction, PendingSubmits};
 use super::replay::{force_clean, JobGate, PoolLine};
-use super::session::{SessionEvent, SessionState};
+use super::session::{submit_key, SessionEvent, SessionState, ShareKey};
 use super::startdiff::{floor_set_difficulty, password_with_difficulty, WorkRate};
 use crate::credit::{ConnectionId, CreditContext, ShareEvidence};
 use crate::router::{Route, Router, Signal, SwitchMode, REJECT_LIMIT};
@@ -431,6 +431,9 @@ struct Leg {
     reject_streak: u32,
     /// The pool's reason for the latest rejected share, if it gave one.
     last_reject: Option<String>,
+    /// The latest shares this pool accepted on this session, so a rig's
+    /// re-send of one is answered here instead of going back to the pool.
+    accepted: std::collections::VecDeque<ShareKey>,
 }
 
 impl Leg {
@@ -447,12 +450,29 @@ impl Leg {
             submits: HashMap::new(),
             reject_streak: 0,
             last_reject: None,
+            accepted: std::collections::VecDeque::new(),
         }
     }
 
     async fn send(&mut self, line: &str) -> io::Result<()> {
         self.w.write_all(line.as_bytes()).await?;
         self.w.flush().await
+    }
+
+    /// `line` (a miner's submit) re-sends a share this pool already
+    /// accepted on this session.
+    fn is_resend(&self, line: &str) -> bool {
+        if self.accepted.is_empty() {
+            return false;
+        }
+        let up = self.upstream_line(line);
+        parse(&up)
+            .and_then(|v| {
+                v.get("params")
+                    .and_then(Value::as_array)
+                    .and_then(|p| submit_key(p))
+            })
+            .is_some_and(|k| self.accepted.contains(&k))
     }
 
     /// A miner line as this leg's pool should see it: redeemer's worker
@@ -575,6 +595,10 @@ impl Leg {
                 // tree, so every credited hash has a leaf behind it
                 // (§4.7.2).
                 self.reject_streak = 0;
+                if self.accepted.len() == ACCEPTED_KEPT {
+                    self.accepted.pop_front();
+                }
+                self.accepted.push_back(submit.key());
                 let (bound, pool) = self.submits.remove(&id).unwrap_or_default();
                 if let Some(credit) = &ctx.credit {
                     credit.credit_accepted_on(
@@ -825,6 +849,9 @@ async fn relay(
     Ok(())
 }
 
+/// Accepted shares a leg remembers for [`Leg::is_resend`].
+const ACCEPTED_KEPT: usize = 64;
+
 /// A pool's "duplicate share" answer (stratum error 22, or its text).
 fn is_duplicate_reject(reason: Option<&str>) -> bool {
     reason.is_some_and(|r| {
@@ -875,8 +902,27 @@ impl Conn {
     }
 
     async fn on_miner_line(&mut self, line: &str) -> io::Result<()> {
-        observe_line(line, Direction::M2P, &self.pending, &self.ctx.metrics);
         let v = parse(line);
+        // A rig re-sending a share the pool already took (a Magic Miner
+        // BG02 does after a reconnect): answer it here, so the pool never
+        // sees the duplicate and counts it against the connection.
+        if v.as_ref()
+            .and_then(|v| v.get("method"))
+            .and_then(Value::as_str)
+            == Some("mining.submit")
+            && self.cur.is_resend(line)
+        {
+            let id = v
+                .as_ref()
+                .and_then(|v| v.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            tracing::info!(conn = %self.ctx.conn, ?id, "rig re-sent a share the pool already accepted; answered here");
+            let l = json!({"id": id, "result": true, "error": null});
+            self.mw.write_all(format!("{l}\n").as_bytes()).await?;
+            return self.mw.flush().await;
+        }
+        observe_line(line, Direction::M2P, &self.pending, &self.ctx.metrics);
         let method = v
             .as_ref()
             .and_then(|v| v.get("method"))
