@@ -21,16 +21,24 @@
 //! The miner builds exactly the upstream's coinbase, and the proxy
 //! rewrites each `mining.submit`'s extranonce2 to `en1_D || en2_miner ||
 //! pad`. This works for any upstream whose `extranonce2` is at least
-//! `len(en1_D) + size_D` bytes. [`virtual_downstream`] keeps that small
-//! (2 + 4 bytes) so most pools qualify.
+//! `len(en1_D) + size_D` bytes. [`virtual_downstream`] keeps that small:
+//! 2 + 4 bytes when the first pool gives 6 or more, else 1 + 3 so a rig
+//! that starts on a 4-byte pool (Hashpool) can still be moved in place.
 
 use serde_json::Value;
 
 /// Length of the proxy-owned extranonce1 handed to miners.
 pub const VIRTUAL_EN1_LEN: usize = 2;
 /// extranonce2 size handed to miners. Four bytes is plenty for an ASIC
-/// that also rolls nonce, ntime and version bits.
+/// that also rolls nonce, ntime and version bits, and leaves room for a
+/// rented-hashrate proxy that splits it further.
 pub const VIRTUAL_EN2_SIZE: usize = 4;
+/// The narrow form, for a first pool with under 6 bytes of extranonce2:
+/// 1-byte extranonce1 (each miner connection has its own pool session, so
+/// it need not be unique) and 3 bytes of extranonce2, still 16 million
+/// work ranges per job.
+pub const NARROW_EN1_LEN: usize = 1;
+pub const NARROW_EN2_SIZE: usize = 3;
 
 /// One side's extranonce parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,12 +58,15 @@ impl Extranonce {
 /// `up`, or `None` if `up`'s extranonce2 is too small to carve a
 /// downstream out of (the miner then sees `up` itself).
 pub fn virtual_downstream(up: &Extranonce, tag: u16) -> Option<Extranonce> {
-    if up.en2_size < VIRTUAL_EN1_LEN + VIRTUAL_EN2_SIZE {
-        return None;
+    if up.en2_size >= VIRTUAL_EN1_LEN + VIRTUAL_EN2_SIZE {
+        return Some(Extranonce {
+            en1: tag.to_be_bytes().to_vec(),
+            en2_size: VIRTUAL_EN2_SIZE,
+        });
     }
-    Some(Extranonce {
-        en1: tag.to_be_bytes().to_vec(),
-        en2_size: VIRTUAL_EN2_SIZE,
+    (up.en2_size >= NARROW_EN1_LEN + NARROW_EN2_SIZE).then(|| Extranonce {
+        en1: vec![tag as u8],
+        en2_size: NARROW_EN2_SIZE,
     })
 }
 
@@ -212,7 +223,13 @@ mod tests {
 
     #[test]
     fn virtual_downstream_needs_room() {
-        assert_eq!(virtual_downstream(&x("abcdef01", 4), 7), None);
+        assert_eq!(virtual_downstream(&x("abcdef01", 3), 7), None);
+        // Under 6 bytes (Hashpool's 4): the narrow 1 + 3.
+        assert_eq!(
+            virtual_downstream(&x("abcdef01", 4), 0x0107),
+            Some(x("07", 3))
+        );
+        assert_eq!(virtual_downstream(&x("abcdef01", 5), 7), Some(x("07", 3)));
         assert_eq!(virtual_downstream(&x("abcdef01", 8), 7), Some(x("0007", 4)));
         assert_eq!(virtual_downstream(&x("ab", 6), 0x0102), Some(x("0102", 4)));
     }
@@ -223,6 +240,8 @@ mod tests {
         assert!(ExtranonceMap::new(x("aabbccdd", 8), down.clone()).is_some());
         assert!(ExtranonceMap::new(x("aabbccdd", 6), down.clone()).is_some());
         assert!(ExtranonceMap::new(x("aabbccdd", 4), down.clone()).is_none());
+        // The narrow form fits a 4-byte pool.
+        assert!(ExtranonceMap::new(x("aabbccdd", 4), x("07", 3)).is_some());
         // Same values both sides: identity even though 4 < 6.
         let id = ExtranonceMap::new(x("aabbccdd", 4), x("aabbccdd", 4)).unwrap();
         assert!(id.is_identity());

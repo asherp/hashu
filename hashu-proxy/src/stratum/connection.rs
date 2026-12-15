@@ -62,7 +62,7 @@ use super::extranonce::{
 use super::header::{build_block_header, SubmitFields};
 use super::observe::{observe_line, Direction, PendingSubmits};
 use super::replay::{force_clean, JobGate, PoolLine};
-use super::session::{SessionEvent, SessionState};
+use super::session::{submit_key, SessionEvent, SessionState, ShareKey};
 use super::startdiff::{floor_set_difficulty, password_with_difficulty, WorkRate};
 use crate::credit::{ConnectionId, CreditContext, ShareEvidence};
 use crate::router::{Route, Router, Signal, SwitchMode, REJECT_LIMIT};
@@ -252,7 +252,7 @@ pub async fn proxy_routed_connection(
                         error = %e,
                         "redeemer's pool unreachable; trying its next fallback pool, else the default pool",
                     );
-                    route = router.fail_over(conn);
+                    route = router.fail_over(conn, &format!("can't connect: {e}"));
                 }
                 Err(e) => {
                     return Err(e)
@@ -429,6 +429,14 @@ struct Leg {
     submits: HashMap<i64, Bound>,
     /// Shares rejected in a row since the last accepted one.
     reject_streak: u32,
+    /// The pool's reason for the latest rejected share, if it gave one.
+    last_reject: Option<String>,
+    /// The latest shares this pool accepted on this session, so a rig's
+    /// re-send of one is answered here instead of going back to the pool.
+    accepted: std::collections::VecDeque<ShareKey>,
+    /// When this session started or the pool last sent a clean job: for
+    /// [`SETTLE_GRACE`] after it, late shares on old work don't count.
+    settled_from: Instant,
 }
 
 impl Leg {
@@ -444,12 +452,31 @@ impl Leg {
             map: None,
             submits: HashMap::new(),
             reject_streak: 0,
+            last_reject: None,
+            accepted: std::collections::VecDeque::new(),
+            settled_from: Instant::now(),
         }
     }
 
     async fn send(&mut self, line: &str) -> io::Result<()> {
         self.w.write_all(line.as_bytes()).await?;
         self.w.flush().await
+    }
+
+    /// `line` (a miner's submit) re-sends a share this pool already
+    /// accepted on this session.
+    fn is_resend(&self, line: &str) -> bool {
+        if self.accepted.is_empty() {
+            return false;
+        }
+        let up = self.upstream_line(line);
+        parse(&up)
+            .and_then(|v| {
+                v.get("params")
+                    .and_then(Value::as_array)
+                    .and_then(|p| submit_key(p))
+            })
+            .is_some_and(|k| self.accepted.contains(&k))
     }
 
     /// A miner line as this leg's pool should see it: redeemer's worker
@@ -479,6 +506,9 @@ impl Leg {
     /// share, rebuild its header and credit the redemption the share was
     /// sent for (which also appends it to that redemption's tree). Returns an accepted share's difficulty.
     fn ingest_pool(&mut self, line: &str, ctx: &Ctx) -> Option<f64> {
+        if is_clean_notify(line) {
+            self.settled_from = Instant::now();
+        }
         self.session.try_absorb_subscribe_response(line);
         match self.session.ingest(line, Direction::P2M) {
             SessionEvent::SubmitRejected {
@@ -489,7 +519,14 @@ impl Leg {
                 reason,
             } => {
                 let (bound, _pool) = self.submits.remove(&id).unwrap_or_default();
-                self.reject_streak = self.reject_streak.saturating_add(1);
+                // A duplicate is work the pool already credited (rigs
+                // such as the BG02 re-send shares they missed the answer
+                // to after a reconnect): no sign the pool refuses work, so
+                // it neither counts toward nor breaks the streak.
+                if counts_toward_failover(reason.as_deref(), self.settled_from.elapsed()) {
+                    self.reject_streak = self.reject_streak.saturating_add(1);
+                    self.last_reject.clone_from(&reason);
+                }
                 if let (Some(credit), Some(rid)) = (&ctx.credit, bound) {
                     // Kept for the redeemer's wallet; never credited.
                     let header = match (job, extranonce1) {
@@ -565,6 +602,10 @@ impl Leg {
                 // tree, so every credited hash has a leaf behind it
                 // (§4.7.2).
                 self.reject_streak = 0;
+                if self.accepted.len() == ACCEPTED_KEPT {
+                    self.accepted.pop_front();
+                }
+                self.accepted.push_back(submit.key());
                 let (bound, pool) = self.submits.remove(&id).unwrap_or_default();
                 if let Some(credit) = &ctx.credit {
                     credit.credit_accepted_on(
@@ -815,6 +856,69 @@ async fn relay(
     Ok(())
 }
 
+/// Accepted shares a leg remembers for [`Leg::is_resend`].
+const ACCEPTED_KEPT: usize = 64;
+
+/// After a new pool session or a clean job, how long a rig's late shares
+/// on the old work (stale, unknown job, below a raised difficulty) are
+/// expected and don't count toward [`REJECT_LIMIT`].
+const SETTLE_GRACE: Duration = Duration::from_secs(10);
+
+/// Whether a reject with `reason`, `since` the session started or the
+/// last clean job, is a sign the pool refuses the work: not a duplicate
+/// (work it already took), and not late work on an old job inside
+/// [`SETTLE_GRACE`].
+fn counts_toward_failover(reason: Option<&str>, since: Duration) -> bool {
+    !is_duplicate_reject(reason) && !(since < SETTLE_GRACE && is_late_work_reject(reason))
+}
+
+/// A reject any rig sends a few of right after a reconnect, switch or new
+/// block: stale / job not found (error 21) or low difficulty (23).
+fn is_late_work_reject(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| {
+        let r = r.trim().to_ascii_lowercase();
+        r == "[21]"
+            || r == "[23]"
+            || [
+                "stale",
+                "job not found",
+                "unknown job",
+                "low difficulty",
+                "above target",
+            ]
+            .iter()
+            .any(|w| r.contains(w))
+    })
+}
+
+/// A pool's `mining.notify` with clean_jobs set.
+fn is_clean_notify(line: &str) -> bool {
+    parse(line).is_some_and(|v| {
+        v.get("method").and_then(Value::as_str) == Some("mining.notify")
+            && v.get("params")
+                .and_then(|p| p.get(8))
+                .and_then(Value::as_bool)
+                == Some(true)
+    })
+}
+
+/// A pool's "duplicate share" answer (stratum error 22, or its text).
+fn is_duplicate_reject(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| {
+        let r = r.trim();
+        r == "[22]" || r.to_ascii_lowercase().contains("duplicate")
+    })
+}
+
+/// Why a pool that rejected [`REJECT_LIMIT`] shares in a row was dropped,
+/// with the pool's own words for the last one when it gave any.
+fn reject_streak_reason(last: Option<&str>) -> String {
+    match last.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => format!("{REJECT_LIMIT} shares rejected in a row ({r})"),
+        None => format!("{REJECT_LIMIT} shares rejected in a row"),
+    }
+}
+
 impl Conn {
     /// The current pool failed while serving a redemption: let the router
     /// fail it over to the redemption's next pool.
@@ -848,8 +952,27 @@ impl Conn {
     }
 
     async fn on_miner_line(&mut self, line: &str) -> io::Result<()> {
-        observe_line(line, Direction::M2P, &self.pending, &self.ctx.metrics);
         let v = parse(line);
+        // A rig re-sending a share the pool already took (a Magic Miner
+        // BG02 does after a reconnect): answer it here, so the pool never
+        // sees the duplicate and counts it against the connection.
+        if v.as_ref()
+            .and_then(|v| v.get("method"))
+            .and_then(Value::as_str)
+            == Some("mining.submit")
+            && self.cur.is_resend(line)
+        {
+            let id = v
+                .as_ref()
+                .and_then(|v| v.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            tracing::info!(conn = %self.ctx.conn, ?id, "rig re-sent a share the pool already accepted; answered here");
+            let l = json!({"id": id, "result": true, "error": null});
+            self.mw.write_all(format!("{l}\n").as_bytes()).await?;
+            return self.mw.flush().await;
+        }
+        observe_line(line, Direction::M2P, &self.pending, &self.ctx.metrics);
         let method = v
             .as_ref()
             .and_then(|v| v.get("method"))
@@ -948,7 +1071,7 @@ impl Conn {
             self.work.accepted(Instant::now(), d);
         }
         if self.cur.reject_streak == REJECT_LIMIT {
-            self.report_pool_failed(&format!("{REJECT_LIMIT} shares rejected in a row"));
+            self.report_pool_failed(&reject_streak_reason(self.cur.last_reject.as_deref()));
         }
         let v = parse(line);
         let method = v
@@ -1153,7 +1276,7 @@ impl Conn {
                     "switch to new pool failed; miner stays on current pool",
                 );
                 if let Some(r) = &self.ctx.router {
-                    r.switch_failed(self.ctx.conn, &sw.target);
+                    r.switch_failed(self.ctx.conn, &sw.target, &why);
                 }
                 // Leaving the default pool can wait; leaving a finished
                 // redemption can't, so if even the default pool failed,
@@ -1427,4 +1550,67 @@ fn response_id(line: &str) -> Option<i64> {
         return None;
     }
     v.get("id").and_then(|x| x.as_i64())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn late_work_rejects_count_only_after_the_grace() {
+        use super::{counts_toward_failover as counts, SETTLE_GRACE};
+        use std::time::Duration;
+        let early = Duration::from_secs(2);
+        let late = SETTLE_GRACE + Duration::from_secs(1);
+        for r in [
+            "Stale share",
+            "Job not found",
+            "[21]",
+            "Low difficulty share",
+            "[23]",
+        ] {
+            assert!(!counts(Some(r), early), "{r} early");
+            assert!(counts(Some(r), late), "{r} late");
+        }
+        // Duplicates never count; other reasons always do.
+        assert!(!counts(Some("duplicate share"), late));
+        assert!(counts(Some("unauthorized worker"), early));
+        assert!(counts(None, early));
+    }
+
+    #[test]
+    fn clean_notifies_are_spotted() {
+        assert!(super::is_clean_notify(
+            r#"{"id":null,"method":"mining.notify","params":["j","p","c1","c2",[],"v","b","t",true]}"#
+        ));
+        assert!(!super::is_clean_notify(
+            r#"{"id":null,"method":"mining.notify","params":["j","p","c1","c2",[],"v","b","t",false]}"#
+        ));
+        assert!(!super::is_clean_notify(r#"{"id":1,"result":true}"#));
+    }
+
+    #[test]
+    fn duplicates_are_told_apart() {
+        use super::is_duplicate_reject as dup;
+        assert!(dup(Some("duplicate share")));
+        assert!(dup(Some("Duplicate share")));
+        assert!(dup(Some(" [22] ")));
+        assert!(!dup(Some("Stale share")));
+        assert!(!dup(Some("[21]")));
+        assert!(!dup(None));
+    }
+
+    #[test]
+    fn reject_streak_reason_quotes_the_pool() {
+        assert_eq!(
+            super::reject_streak_reason(Some("Stale share")),
+            "10 shares rejected in a row (Stale share)"
+        );
+        assert_eq!(
+            super::reject_streak_reason(Some("  ")),
+            "10 shares rejected in a row"
+        );
+        assert_eq!(
+            super::reject_streak_reason(None),
+            "10 shares rejected in a row"
+        );
+    }
 }

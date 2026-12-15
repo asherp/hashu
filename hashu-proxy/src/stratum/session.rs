@@ -71,7 +71,26 @@ pub struct PendingSubmit {
     pub submitted_ms: Option<u64>,
 }
 
+/// What makes a share the same share: its job, extranonce2, ntime, nonce
+/// and version bits.
+pub type ShareKey = (String, Vec<u8>, u32, u32, Option<u32>);
+
+/// The [`ShareKey`] of a `mining.submit`'s params, if they parse.
+pub fn submit_key(params: &[Value]) -> Option<ShareKey> {
+    parse_submit_params(params, None).map(|p| p.key())
+}
+
 impl PendingSubmit {
+    pub fn key(&self) -> ShareKey {
+        (
+            self.job_id.clone(),
+            self.extranonce2.clone(),
+            self.ntime,
+            self.nonce,
+            self.version_mask,
+        )
+    }
+
     /// The difficulty this share is worth: of the candidates (the one at
     /// submit and the one its job was issued under), the highest whose
     /// target `header` meets. `None` when it meets neither (or there is

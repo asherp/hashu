@@ -2427,6 +2427,11 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
                 "tih": tih,
             })).collect::<Vec<_>>(),
             "serving_pool_url": serving.map(|i| pools[i].pool_url.clone()),
+            // Its worker there, and why the rigs left the pool before it.
+            "serving_worker_name": serving.map(|i| pools[i].worker_name.clone()),
+            "serving_pool_reason": serving
+                .filter(|i| *i > 0)
+                .and_then(|_| s.ledger.pool_fault(rid)),
             "amount_tih": r.amount_tih,
             "floor_tih": r.floor_tih,
             "filled_tih": filled,
@@ -3300,6 +3305,22 @@ mod tests {
             s.ledger.set_serving_pools([(rid, 1)].into_iter().collect());
             let st = redemption_json(&s, &rid).unwrap();
             assert_eq!(st["serving_pool_url"], "stratum+ssl://backup.example:443");
+            assert_eq!(st["serving_worker_name"], "alice.b");
+            assert_eq!(st["serving_pool_reason"], Value::Null);
+            s.ledger.set_pool_faults(
+                [(rid, "10 shares rejected in a row (stale)".to_string())]
+                    .into_iter()
+                    .collect(),
+            );
+            let st = redemption_json(&s, &rid).unwrap();
+            assert_eq!(
+                st["serving_pool_reason"],
+                "10 shares rejected in a row (stale)"
+            );
+            // Back on the primary: no reason shown.
+            s.ledger.set_serving_pools([(rid, 0)].into_iter().collect());
+            let st = redemption_json(&s, &rid).unwrap();
+            assert_eq!(st["serving_pool_reason"], Value::Null);
 
             // A bad backup is a 400 before any payment.
             let bad = Bytes::from(
