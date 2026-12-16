@@ -1,0 +1,78 @@
+# After a release (dev merged into main with a merge commit), version it:
+# scripts/release.cjs sets the workspace version (YEAR.MMDD.N) in
+# Cargo.toml/Cargo.lock and heads the release's CHANGELOG.md entries with
+# it. Committed to main as "Release <version>", then main is merged back
+# into dev. Pushes made with the workflow token start no workflows, so the
+# commit neither rebuilds nor redeploys. Then the crates are published to
+# crates.io at that commit (needs the CARGO_REGISTRY_TOKEN secret, as
+# release-crates.yml, which stays for manual dry runs).
+
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.repository == 'asherp/hashu'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Version the release
+        id: version
+        run: |
+          set -euo pipefail
+          v=$(node scripts/release.cjs "${{ github.sha }}")
+          if [ -z "$v" ] || git diff --quiet; then
+            echo "Not a release merge, or nothing to change."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "Release $v"
+          git push origin HEAD:main
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git fetch -q origin dev
+          git checkout -q -B dev origin/dev
+          git merge -q --no-edit main
+          git push origin dev
+
+  publish:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Install protoc (cdk-signatory build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Publish ${{ needs.version.outputs.version }} to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::set the CARGO_REGISTRY_TOKEN secret (crates.io token, publish-update scope)"
+            exit 1
+          fi
+          cargo publish --workspace --locked

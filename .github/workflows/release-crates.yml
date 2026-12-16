@@ -1,4 +1,6 @@
-# Publishes the workspace crates to crates.io.
+# Publishes the workspace crates to crates.io. Releases (dev merged into
+# main) publish automatically from release.yml; this is for dry runs and
+# manual publishes.
 #
 # Trigger: push a tag `vX.Y.Z` that matches `[workspace.package] version` in
 # Cargo.toml (and the internal `version =` pins in [workspace.dependencies]).
