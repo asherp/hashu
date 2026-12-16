@@ -47,9 +47,11 @@ jobs:
     runs-on: ubuntu-latest
     # The ops-database tests (hashu-cli telemetry) run against this; they
     # skip themselves when HASHU_TEST_OPS_DB is unset, as on a laptop.
+    # Docker's official image via AWS's mirror: Docker Hub refuses
+    # unauthenticated pulls when it rate-limits runners.
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
@@ -87,7 +89,7 @@ jobs:
     # skip themselves when HASHU_TEST_OPS_DB is unset, as on a laptop.
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
