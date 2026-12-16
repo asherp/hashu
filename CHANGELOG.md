@@ -3,902 +3,902 @@
 What changed in the mine (hashu), newest first, per release. A PR adds an
 entry at the top, above any release heading: `- #<PR> <headline>`, then up
 to three indented `  - <detail>` bullets. After each release (dev merged
-into main), a workflow heads its entries with `## <version>` (calendar
-version, YYYY.MM.DD.N). Earlier entries are merge titles, versioned the
-same way.
+into main), a workflow heads its entries with `## <version>`, the crate
+version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
+merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-## 2026.12.15.2
+## 2026.1215.2
 
 - #265 Rigs on a 4-byte pool see its own extranonce again (revert narrow 1+3)
 
-## 2026.12.15.1
+## 2026.1215.1
 
 - #264 Don't fail over on duplicate shares; say why a redemption moved pools
 
-## 2026.12.14.4
+## 2026.1214.4
 
 - #263 Expired epochs pay ehash only: no 1:1 roll forward
 
-## 2026.12.14.3
+## 2026.1214.3
 
 - #262 Operator sets the seller and terms values (env = defaults)
 
-## 2026.12.14.2
+## 2026.1214.2
 
 - #261 Hashu contacts, final service terms, rig IP audit trail
 
-## 2026.12.14.1
+## 2026.1214.1
 
 - #260 caddy image: fetch wallet history deep enough for its calendar version
 
-## 2026.12.13.6
+## 2026.1213.6
 
 - #255 Mine: list the expired-epoch claim as a melt so claims are quoted
 
-## 2026.12.13.5
+## 2026.1213.5
 
 - #258 Ehash reserve: keep the mine solvent in hashes
 
-## 2026.12.13.4
+## 2026.1213.4
 
 - #252 Expired epochs: TiH the held ehash stands for, % of unclaimed covered
 
-## 2026.12.13.3
+## 2026.1213.3
 
 - #254 Expired epochs: roll vouchers forward 1:1 when there's no ehash for them
 
-## 2026.12.13.2
+## 2026.1213.2
 
 - #251 Serve a mine under aliases (HASHU_MINE_ALIASES), primary listed first
 
-## 2026.12.13.1
+## 2026.1213.1
 
 - #253 Expired epochs: mine until the pool's ehash covers what is owed
 
-## 2026.12.12.8
+## 2026.1212.8
 
 - #250 Keep the mine's Stratum address private (off checkout info and waitlist)
 
-## 2026.12.12.7
+## 2026.1212.7
 
 - #249 Operator dashboard: ehash held per sealed expired epoch
 
-## 2026.12.12.6
+## 2026.1212.6
 
 - #248 Expired epochs: set the pool and backup ehash pools at runtime
 
-## 2026.12.12.5
+## 2026.1212.5
 
 - #247 Operator dashboard: split into the operator app's tabs
 
-## 2026.12.12.4
+## 2026.1212.4
 
 - #246 Landing page: drop "stated by the operator" from the Power card
 
-## 2026.12.12.3
+## 2026.1212.3
 
 - #245 Landing page: show operator-stated power and efficiency
 
-## 2026.12.12.2
+## 2026.1212.2
 
 - #244 Mine: report efficiency from the operator's stated J/TH per rig
 
-## 2026.12.12.1
+## 2026.1212.1
 
 - #243 Mine: serve /llms.txt
 
-## 2026.12.11.6
+## 2026.1211.6
 
 - #242 Mine: put a stopped redemption's change back in its melt quote answer
 
-## 2026.12.11.5
+## 2026.1211.5
 
 - #241 Operator: set the NiceHash API key, secret and org ID
 
-## 2026.12.11.4
+## 2026.1211.4
 
 - #240 Nostr: list the mine's .onion in its profile and NIP-87 announcement
 
-## 2026.12.11.3
+## 2026.1211.3
 
 - #205 Proxy: mindiff= password option sets a miner difficulty floor
 
-## 2026.12.11.2
+## 2026.1211.2
 
 - #239 Waitlist: draft supplier terms questionnaire
 
-## 2026.12.11.1
+## 2026.1211.1
 
 - #238 Serve the mine over Tor (optional onion service)
 
-## 2026.12.10.5
+## 2026.1210.5
 
 - #236 Ehash pools: on/off toggle instead of remove, shorter text
 
-## 2026.12.10.4
+## 2026.1210.4
 
 - #237 Hold small sat payments and melt them in batches; buy TiH with sats
 
-## 2026.12.10.3
+## 2026.1210.3
 
 - #235 Operator page: ehash made fungible, not kept
 
-## 2026.12.10.2
+## 2026.1210.2
 
 - #234 deploy.sh: recreate changed services so a moved tag really deploys
 
-## 2026.12.10.1
+## 2026.1210.1
 
 - #233 Take Hashpool ehash for TiH (1:1 by work, operator-trusted pools)
 
-## 2026.12.09.4
+## 2026.1209.4
 
 - #232 Add a hash price endpoint: the mine's rate per epoch it sells
 
-## 2026.12.09.3
+## 2026.1209.3
 
 - #229 Mine expired epochs into a designated pool; holders claim the ehash (#228)
 
-## 2026.12.09.2
+## 2026.1209.2
 
 - #231 Take sats from mints the operator trusts
 
-## 2026.12.09.1
+## 2026.1209.1
 
 - #230 Finalize redemption melts on a payment event; cdk 0.18.7; clear refusal for other mines' TiH
 
-## 2026.12.07.2
+## 2026.1207.2
 
 - #226 Unattended deploys restart over open redemptions (--force)
 
-## 2026.12.07.1
+## 2026.1207.1
 
 - #225 Deploy from GitHub with a locked-down key; install.sh updates running mines safely
 
-## 2026.12.06.4
+## 2026.1206.4
 
 - #224 Share timing for the wallet: sent time, rig hashrate, credit-order journal
 
-## 2026.12.06.3
+## 2026.1206.3
 
 - #223 Keep a redeemer's typed worker label; mine host only for a bare account
 
-## 2026.12.06.2
+## 2026.1206.2
 
 - #222 Credit shares at the difficulty they meet; report rigs' hashrate on progress
 
-## 2026.12.06.1
+## 2026.1206.1
 
 - #221 Owed: count a running redemption's vouchers once
 
-## 2026.12.05.4
+## 2026.1205.4
 
 - #220 One-command install and guarded deploys for other operators
 
-## 2026.12.05.3
+## 2026.1205.3
 
 - #219 Share stream: hold one page per stream (fixes load-test memory growth)
 
-## 2026.12.05.2
+## 2026.1205.2
 
 - #218 Load test harness; fix the two things it broke first
 
-## 2026.12.05.1
+## 2026.1205.1
 
 - #217 Rotate epoch keysets on schedule, even with redemptions open
 
-## 2026.12.04.7
+## 2026.1204.7
 
 - #216 Upgrade cdk 0.16 -> 0.18.4
 
-## 2026.12.04.6
+## 2026.1204.6
 
 - #215 README: retest blindsig 1.27.0 (mint list fixed, redeems by payment request)
 
-## 2026.12.04.5
+## 2026.1204.5
 
 - #214 Stream shares to the wallet over a WebSocket; journal credit times and rejected shares
 
-## 2026.12.04.4
+## 2026.1204.4
 
 - #211 Operator: send hashes dated to a future epoch
 
-## 2026.12.04.3
+## 2026.1204.3
 
 - #208 Add Rigly Block Party to the checkout pool picker, with a guide
 
-## 2026.12.04.2
+## 2026.1204.2
 
 - #213 Average the mine's reported hashrate over 5 minutes
 
-## 2026.12.04.1
+## 2026.1204.1
 
 - #212 Serve a redemption's shares to the wallet that redeemed
 
-## 2026.12.03.5
+## 2026.1203.5
 
 - #210 Close three security gaps: private redemption pools, pool-check DNS rebinding, forwarded-for lockout
 
-## 2026.12.03.4
+## 2026.1203.4
 
 - #209 Security-focused tests: logins, supplier keys, double spends, pool address guard
 
-## 2026.12.03.3
+## 2026.1203.3
 
 - #207 Rust test coverage to 95% (CI floor 95)
 
-## 2026.12.03.2
+## 2026.1203.2
 
 - #206 Test on-chain light client, future-epoch purchases, manifest and tips; coverage floor 90%
 
-## 2026.12.03.1
+## 2026.1203.1
 
 - #202 README: add cdk-cli to the wallet compatibility matrix
 
-## 2026.12.02.4
+## 2026.1202.4
 
 - #203 Redeem from any Cashu wallet by paying a payment request
 
-## 2026.12.02.3
+## 2026.1202.3
 
 - #201 README: wallet compatibility matrix
 
-## 2026.12.02.2
+## 2026.1202.2
 
 - #200 Future-epoch vouchers: trade inside their epoch, plain refusal otherwise
 
-## 2026.12.02.1
+## 2026.1202.1
 
 - #198 public-pool redeem preset: TLS on :4333
 
-## 2026.12.01.3
+## 2026.1201.3
 
 - #199 Check the mine against the Cashu NUTs it declares, in CI
 
-## 2026.12.01.2
+## 2026.1201.2
 
 - #197 Site: lead "Who it's for" with miners
 
-## 2026.12.01.1
+## 2026.1201.1
 
 - #196 Operator app: stay signed in across restarts (30 days from last use)
 
-## 2026.11.30.8
+## 2026.1130.8
 
 - #195 CI: fail PRs that lower test coverage (and fix main's red startup test)
 
-## 2026.11.30.7
+## 2026.1130.7
 
 - #194 Tests: checkout, waitlist, operator send-hashes, init prompts, public mine startup
 
-## 2026.11.30.6
+## 2026.1130.6
 
 - #186 On-chain rail: find payments with a compact block filter light client
 
-## 2026.11.30.5
+## 2026.1130.5
 
 - #193 Build only the wallet image on hashu.me merges
 
-## 2026.11.30.4
+## 2026.1130.4
 
 - #192 Tests: the hashu binary's subcommands and mint startup with every rail
 
-## 2026.11.30.3
+## 2026.1130.3
 
 - #191 Tests: stratum edge cases, SV2 translator, relay give-ups, ops database
 
-## 2026.11.30.2
+## 2026.1130.2
 
 - #190 Tests: check the quote before minting, so a fast fake payment is not missed
 
-## 2026.11.30.1
+## 2026.1130.1
 
 - #188 Tests: price oracles and checkout buy flow, plus a coverage badge per crate
 
-## 2026.11.29.8
+## 2026.1129.8
 
 - #189 Site: link preview card (Open Graph + X summary_large_image) for the splash page and mint landing
 
-## 2026.11.29.7
+## 2026.1129.7
 
 - #187 Tests: operator API over HTTP and hashu mint run startup checks
 
-## 2026.11.29.6
+## 2026.1129.6
 
 - #184 Site: shorter hero copy, simpler buttons; rename to "Chaumian hash vouchers"
 
-## 2026.11.29.5
+## 2026.1129.5
 
 - #185 Accept on-chain bitcoin payments from an xpub
 
-## 2026.11.29.4
+## 2026.1129.4
 
 - #183 Mint finalizes ended redemptions that no wallet checks
 
-## 2026.11.29.3
+## 2026.1129.3
 
 - #180 Terms: operator placeholders from env, plus wording fixes
 
-## 2026.11.29.2
+## 2026.1129.2
 
 - #182 Operator: set a fixed price at runtime, or sell at market + markup
 
-## 2026.11.29.1
+## 2026.1129.1
 
 - #181 CI: run fmt, clippy and tests on PRs and main, with tests and coverage badges
 
-## 2026.11.28.5
+## 2026.1128.5
 
 - #179 Compare page: side-by-side with Braiins Hashpower, NiceHash, MiningRigRentals and Luxor
 
-## 2026.11.28.4
+## 2026.1128.4
 
 - #178 UI: call mints "mines" on the site and served pages
 
-## 2026.11.28.3
+## 2026.1128.3
 
 - #177 Keep the Hashrate Service and Supplier Terms in the repo and serve them at /terms/
 
-## 2026.11.28.2
+## 2026.1128.2
 
 - #175 Checkout: name the seller and require accepting their terms of sale
 
-## 2026.11.28.1
+## 2026.1128.1
 
 - #176 Operator API: say how a new rig names itself (for Add worker)
 
-## 2026.11.27.6
+## 2026.1127.6
 
 - #174 Operator dashboard: hashrate chart looks back only
 
-## 2026.11.27.5
+## 2026.1127.5
 
 - #173 Operator dashboard: supply chart + running TiH totals
 
-## 2026.11.27.4
+## 2026.1127.4
 
 - #172 Landing nav: drop same-page anchor links
 
-## 2026.11.27.3
+## 2026.1127.3
 
 - #171 Share audit: free finished redemptions' trees; drop per-connection tree
 
-## 2026.11.27.2
+## 2026.1127.2
 
 - #170 Align hashu.io, mint landing and slides copy with the product
 
-## 2026.11.27.1
+## 2026.1127.1
 
 - #169 Operator API: app sign-in with bearer tokens and CORS; serve Hashu Operator
 
-## 2026.11.25.10
+## 2026.1125.10
 
 - #166 Test redemption pools before paying; warn on plain Stratum; optional encrypted-only mint
 
-## 2026.11.25.9
+## 2026.1125.9
 
 - #167 Capacity: time-limited hashrate sells only until it ends
 
-## 2026.11.25.8
+## 2026.1125.8
 
 - #168 Operator dashboard: show the live horizon as set, not cut to the epoch's end
 
-## 2026.11.25.7
+## 2026.1125.7
 
 - #165 Router: first half first, and retry a pool that drops a session
 
-## 2026.11.25.6
+## 2026.1125.6
 
 - #164 Redemptions: report when a waiting order should get a rig
 
-## 2026.11.25.5
+## 2026.1125.5
 
 - #163 Redemptions: starving order takes a rig from a shared one; card shows rigs + rate over chart average
 
-## 2026.11.25.4
+## 2026.1125.4
 
 - #160 Let wallets stop, pause, resume and change pool for their redemptions; TiH per pool
 
-## 2026.11.25.3
+## 2026.1125.3
 
 - #162 Site: Slides link notes the bitcoin++ Seoul honorable mention
 
-## 2026.11.25.2
+## 2026.1125.2
 
 - #161 images: rebuild hashu and hashu-mdk only when their sources change
 
-## 2026.11.25.1
+## 2026.1125.1
 
 - #159 Operator DMs live (standing relay subscription + SSE); send hashes over DM
 
-## 2026.11.24.5
+## 2026.1124.5
 
 - #157 Checkout: amount slider, "How many hashes?", no delivery estimate on the buy step
 
-## 2026.11.24.4
+## 2026.1124.4
 
 - #158 Mints advertise Hashu's mark as their logo (NUT-06 icon_url)
 
-## 2026.11.24.3
+## 2026.1124.3
 
 - #156 Operator test mint: same amount picker as the checkout
 
-## 2026.11.24.2
+## 2026.1124.2
 
 - #152 Landing: live hashrate card, hashes + hashrate first, one Pay with card per rail
 
-## 2026.11.24.1
+## 2026.1124.1
 
 - #154 Record rig connect/disconnect times; chart from cumulative work; pause redemptions while rigs are down
 
-## 2026.11.23.7
+## 2026.1123.7
 
 - #150 Add /units/ page: why vouchers count TiH and how it converts
 
-## 2026.11.23.6
+## 2026.1123.6
 
 - #153 Hashrate chart: 30 s buckets that conserve work, no sawtooth
 
-## 2026.11.23.5
+## 2026.1123.5
 
 - #151 Keep miners connected across deploys (Stratum relay + shorter gap)
 
-## 2026.11.23.4
+## 2026.1123.4
 
 - #149 Checkout: pick PiH, TH/s/Day or sats; center the amount, less text
 
-## 2026.11.23.3
+## 2026.1123.3
 
 - #148 Scale mint landing and checkout hash amounts to PiH/EiH by size
 
-## 2026.11.23.2
+## 2026.1123.2
 
 - #147 Set the operator's Nostr profile about (HASHU_NOSTR_ABOUT)
 
-## 2026.11.23.1
+## 2026.1123.1
 
 - #145 Mint DMs (NIP-17): operator inbox, supplier mints route to the supplier's npub
 
-## 2026.11.22.12
+## 2026.1122.12
 
 - #146 Keep the operator dashboard's live feed across restarts
 
-## 2026.11.22.11
+## 2026.1122.11
 
 - #144 Epochs and the hashrate planner on supplier mints
 
-## 2026.11.22.10
+## 2026.1122.10
 
 - #143 Publish each mint's Nostr profile (kind 0, NIP-05) and take tips/zaps
 
-## 2026.11.22.9
+## 2026.1122.9
 
 - #142 Keep CORS on epoch routes and rewritten keyset answers
 
-## 2026.11.22.8
+## 2026.1122.8
 
 - #141 Hashrate planner: plan hashrate per future epoch, show planned vs delivered (#126)
 
-## 2026.11.22.7
+## 2026.1122.7
 
 - #138 Date vouchers to difficulty epochs (opt-in, #126)
 
-## 2026.11.22.6
+## 2026.1122.6
 
 - #139 Name redeemer-pool workers after the selling mint's host
 
-## 2026.11.22.5
+## 2026.1122.5
 
 - #137 Let supplier mints use the miner's own LNURL-pay endpoint
 
-## 2026.11.22.4
+## 2026.1122.4
 
 - #136 Operator hashrate chart: EWMA with a 1- or 5-minute half-life
 
-## 2026.11.22.3
+## 2026.1122.3
 
 - #134 Name hosted supplier mints <name>.hashu.io and reserve operator names
 
-## 2026.11.22.2
+## 2026.1122.2
 
 - #135 Announce every mint on Nostr with NIP-87 (#116)
 
-## 2026.11.22.1
+## 2026.1122.1
 
 - #133 Advertise the public Stratum address; stack per-rig hashrate on the dashboard
 
-## 2026.11.21.2
+## 2026.1121.2
 
 - #132 Advertise Lightning channel privacy and on-chain payout uses on the landing pages
 
-## 2026.11.21.1
+## 2026.1121.1
 
 - #131 Publish each mint's hourly reliability record
 
-## 2026.11.20.6
+## 2026.1120.6
 
 - #130 Redeem to Stratum V2 pools; split supplier rig secrets from dashboard keys
 
-## 2026.11.20.5
+## 2026.1120.5
 
 - #129 Operator login with rate limiting, CSRF checks, security headers, private status
 
-## 2026.11.20.4
+## 2026.1120.4
 
 - #127 Waitlist form: email + npub fields, multi-select payout, TH/PH/EH units
 
-## 2026.11.20.3
+## 2026.1120.3
 
 - #128 Landing: rename "Today" diagram to "Without Hashu"
 
-## 2026.11.20.2
+## 2026.1120.2
 
 - #122 Let redemptions name fallback pools the proxy fails over to
 
-## 2026.11.20.1
+## 2026.1120.1
 
 - #123 Link the Hashu wallet from the hashu.io splash page
 
-## 2026.11.19.3
+## 2026.1119.3
 
 - #124 Hide hashu.io waitlist links when the waitlist is off
 
-## 2026.11.19.2
+## 2026.1119.2
 
 - #125 Landing: money flow diagrams as diamond and triangle
 
-## 2026.11.19.1
+## 2026.1119.1
 
 - #121 Use the Hash cup logo on the site, mint pages and slides
 
-## 2026.11.18.6
+## 2026.1118.6
 
 - #107 Link the wallet from the landing and checkout pages
 
-## 2026.11.18.5
+## 2026.1118.5
 
 - #106 Base the redeem-time estimate on the rigs that fill this mint's orders
 
-## 2026.11.18.4
+## 2026.1118.4
 
 - #105 Quote supplier asks in whole sats per EiH
 
-## 2026.11.18.3
+## 2026.1118.3
 
 - #104 Serve the hashu.me wallet at HASHU_APP_DOMAIN
 
-## 2026.11.18.2
+## 2026.1118.2
 
 - #103 Landing page: "Where the money goes" flow diagrams
 
-## 2026.11.18.1
+## 2026.1118.1
 
 - #102 Proxy: pool= picks every rig's idle pool, pw= proves operator rigs
 
-## 2026.11.17.2
+## 2026.1117.2
 
 - #100 Add comparison page: Cashu projects, hashrate rental, cloud mining
 
-## 2026.11.17.1
+## 2026.1117.1
 
 - #97 Landing page: Redeem link at the top
 
-## 2026.11.16.2
+## 2026.1116.2
 
 - #98 docs: redemption priority via fixed Talmud deadlines, delivered through rigs
 
-## 2026.11.16.1
+## 2026.1116.1
 
 - #99 scripts: Mining Rig Rentals SHA-256 rig survey
 
-## 2026.11.14.1
+## 2026.1114.1
 
 - #96 Live stock: seed from real hashrate after restart, top up hourly
 
-## 2026.11.13.7
+## 2026.1113.7
 
 - #93 Sell a fixed TiH stock restocked per horizon
 
-## 2026.11.13.6
+## 2026.1113.6
 
 - #91 Switch vouchers to TiH and price in msat per PiH
 
-## 2026.11.13.5
+## 2026.1113.5
 
 - #80 Show the waitlist next to supplier sign-up again
 
-## 2026.11.13.4
+## 2026.1113.4
 
 - #88 Checkout: pool drop-down from the redeem guides
 
-## 2026.11.13.3
+## 2026.1113.3
 
 - #86 Let suppliers set their ask to the millisat
 
-## 2026.11.13.2
+## 2026.1113.2
 
 - #89 Set MRR credentials from the operator dashboard
 
-## 2026.11.13.1
+## 2026.1113.1
 
 - #87 Count the mint's own rigs' live hashrate in sales capacity
 
-## 2026.11.12.5
+## 2026.1112.5
 
 - #85 deploy: wait for phoenixd's API before starting hashu
 
-## 2026.11.12.4
+## 2026.1112.4
 
 - #82 Show the 1 THH floor and refuse stops that return nothing
 
-## 2026.11.12.3
+## 2026.1112.3
 
 - #84 proxy: keep pool handshake request ids within 32 bits
 
-## 2026.11.12.2
+## 2026.1112.2
 
 - #79 Let suppliers sign up and sell, paid straight to their Lightning address
 
-## 2026.11.12.1
+## 2026.1112.1
 
 - #78 Waitlist: THH for sale = hashrate x horizon
 
-## 2026.11.11.6
+## 2026.1111.6
 
 - #76 Hosted-mint waitlist page for miners (/join/)
 
-## 2026.11.11.5
+## 2026.1111.5
 
 - #77 Change the hashu.io tagline to "Sell hashes, earn sats"
 
-## 2026.11.11.4
+## 2026.1111.4
 
 - #74 Give each supplier their own mint at <name>.mint.hashu.io
 
-## 2026.11.11.3
+## 2026.1111.3
 
 - #75 Drop dead Testnet4 pool pointers and refresh README status
 
-## 2026.11.11.2
+## 2026.1111.2
 
 - #73 Use glossia::cashu for THH vouchers as words
 
-## 2026.11.11.1
+## 2026.1111.1
 
 - #70 Keep each order on its own supplier's rigs
 
-## 2026.11.10.3
+## 2026.1110.3
 
 - #69 Make every deployment setting an env var, with no Hashu defaults
 
-## 2026.11.10.2
+## 2026.1110.2
 
 - #68 Let Bitaxes mine through one endpoint with their own home pool
 
-## 2026.11.10.1
+## 2026.1110.1
 
 - #67 Start each new pool near the miner's measured difficulty
 
-## 2026.11.09.3
+## 2026.1109.3
 
 - #65 Show THH vouchers as English words with Glossia
 
-## 2026.11.09.2
+## 2026.1109.2
 
 - #66 Let the redeemer stop a redemption and get change back
 
-## 2026.11.09.1
+## 2026.1109.1
 
 - #64 Order page for checkout redemptions: watch delivery, collect change
 
-## 2026.11.08.6
+## 2026.1108.6
 
 - #61 Add USDC rail; mainnet stablecoins (USDT on Ethereum, USDC on Base)
 
-## 2026.11.08.5
+## 2026.1108.5
 
 - #62 Settle stalled redemptions and return the rest as change
 
-## 2026.11.08.4
+## 2026.1108.4
 
 - #63 Redeem THH over HTTP 402 with Cashu NUT-24 (X-Cashu)
 
-## 2026.11.08.3
+## 2026.1108.3
 
 - #60 Route rigs by order size
 
-## 2026.11.08.2
+## 2026.1108.2
 
 - #59 Call THH tokens Chaumian hashrate vouchers
 
-## 2026.11.08.1
+## 2026.1108.1
 
 - #58 Switch pools without reconnecting the miner
 
-## 2026.11.07.10
+## 2026.1107.10
 
 - #51 Dial stratum+ssl:// pools over TLS and refuse unroutable pool URLs at quote time
 
-## 2026.11.07.9
+## 2026.1107.9
 
 - #56 Disable buying when the mint has no hashrate to sell
 
-## 2026.11.07.8
+## 2026.1107.8
 
 - #57 Persist operator settings across mint restarts
 
-## 2026.11.07.7
+## 2026.1107.7
 
 - #55 deploy: bake the Caddyfile into hashu-caddy; fix the update steps
 
-## 2026.11.07.6
+## 2026.1107.6
 
 - #54 Serve the redemption guides on the site at /redeem/
 
-## 2026.11.07.5
+## 2026.1107.5
 
 - #50 docs: per-pool redemption guides
 
-## 2026.11.07.4
+## 2026.1107.4
 
 - #49 melt: keep the hashrate payment stream open (fixes mint stall on 1 vCPU)
 
-## 2026.11.07.3
+## 2026.1107.3
 
 - #48 Publish the CLI crate as `hashu`
 
-## 2026.11.07.2
+## 2026.1107.2
 
 - #46 Prepare workspace crates for crates.io
 
-## 2026.11.07.1
+## 2026.1107.1
 
 - #45 deploy: DigitalOcean runbook + publish images to GHCR
 
-## 2026.11.06.25
+## 2026.1106.25
 
 - #42 Show a pasted token's THH before redeeming
 
-## 2026.11.06.24
+## 2026.1106.24
 
 - #41 Show the delivery ETA on the redemption graph
 
-## 2026.11.06.23
+## 2026.1106.23
 
 - #40 Fix redeeming from a pasted token
 
-## 2026.11.06.22
+## 2026.1106.22
 
 - #38 Operator GUI: estimate heat produced from delivered hashrate
 
-## 2026.11.06.21
+## 2026.1106.21
 
 - #36 deploy: MDK dashboard demo on the mint site (/mdk)
 
-## 2026.11.06.20
+## 2026.1106.20
 
 - #35 Slides: "Ehash for hashrate." title slide, site colors throughout
 
-## 2026.11.06.19
+## 2026.1106.19
 
 - #34 Slides: open on the privacy angle
 
-## 2026.11.06.18
+## 2026.1106.18
 
 - #33 hashu.io splash page
 
-## 2026.11.06.17
+## 2026.1106.17
 
 - #31 Slides: what works today, plus a live demo slide
 
-## 2026.11.06.16
+## 2026.1106.16
 
 - #32 Scan a token QR to redeem
 
-## 2026.11.06.15
+## 2026.1106.15
 
 - #28 Worker password, operator grid, scannable token QR
 
-## 2026.11.06.14
+## 2026.1106.14
 
 - #29 Serve the slide deck at /slides and answer for hashu.io
 
-## 2026.11.06.13
+## 2026.1106.13
 
 - #30 Landing page: prominent repo link, and /slides/
 
-## 2026.11.06.12
+## 2026.1106.12
 
 - #27 Mint absorbs LSP fees; document phoenixd fee credit
 
-## 2026.11.06.11
+## 2026.1106.11
 
 - #26 Operator test mint + redeem, checkout delivery estimate, graph and USDT fixes
 
-## 2026.11.06.10
+## 2026.1106.10
 
 - #25 Landing page: contact for inquiries
 
-## 2026.11.06.9
+## 2026.1106.9
 
 - #22 Cap THH sales at rented hashrate capacity
 
-## 2026.11.06.8
+## 2026.1106.8
 
 - #20 Persist redemptions across mint restarts
 
-## 2026.11.06.7
+## 2026.1106.7
 
 - #23 proxy: hold pool work until the authorize result
 
-## 2026.11.06.6
+## 2026.1106.6
 
 - #24 Deploy: run the live demo on mainnet (Braiins idle route) + demo script
 
-## 2026.11.06.5
+## 2026.1106.5
 
 - #21 proxy: re-send the job after authorize so MRR relays don't drop
 
-## 2026.11.06.4
+## 2026.1106.4
 
 - #17 Runbook: drive the demo with rented MiningRigRentals hashrate
 
-## 2026.11.06.3
+## 2026.1106.3
 
 - #19 Landing page at mint.hashu.io/
 
-## 2026.11.06.2
+## 2026.1106.2
 
 - #18 Mint: refresh stored /v1/info on every start (fixes stale mint URL)
 
-## 2026.11.06.1
+## 2026.1106.1
 
 - #16 Mint operator GUI and buyer checkout page
 
-## 2026.11.05.12
+## 2026.1105.12
 
 - #15 Deploy: docker-compose for the live demo (hashu + phoenixd + Caddy)
 
-## 2026.11.05.11
+## 2026.1105.11
 
 - #14 Share audit API: per-redemption trees with inclusion proofs
 
-## 2026.11.05.10
+## 2026.1105.10
 
 - #13 hashu mint run: launch the Hashu mint (mint + Lightning/Tether + proxy + control API)
 
-## 2026.11.05.9
+## 2026.1105.9
 
 - #11 Mainnet Lightning via phoenixd: pay real sats for THH, settled instantly
 
-## 2026.11.05.8
+## 2026.1105.8
 
 - #12 Build the Hashu heater on Tether MDK: switch pools on redeem
 
-## 2026.11.05.7
+## 2026.1105.7
 
 - #5 Add Testnet4 support and a rental-market hashprice oracle
 
-## 2026.11.05.6
+## 2026.1105.6
 
 - #9 Redirect miner hashrate to the redeemer's pool during a redemption
 
-## 2026.11.05.5
+## 2026.1105.5
 
 - #7 Credit accepted proxy shares to the redemption ledger
 
-## 2026.11.05.4
+## 2026.1105.4
 
 - #8 Tether (USDT) payment rail: buy THH with dollars
 
-## 2026.11.05.3
+## 2026.1105.3
 
 - #6 Lightning rail: buy THH with bolt11, priced from hashprice
 
-## 2026.11.05.2
+## 2026.1105.2
 
 - #4 docs: drop Lightning melt (§5.3)
 
-## 2026.11.05.1
+## 2026.1105.1
 
 - #2 mint: hashrate melt method via cdk custom payment backend
