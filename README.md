@@ -141,6 +141,12 @@ which starts at block X … Keep the token and receive it then."
    mint quote and refuses a `tih` token with "Unsupported unit" before
    contacting the mine, so nothing is spent. Zeus has no NUT-18 payment
    request scanner. A TiH token sent to Zeus stays with the sender.
+   Zeus also can't take Hashpool payouts: on 2026-12-16 a token from
+   Hashpool's sats mint (unit `msat`) pasted into Zeus on a phone showed
+   "This token has a unit that is not supported", so sats earned by
+   redeeming to Hashpool (the Hashu wallet's default) can't be moved
+   into Zeus. Minibits lists `msat` among its units and its receive
+   screen accepts `msat` tokens (code read, not tried).
 
 Stock wallets don't check the mine's 1,024 TiH minimum before asking for
 an invoice, so an order under it shows the mine's raw range error.
