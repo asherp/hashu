@@ -272,15 +272,23 @@ fn good_settings_serve_the_mint_and_control_api() {
     };
     let info: serde_json::Value = serde_json::from_str(&info).unwrap();
     assert!(info["pubkey"].is_string(), "{info}");
+    // Which build answered (NUT-06 `version`), e.g. hashu/2026.1216.1+abc1234.
+    let version = info["version"].as_str().expect("NUT-06 version");
+    assert!(
+        version.starts_with(&format!("hashu/{}", env!("CARGO_PKG_VERSION"))),
+        "{version}"
+    );
 
     let status = get(&format!("http://{control}/status")).expect("control API");
     let status: serde_json::Value = serde_json::from_str(&status).unwrap();
     assert_eq!(status["active_redemptions"], 0, "{status}");
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"), "{status}");
     assert_eq!(status["default_upstream"], "127.0.0.1:9");
     let op = get(&format!("http://{control}/api/operator")).expect("operator API");
     let op: serde_json::Value = serde_json::from_str(&op).unwrap();
     assert_eq!(op["mint"]["controls"]["price_source"], "fixed", "{op}");
     assert_eq!(op["mint"]["price"]["msat_per_pih"], 600, "{op}");
+    assert_eq!(op["build"]["version"], env!("CARGO_PKG_VERSION"), "{op}");
 
     let out = terminate(&mut child);
     assert!(
