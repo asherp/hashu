@@ -17,7 +17,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
@@ -35,6 +35,13 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  scripts:
+    name: release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --test scripts/release-heading.test.cjs
+
   test:
     name: test + clippy
     runs-on: ubuntu-latest
