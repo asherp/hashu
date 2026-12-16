@@ -17,7 +17,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
@@ -35,14 +35,23 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  scripts:
+    name: release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --test scripts/release.test.cjs
+
   test:
     name: test + clippy
     runs-on: ubuntu-latest
     # The ops-database tests (hashu-cli telemetry) run against this; they
     # skip themselves when HASHU_TEST_OPS_DB is unset, as on a laptop.
+    # Docker's official image via AWS's mirror: Docker Hub refuses
+    # unauthenticated pulls when it rate-limits runners.
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
@@ -80,7 +89,7 @@ jobs:
     # skip themselves when HASHU_TEST_OPS_DB is unset, as on a laptop.
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
