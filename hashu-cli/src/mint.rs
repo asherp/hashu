@@ -908,6 +908,12 @@ pub(crate) fn onion_url(path: Option<&Path>) -> Option<String> {
     Some(format!("http://{host}"))
 }
 
+/// NUT-06 `version`: `hashu/<version>+<short commit>`, e.g.
+/// `hashu/2026.1216.1+abc1234`.
+pub(crate) fn hashu_version() -> cdk::nuts::nut06::MintVersion {
+    cdk::nuts::nut06::MintVersion::new("hashu".into(), hashu_core::build::nut06_version())
+}
+
 /// cdk saves the mint info (NUT-06) in the database on first boot and
 /// serves that copy from then on, so a later `--mint-url`, a newly enabled
 /// payment rail or a new description would never show up in `/v1/info`.
@@ -1121,6 +1127,11 @@ fn parse_contacts(raw: &[String]) -> Result<Vec<cdk::nuts::ContactInfo>> {
 }
 
 async fn run_daemon(args: RunArgs) -> Result<()> {
+    tracing::info!(
+        version = hashu_core::build::VERSION,
+        commit = hashu_core::build::GIT_COMMIT.unwrap_or("unknown"),
+        "starting Hashu mine"
+    );
     // ---- shared state -------------------------------------------------
     let raw_upstream = args.upstream.as_deref().map(str::trim).unwrap_or("");
     if raw_upstream.is_empty() {
@@ -1265,7 +1276,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
 
     let mut builder = MintBuilder::new(db.clone())
         .with_name(args.name.clone())
-        .with_description(args.description.clone());
+        .with_description(args.description.clone())
+        .with_version(hashu_version());
     for c in contacts {
         builder = builder.with_contact_info(c);
     }

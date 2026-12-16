@@ -1156,7 +1156,7 @@ function render () {
   const op = state.op
   if (!op) return
   const o = op.obligations, mint = op.mint, px = op.proxy, ctl = mint.controls
-  $('sub').textContent = `${mint.name} · mint ${mint.url || mint.listen} · up ${fmtDur((op.now_ms - op.started_ms) / 1000)}`
+  $('sub').textContent = `${mint.name} · mint ${mint.url || mint.listen} · up ${fmtDur((op.now_ms - op.started_ms) / 1000)}${buildText(op.build)}`
   $('badges').innerHTML = `<span class="pill ${ctl.issuance_paused ? 'off' : 'on'}">${ctl.issuance_paused ? 'Issuance paused' : 'Issuing TiH'}</span>` +
     (mint.rails.length ? mint.rails : ['no payment rail']).map((r) => `<span class="pill rail">${esc(r)}</span>`).join('')+
     (op.waitlist != null ? `<a class="pill rail" style="text-decoration:none" href="waitlist">Waitlist: ${op.waitlist}</a>` : '')
@@ -1363,6 +1363,12 @@ function mergeSamples (fresh) {
   state.samples = [...byT.values()].sort((a, b) => a.t_ms - b.t_ms)
   if (state.samples.length > 3600) state.samples.splice(0, state.samples.length - 3600)
   state.lastT = state.samples[state.samples.length - 1].t_ms
+}
+
+// " · v2026.1216.1 (abc1234)": which build of the mine this is.
+function buildText (b) {
+  if (!b || !b.version) return ''
+  return ` · v${b.version}${b.commit ? ` (${b.commit.slice(0, 7)})` : ''}`
 }
 
 async function poll () {

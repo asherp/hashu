@@ -198,3 +198,4 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           build-args: |
             HASHU_APP_REF=${{ steps.app.outputs.ref || 'main' }}
+            HASHU_GIT_COMMIT=${{ github.sha }}

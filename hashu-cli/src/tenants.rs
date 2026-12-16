@@ -334,6 +334,7 @@ impl Tenants {
         let url = format!("https://{}", self.host_for(name));
         let mut builder = MintBuilder::new(db.clone())
             .with_name(name.to_string())
+            .with_version(crate::mint::hashu_version())
             .with_description(format!(
                 "TiH backed by {name}'s own rigs, redeemed as hashrate through Hashu"
             ))

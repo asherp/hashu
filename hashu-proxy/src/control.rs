@@ -289,6 +289,9 @@ fn status(state: &ControlState) -> Value {
     let redemptions: Vec<Value> = state.ledger.all().iter().map(redemption_json).collect();
     let active = state.ledger.active().len();
     json!({
+        // Which build answered, to match a user's error to a mine release.
+        "version": hashu_core::build::VERSION,
+        "commit": hashu_core::build::GIT_COMMIT,
         "default_upstream": state.default_upstream,
         "active_redemptions": active,
         "redemptions": redemptions,
@@ -456,6 +459,8 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(v["active_redemptions"], 1);
         assert_eq!(v["default_upstream"], "home:3333");
+        assert_eq!(v["version"], hashu_core::build::VERSION);
+        assert_eq!(v["commit"], json!(hashu_core::build::GIT_COMMIT));
         let r = &v["redemptions"][0];
         assert_eq!(r["state"], "active");
         assert_eq!(r["worker_name"], "bob.1");
