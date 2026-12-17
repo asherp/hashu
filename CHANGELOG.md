@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+## 2026.1217.1
+
 - #270 README: Zeus can't receive Hashpool msat payouts
 - #269 Mine reports its version and commit
 - #268 README: Minibits row in wallet matrix
