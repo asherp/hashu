@@ -80,14 +80,14 @@ cleanly and lose nothing.
 | [Cashu.me](https://github.com/cashubtc/cashu.me) | `6939b91` (cashu-ts 4.13) | 2026-12-01 ² | Yes | Partly: `TIH 2,048.00` ³ | Yes | Yes | Not tested | Not tested | Yes, 1:1 | Refused in plain words until the epoch starts, then received | Yes | Yes, by paying the mine's payment request ⁶ |
 | [blindsig](https://github.com/Random21m/blindsig) | 1.27.0 @ `41199b5` (cashu-ts 4.14.1) | 2026-12-04 | Yes | Yes: `2,048 tih` ⁴ | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused in plain words, "Receive later" parks the token, one tap claims it once the epoch starts | Yes | Yes, by paying the mine's payment request ⁶ |
 | [cdk-cli](https://github.com/cashubtc/cdk) | 0.18.4 | 2026-12-02 | Yes, with `--unit tih` ⁷ | Yes: `2048 tih` | Yes | Yes | Yes | Yes | Yes, 1:1 | Refused with the mine's text, behind "Unknown error response"; keep the token and receive it again once the epoch starts | Yes | Yes, with `pay-request` ⁶ ⁸ |
-| Minibits | — | — | Not yet tested | | | | | | | | | |
+| [Minibits](https://github.com/minibits-cash/minibits_wallet) | 0.4.5-beta.9 @ `fd2b7b9` (cashu-ts 4.11), own code only ⁵ | 2026-12-16 | Added, but with no keysets (`tih` skipped) | No | No | No: "Wallet does not support tih unit." | No | No | — | — | — (can't hold TiH) | No: refuses `tih` payment requests |
 | Nutstash | — | — | Not yet tested | | | | | | | | | |
 | eNuts | — | — | Not yet tested | | | | | | | | | |
 | Macadamia | — | — | Not yet tested | | | | | | | | | |
-| Zeus (Cashu) | — | — | Not yet tested ⁵ | | | | | | | | | |
+| [Zeus](https://github.com/ZeusLN/zeus) (Cashu) | 13.2.6-alpha @ `81ea026` (CDK 0.18.7), source + CDK only ⁹ | 2026-12-16 | Added, but as an empty `sat` mine | No: "This token has a unit that is not supported: tih" | No ("Unknown Keyset") | No: Claim is greyed out | No | No | — | — | — (can't hold TiH) | No: Zeus doesn't pay NUT-18 requests |
 
-All tests ran against a local Hashu mine with epochs on and a fake
-Lightning backend, not against the live mine. "Epoch change" means
+Except Minibits and Zeus (notes 5 and 9), all tests ran against a local Hashu mine with
+epochs on and a fake Lightning backend, not against the live mine. "Epoch change" means
 vouchers from an expired epoch still count, still send, and swap 1:1
 into the current epoch. "Future-epoch vouchers" are vouchers dated to an
 epoch that hasn't started; the mine refuses to swap them across epochs
@@ -111,9 +111,11 @@ which starts at block X … Keep the token and receive it then."
    and the list now shows the TiH balance. blindsig can't use its mint
    auditor on a Hashu mine, which only audits sat mints over Lightning.
    Its mint health panel (MintRadar) does show uptime for one.
-5. A source read on 2026-11-06 suggested Zeus's Cashu wallet only holds
-   `sat`, and that Minibits only knows a fixed list of units. Neither has
-   been tried against a Hashu mine.
+5. Minibits row from its own store code, run in its jest suite against
+   the live mine, not from the app on a phone. Minibits only takes units
+   `btc`, `sat`, `msat`, `usd` and `eur`, so it keeps the mine as "Hashu"
+   with no balance and refuses `tih` tokens and payment requests before
+   contacting the mine. It accepts `.onion` mines.
 6. Tested 2026-12-02: Cashu.me opens the `creqA…` request as "Payment
    request via HTTP" with the amount fixed, and Pay posts the TiH to the
    mine, which opens the redemption. cdk-cli 0.18.4 `pay-request` does the
@@ -130,6 +132,21 @@ which starts at block X … Keep the token and receive it then."
 8. `cdk-cli melt --method` only takes `bolt11`, `bolt12`, `bip353` and
    `onchain`, so cdk-cli can't use the `hashrate` method itself. It
    redeems by paying the mine's payment request instead (note 6).
+9. Zeus row from Zeus's source and from CDK 0.18.7 (the library Zeus
+   wraps) run against the live mine the way Zeus calls it, not from the
+   app itself. Zeus opens every Cashu wallet in unit `sat` (Android and
+   iOS map any other unit to `sat`), marks tokens in any unit but `sat`
+   as unsupported and disables Claim. Called directly, CDK's `sat`
+   wallet adds the mine, shows 0, gets "Unknown Keyset" for a Lightning
+   mint quote and refuses a `tih` token with "Unsupported unit" before
+   contacting the mine, so nothing is spent. Zeus has no NUT-18 payment
+   request scanner. A TiH token sent to Zeus stays with the sender.
+   Zeus also can't take Hashpool payouts: on 2026-12-16 a token from
+   Hashpool's sats mint (unit `msat`) pasted into Zeus on a phone showed
+   "This token has a unit that is not supported", so sats earned by
+   redeeming to Hashpool (the Hashu wallet's default) can't be moved
+   into Zeus. Minibits lists `msat` among its units and its receive
+   screen accepts `msat` tokens (code read, not tried).
 
 Stock wallets don't check the mine's 1,024 TiH minimum before asking for
 an invoice, so an order under it shows the mine's raw range error.

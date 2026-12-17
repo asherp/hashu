@@ -2424,6 +2424,7 @@ async fn operator(State(s): State<Arc<OperatorState>>) -> Response {
         Ok(mut v) => {
             // Whether the page shows "Log out".
             v["login"] = json!(s.auth.login_enabled());
+            v["build"] = hashu_core::build::json();
             Json(v).into_response()
         }
         Err(e) => (
@@ -2932,6 +2933,15 @@ mod tests {
         assert_eq!(orphan["k"]["ehash_tih"], json!({"a1": null}));
         let mut not_obj = json!(null);
         add_ehash_tih(&mut not_obj, None).await;
+    }
+
+    /// The header shows which build of the mine answered (`build` in
+    /// `/api/operator`).
+    #[test]
+    fn page_shows_the_mine_build() {
+        let page = PAGE_HTML.as_str();
+        assert!(page.contains("buildText(op.build)"));
+        assert!(page.contains("function buildText"));
     }
 
     /// The dashboard is split into the operator app's tabs: every tab has a

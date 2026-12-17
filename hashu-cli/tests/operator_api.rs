@@ -401,6 +401,8 @@ async fn operator_api_needs_a_login() {
     assert_eq!(code, StatusCode::OK, "{v}");
     assert_eq!(v["login"], true);
     assert_eq!(v["mint"]["name"], "test");
+    assert_eq!(v["build"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(v["build"]["commit"].is_string() || v["build"]["commit"].is_null());
     assert_eq!(v["obligations"]["open_redemptions"], 1);
     assert_eq!(v["redemptions"][0]["worker_name"], "buyer.rig1");
 }
