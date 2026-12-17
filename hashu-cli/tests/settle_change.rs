@@ -917,6 +917,16 @@ async fn wallet_pauses_resumes_and_stops_with_its_stop_key() {
     assert!(h.ledger.get(&rid).unwrap().is_paused());
     let v = post_json(&format!("{base}/resume"), key.clone()).await;
     assert_eq!(v["paused"], false);
+    // When it opened and the pause, in Unix ms, for the wallet's
+    // hashing-time figures.
+    let opened = v["opened_ms"].as_u64().unwrap();
+    let pauses = v["pauses"].as_array().unwrap();
+    assert_eq!(pauses.len(), 1);
+    let (from, to) = (
+        pauses[0]["from_ms"].as_u64().unwrap(),
+        pauses[0]["to_ms"].as_u64().unwrap(),
+    );
+    assert!(opened <= from && from <= to && to <= v["now_ms"].as_u64().unwrap());
 
     // 1.5 TiH to the first pool, then change pools: same redemption, new
     // pool from now on.

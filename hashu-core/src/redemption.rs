@@ -126,6 +126,21 @@ impl Pauser {
     }
 }
 
+/// One stretch of time a redemption was paused, Unix ms. `to_ms` is
+/// `None` while it still is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseSpan {
+    pub from_ms: u64,
+    pub to_ms: Option<u64>,
+}
+
+/// Wall clock, Unix ms.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Most fallback pools a redemption may list after its primary pool.
 pub const MAX_FALLBACK_POOLS: usize = 3;
 
@@ -197,6 +212,13 @@ pub struct Redemption {
     /// Hashes credited per pool (by URL and worker), in the order each
     /// pool first got work. Sums to [`Self::accumulated_hashes`].
     pub pool_hashes: Vec<PoolHashes>,
+    /// When it was opened, Unix ms. `None` for redemptions opened before
+    /// the mine kept times, or whose pause times were lost: then
+    /// [`Self::pauses`] isn't the whole story either.
+    pub opened_ms: Option<u64>,
+    /// Every pause, oldest first. Complete only when
+    /// [`Self::opened_ms`] is known.
+    pub pauses: Vec<PauseSpan>,
 }
 
 /// Work one pool received for a redemption.
@@ -228,6 +250,8 @@ impl Redemption {
             paused_by: None,
             pools_rev: 0,
             pool_hashes: Vec::new(),
+            opened_ms: None,
+            pauses: Vec::new(),
             amount_tih,
             floor_tih: amount_tih,
             target_hashes: u128::from(amount_tih) * HASHES_PER_TIH,
@@ -300,6 +324,43 @@ impl Redemption {
         self.worker_password = next.worker_password;
         self.fallbacks = next.fallbacks;
         self.pools_rev = self.pools_rev.wrapping_add(1);
+    }
+
+    /// Set when it was opened (see [`Self::opened_ms`]).
+    pub fn with_opened_ms(mut self, opened_ms: Option<u64>) -> Self {
+        self.opened_ms = opened_ms;
+        self
+    }
+
+    /// Its pauses, when the whole history is known (see
+    /// [`Self::opened_ms`]).
+    pub fn pause_history(&self) -> Option<&[PauseSpan]> {
+        self.opened_ms.map(|_| self.pauses.as_slice())
+    }
+
+    /// Pause at `at_ms` (`None`: time unknown, so the history is lost).
+    fn note_pause(&mut self, by: Pauser, at_ms: Option<u64>) {
+        let was_paused = self.paused_by.is_some();
+        self.paused_by = Some(by);
+        match at_ms {
+            // Pausing again (operator over redeemer) keeps the span.
+            Some(_) if was_paused => {}
+            Some(from_ms) => self.pauses.push(PauseSpan {
+                from_ms,
+                to_ms: None,
+            }),
+            None => self.opened_ms = None,
+        }
+    }
+
+    /// Resume at `at_ms` (`None`: time unknown, so the history is lost).
+    fn note_resume(&mut self, at_ms: Option<u64>) {
+        self.paused_by = None;
+        match (at_ms, self.pauses.last_mut()) {
+            (Some(t), Some(last)) if last.to_ms.is_none() => last.to_ms = Some(t),
+            (Some(_), _) => {}
+            (None, _) => self.opened_ms = None,
+        }
     }
 
     /// Whether delivery is paused (by anyone).
@@ -541,6 +602,9 @@ enum LedgerRecord {
         /// Absent in journals from before redeemer stop keys: none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_hash: Option<String>,
+        /// Unix ms. Absent in journals from before pause times were kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened_ms: Option<u64>,
     },
     Credit {
         id: RedemptionId,
@@ -567,9 +631,16 @@ enum LedgerRecord {
         id: RedemptionId,
         #[serde(default)]
         by: Pauser,
+        /// Unix ms. Absent in journals from before pause times were kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<u64>,
     },
     /// Delivery resumed.
-    Resume { id: RedemptionId },
+    Resume {
+        id: RedemptionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<u64>,
+    },
     /// The redeemer sent its hashrate to other pools.
     Pools {
         id: RedemptionId,
@@ -646,26 +717,28 @@ impl RedemptionLedger {
                     floor_tih,
                     supplier,
                     stop_hash,
+                    opened_ms,
                 } => {
                     // A duplicate open can only come from a hand-edited
                     // file; keep the first.
-                    let _ = ledger.open(
+                    let _ = ledger.insert(
                         Redemption::new(id, amount_tih, pool_url, worker_name)
                             .with_password(worker_password)
                             .with_fallbacks(fallbacks)
                             .with_supplier(supplier)
                             .with_stop_hash(stop_hash)
-                            .with_floor(floor_tih.unwrap_or(amount_tih)),
+                            .with_floor(floor_tih.unwrap_or(amount_tih))
+                            .with_opened_ms(opened_ms),
                     );
                 }
-                LedgerRecord::Pause { id, by } => {
+                LedgerRecord::Pause { id, by, at_ms } => {
                     if let Some(r) = ledger.lock().get_mut(&id) {
-                        r.paused_by = Some(by);
+                        r.note_pause(by, at_ms);
                     }
                 }
-                LedgerRecord::Resume { id } => {
+                LedgerRecord::Resume { id, at_ms } => {
                     if let Some(r) = ledger.lock().get_mut(&id) {
-                        r.paused_by = None;
+                        r.note_resume(at_ms);
                     }
                 }
                 LedgerRecord::Pools {
@@ -742,6 +815,7 @@ impl RedemptionLedger {
                     floor_tih: Some(r.floor_tih),
                     supplier: r.supplier.clone(),
                     stop_hash: r.stop_hash.clone(),
+                    opened_ms: r.opened_ms,
                 };
                 let credits = r.pool_hashes.iter().map(|p| LedgerRecord::PoolCredit {
                     id: r.id,
@@ -751,11 +825,37 @@ impl RedemptionLedger {
                 });
                 let settle = (r.state == RedemptionState::Settled)
                     .then_some(LedgerRecord::Settle { id: r.id });
-                let pause = r.paused_by.map(|by| LedgerRecord::Pause { id: r.id, by });
+                // Past pauses with their times, then the pause it is in
+                // now (if any) under whoever holds it.
+                let mut pauses = Vec::new();
+                if r.opened_ms.is_some() {
+                    for p in &r.pauses {
+                        pauses.push(LedgerRecord::Pause {
+                            id: r.id,
+                            by: match p.to_ms {
+                                None => r.paused_by.unwrap_or_default(),
+                                Some(_) => Pauser::default(),
+                            },
+                            at_ms: Some(p.from_ms),
+                        });
+                        if let Some(t) = p.to_ms {
+                            pauses.push(LedgerRecord::Resume {
+                                id: r.id,
+                                at_ms: Some(t),
+                            });
+                        }
+                    }
+                } else if let Some(by) = r.paused_by {
+                    pauses.push(LedgerRecord::Pause {
+                        id: r.id,
+                        by,
+                        at_ms: None,
+                    });
+                }
                 std::iter::once(open)
                     .chain(credits)
                     .chain(settle)
-                    .chain(pause)
+                    .chain(pauses)
             })
             .collect();
         journal.rewrite(&compact)?;
@@ -802,7 +902,14 @@ impl RedemptionLedger {
         }
     }
 
-    pub fn open(&self, redemption: Redemption) -> Result<(), LedgerError> {
+    pub fn open(&self, mut redemption: Redemption) -> Result<(), LedgerError> {
+        redemption.opened_ms = Some(now_ms());
+        redemption.pauses.clear();
+        self.insert(redemption)
+    }
+
+    /// [`Self::open`] as given: replay keeps the journaled open time.
+    fn insert(&self, redemption: Redemption) -> Result<(), LedgerError> {
         let mut map = self.lock();
         if map.contains_key(&redemption.id) {
             return Err(LedgerError::Duplicate(redemption.id));
@@ -819,6 +926,7 @@ impl RedemptionLedger {
             floor_tih: Some(redemption.floor_tih),
             supplier: redemption.supplier.clone(),
             stop_hash: redemption.stop_hash.clone(),
+            opened_ms: redemption.opened_ms,
         });
         map.insert(id, redemption);
         // Take `order` while still holding `inner` so the two never
@@ -957,8 +1065,13 @@ impl RedemptionLedger {
         {
             return Ok(false);
         }
-        redemption.paused_by = Some(by);
-        self.record(&LedgerRecord::Pause { id: *id, by });
+        let at_ms = now_ms();
+        redemption.note_pause(by, Some(at_ms));
+        self.record(&LedgerRecord::Pause {
+            id: *id,
+            by,
+            at_ms: Some(at_ms),
+        });
         tracing::info!(redemption = %id, by = by.as_str(), "redemption paused");
         Ok(true)
     }
@@ -976,8 +1089,12 @@ impl RedemptionLedger {
             }
             Some(_) => {}
         }
-        redemption.paused_by = None;
-        self.record(&LedgerRecord::Resume { id: *id });
+        let at_ms = now_ms();
+        redemption.note_resume(Some(at_ms));
+        self.record(&LedgerRecord::Resume {
+            id: *id,
+            at_ms: Some(at_ms),
+        });
         tracing::info!(redemption = %id, by = by.as_str(), "redemption resumed");
         Ok(true)
     }
@@ -1240,6 +1357,82 @@ mod tests {
         ledger.credit_share(&id(2), 1e9).unwrap();
         let ids: Vec<_> = ledger.active().iter().map(|r| r.id).collect();
         assert_eq!(ids, vec![id(5), id(9)]);
+    }
+
+    #[test]
+    fn pause_times_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("redemptions.jsonl");
+        let before = now_ms();
+        {
+            let ledger = RedemptionLedger::persistent(&path).unwrap();
+            ledger
+                .open(Redemption::new(id(1), 4, "p".into(), "w".into()))
+                .unwrap();
+            assert_eq!(ledger.get(&id(1)).unwrap().pause_history(), Some(&[][..]));
+            ledger.pause(&id(1), Pauser::Redeemer).unwrap();
+            // The operator taking over the pause doesn't start another.
+            ledger.pause(&id(1), Pauser::Operator).unwrap();
+            ledger.resume(&id(1), Pauser::Operator).unwrap();
+            ledger.pause(&id(1), Pauser::Operator).unwrap();
+        }
+        let after = now_ms();
+        let check = |r: &Redemption| {
+            let opened = r.opened_ms.unwrap();
+            assert!(before <= opened && opened <= after);
+            let p = r.pause_history().unwrap();
+            assert_eq!(p.len(), 2);
+            assert!(opened <= p[0].from_ms && p[0].from_ms <= p[0].to_ms.unwrap());
+            assert!(p[0].to_ms.unwrap() <= p[1].from_ms && p[1].from_ms <= after);
+            assert_eq!(p[1].to_ms, None);
+            assert_eq!(r.paused_by, Some(Pauser::Operator));
+        };
+        // Twice: once from the raw journal, once from its compaction.
+        let first = RedemptionLedger::persistent(&path)
+            .unwrap()
+            .get(&id(1))
+            .unwrap();
+        check(&first);
+        let second = RedemptionLedger::persistent(&path)
+            .unwrap()
+            .get(&id(1))
+            .unwrap();
+        check(&second);
+        assert_eq!(first.pauses, second.pauses);
+    }
+
+    #[test]
+    fn pauses_without_times_drop_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("redemptions.jsonl");
+        let open = |n: u8, opened: &str| {
+            format!(
+                r#"{{"op":"open","id":"{}","amount_tih":4,"pool_url":"p","worker_name":"w"{opened}}}"#,
+                id(n)
+            )
+        };
+        let lines = [
+            // Opened before times were kept.
+            open(1, ""),
+            format!(r#"{{"op":"pause","id":"{}"}}"#, id(1)),
+            // Opened with a time, then a pause from an older mine.
+            open(2, r#","opened_ms":5"#),
+            format!(r#"{{"op":"pause","id":"{}"}}"#, id(2)),
+            format!(r#"{{"op":"resume","id":"{}"}}"#, id(2)),
+            // A resume with a time but no pause before it.
+            open(3, r#","opened_ms":5"#),
+            format!(r#"{{"op":"resume","id":"{}","at_ms":9}}"#, id(3)),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        for _ in 0..2 {
+            let ledger = RedemptionLedger::persistent(&path).unwrap();
+            let r1 = ledger.get(&id(1)).unwrap();
+            assert_eq!(r1.pause_history(), None);
+            assert!(r1.is_paused());
+            assert_eq!(ledger.get(&id(2)).unwrap().pause_history(), None);
+            assert_eq!(ledger.get(&id(3)).unwrap().pause_history(), Some(&[][..]));
+            assert_eq!(ledger.get(&id(3)).unwrap().opened_ms, Some(5));
+        }
     }
 
     #[test]
