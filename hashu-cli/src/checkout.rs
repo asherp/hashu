@@ -2444,6 +2444,11 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
             "paused": r.is_paused(),
             // "redeemer" or "operator" while paused, else null.
             "paused_by": r.paused_by.map(|p| p.as_str()),
+            // When it opened and every pause `{from_ms, to_ms}` (to_ms
+            // null while paused), Unix ms; both null when the mine didn't
+            // keep the times (opened before it did).
+            "opened_ms": r.pause_history().and(r.opened_ms),
+            "pauses": r.pause_history(),
             // Rigs filling it now (null once finished, while paused, or
             // without a router), and while 0 the seconds until one should
             // take it (null when there is no estimate).
