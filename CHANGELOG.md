@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+## 2026.1218.1
+
 - #273 Redemptions report when they opened and every pause
   - Progress JSON: `opened_ms`, `pauses`
 
