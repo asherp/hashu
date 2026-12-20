@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+## 2026.1220.1
+
 - #278 Default pool account set in the operator app; rigs untouched
   - Your rigs mine there as <account>.<rig>
   - Pool and account change at runtime; idle rigs move in place
