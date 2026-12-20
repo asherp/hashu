@@ -375,6 +375,7 @@ fn redeemer_cfg() -> PoolCfg {
 }
 
 struct Setup {
+    router: Arc<Router>,
     proxy: String,
     metrics: Arc<ProxyMetrics>,
     ledger: Arc<RedemptionLedger>,
@@ -397,8 +398,9 @@ async fn setup_with(default: PoolCfg, redeemer: PoolCfg) -> Setup {
             .with_private_pools(true),
     );
     let credit = CreditContext::new(Arc::new(ShareCrediter::new(ledger.clone())), router.clone());
-    let (proxy, metrics) = spawn_proxy(router, Some(credit)).await;
+    let (proxy, metrics) = spawn_proxy(router.clone(), Some(credit)).await;
     Setup {
+        router,
         proxy,
         metrics,
         ledger,
@@ -500,6 +502,34 @@ async fn redemption_switches_pool_without_reconnecting() {
     assert_eq!(m.submit_result().await, true);
 
     // One miner connection the whole time.
+    assert_eq!(s.metrics.connections_accepted.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn operator_switches_default_pool_and_account_without_touching_the_rig() {
+    use hashu_proxy::router::DefaultPool;
+    let mut s = setup(redeemer_cfg()).await;
+    s.router.set_default_pool(DefaultPool {
+        upstream: s.router.default_upstream(),
+        account: Some("hashu".into()),
+    });
+    // The rig still says miner.1; the pool sees the operator's account.
+    let mut m = Miner::connect(&s.proxy, None, false).await;
+    assert_eq!(recv(&mut s.seen).await, auth("default", "hashu.1"));
+    let cb = m.submit_on(None).await;
+    expect_submit(&mut s.seen, "default", "hashu.1", &cb).await;
+    assert_eq!(m.submit_result().await, true);
+
+    // Another pool and account: the idle rig moves in place.
+    s.router.set_default_pool(DefaultPool {
+        upstream: s.redeemer.clone(),
+        account: Some("acct".into()),
+    });
+    m.until_job("rj1").await;
+    assert_eq!(recv(&mut s.seen).await, auth("redeemer", "acct.1"));
+    let cb = m.submit_on(None).await;
+    expect_submit(&mut s.seen, "redeemer", "acct.1", &cb).await;
+    assert_eq!(m.submit_result().await, true);
     assert_eq!(s.metrics.connections_accepted.load(Ordering::Relaxed), 1);
 }
 
@@ -673,6 +703,7 @@ async fn home_pool_miner_idles_at_home_and_is_borrowed_for_redemptions() {
     assert_eq!(m.submit_result().await, true);
 
     let s = Setup {
+        router: router.clone(),
         proxy,
         metrics: Arc::new(ProxyMetrics::default()),
         ledger: ledger.clone(),

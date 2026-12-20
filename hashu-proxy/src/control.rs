@@ -292,7 +292,12 @@ fn status(state: &ControlState) -> Value {
         // Which build answered, to match a user's error to a mine release.
         "version": hashu_core::build::VERSION,
         "commit": hashu_core::build::GIT_COMMIT,
-        "default_upstream": state.default_upstream,
+        // The router's, which the operator can change at runtime.
+        "default_upstream": state
+            .router
+            .as_ref()
+            .map(|r| r.default_upstream())
+            .unwrap_or_else(|| state.default_upstream.clone()),
         "active_redemptions": active,
         "redemptions": redemptions,
         "metrics": {
