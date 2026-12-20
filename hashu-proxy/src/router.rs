@@ -179,8 +179,14 @@ impl RigRate {
 /// Where a connection's shares go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// Operator's default pool; lines pass through unmodified.
-    Default { upstream: String },
+    /// Operator's default pool. Lines pass through, minus the proxy's
+    /// own password options; with an `account` (see
+    /// [`Router::set_default_pool`]) the rig authorizes as
+    /// `<account>.<rig>` (see [`default_worker`]).
+    Default {
+        upstream: String,
+        account: Option<String>,
+    },
     /// The miner's own home pool (see [`crate::home`]): its own user,
     /// its password without the `pool=` option. Credits nothing.
     Home {
@@ -206,7 +212,7 @@ impl Route {
     /// [`crate::upstream::dial`]).
     pub fn upstream(&self) -> &str {
         match self {
-            Route::Default { upstream }
+            Route::Default { upstream, .. }
             | Route::Home { upstream, .. }
             | Route::Redemption { upstream, .. } => upstream,
         }
@@ -231,17 +237,42 @@ impl Route {
 
     /// Rewrite a miner→pool line for this route. On a redemption route,
     /// `mining.authorize` and `mining.submit` carry the redeemer's worker
-    /// name instead of the miner's. On the default route only the
-    /// proxy's own `pool=` / `pw=` options are taken out of the authorize
-    /// password, so a secret never reaches a pool. Anything else is
-    /// returned as-is (`None`).
+    /// name instead of the miner's. On the default route the proxy's own
+    /// `pool=` / `pw=` options are taken out of the authorize password, so
+    /// a secret never reaches a pool, and with an operator account the
+    /// user becomes `<account>.<rig>`. Anything else is returned as-is
+    /// (`None`).
     pub fn rewrite_miner_line(&self, line: &str) -> Option<String> {
-        match self.credentials() {
-            Some((worker_name, worker_password)) => {
+        match (self.credentials(), self) {
+            (Some((worker_name, worker_password)), _) => {
                 rewrite_worker(line, worker_name, worker_password)
             }
-            None => strip_default_authorize(line),
+            (
+                None,
+                Route::Default {
+                    account: Some(a), ..
+                },
+            ) => rewrite_default(line, a),
+            (None, _) => strip_default_authorize(line),
         }
+    }
+
+    /// The `params` of the miner's own `mining.authorize` as this
+    /// route's pool should see them when the route has no credentials of
+    /// its own: proxy options stripped, and on the default pool with an
+    /// operator account, the user renamed (see [`default_worker`]).
+    pub fn passthrough_authorize(&self, params: &Value) -> Value {
+        let mut params = crate::home::strip_authorize_params(params);
+        if let Route::Default {
+            account: Some(a), ..
+        } = self
+        {
+            if let Some(user) = params.get_mut(0) {
+                let renamed = default_worker(a, user.as_str().unwrap_or(""));
+                *user = Value::String(renamed);
+            }
+        }
+        params
     }
 
     /// Worker name and password this route authorizes with, or `None`
@@ -302,6 +333,65 @@ fn strip_default_authorize(line: &str) -> Option<String> {
     let mut out = serde_json::to_string(&v).ok()?;
     out.push('\n');
     Some(out)
+}
+
+/// A `mining.authorize` or `mining.submit` line for the default pool
+/// under the operator's `account`: the user becomes
+/// [`default_worker`]`(account, user)` and the authorize password loses
+/// the proxy's own options. `None` for any other line.
+fn rewrite_default(line: &str, account: &str) -> Option<String> {
+    let mut v: Value = serde_json::from_str(line.trim()).ok()?;
+    let method = v.get("method")?.as_str()?;
+    let is_authorize = method == "mining.authorize";
+    if !is_authorize && method != "mining.submit" {
+        return None;
+    }
+    let params = v.get_mut("params")?.as_array_mut()?;
+    let first = params.first_mut()?;
+    *first = Value::String(default_worker(account, first.as_str().unwrap_or("")));
+    if is_authorize {
+        if let Some(pw) = params.get_mut(1) {
+            if let Some(clean) = pw.as_str().and_then(crate::home::strip_proxy_options) {
+                *pw = Value::String(clean);
+            }
+        }
+    }
+    let mut out = serde_json::to_string(&v).ok()?;
+    out.push('\n');
+    Some(out)
+}
+
+/// Worker name for one of the operator's rigs on the default pool when
+/// the operator names the pool account: the rig's own label (what
+/// follows the first `.` of its user, or the whole user if it has none)
+/// under `account`. `asherp.bitaxe` under `hashu` is `hashu.bitaxe`;
+/// `bitaxe` is `hashu.bitaxe`; an empty user is just `hashu`. So the
+/// operator changes accounts without touching the rigs.
+pub fn default_worker(account: &str, user: &str) -> String {
+    let account = account.trim();
+    let user = user.trim();
+    let label = user.split_once('.').map_or(user, |(_, l)| l).trim();
+    if label.is_empty() {
+        account.to_string()
+    } else {
+        format!("{account}.{label}")
+    }
+}
+
+/// Clean an operator-typed default pool account: trimmed, `None` if
+/// empty. Refused if it has a `.` (the account is what comes before the
+/// rig's label), whitespace, a `,` or is longer than 64 characters.
+pub fn check_default_account(account: Option<&str>) -> Result<Option<String>, String> {
+    let Some(a) = account.map(str::trim).filter(|a| !a.is_empty()) else {
+        return Ok(None);
+    };
+    if a.chars().count() > 64 {
+        return Err("account is longer than 64 characters".into());
+    }
+    if a.contains('.') || a.contains(',') || a.chars().any(char::is_whitespace) {
+        return Err("account must not contain '.', ',' or spaces".into());
+    }
+    Ok(Some(a.to_string()))
 }
 
 /// Turn a melt request's `pool_url` into an upstream the proxy can dial
@@ -546,7 +636,9 @@ fn rig_label(authorize: &Value) -> Option<String> {
 
 /// Shared routing state. One per proxy process.
 pub struct Router {
-    default_upstream: String,
+    /// Where idle rigs mine, and under which account (see
+    /// [`Router::set_default_pool`]).
+    default_pool: Mutex<DefaultPool>,
     ledger: Arc<RedemptionLedger>,
     mode: SwitchMode,
     home: HomeConfig,
@@ -568,6 +660,19 @@ pub struct Router {
     efficiency: Option<Arc<RigEfficiency>>,
 }
 
+/// The operator's default pool: where rigs with no home pool mine while
+/// no order needs them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DefaultPool {
+    /// `host:port`, `tls://host:port` or `sv2://…` (see
+    /// [`crate::upstream::normalize_upstream`]). Empty: none.
+    pub upstream: String,
+    /// The pool account the operator's own rigs authorize under
+    /// (`<account>.<rig>`, see [`default_worker`]). `None`: each rig's
+    /// own user is passed through.
+    pub account: Option<String>,
+}
+
 /// What a new connection gets from [`Router::assign`].
 pub struct Assignment {
     pub conn: ConnectionId,
@@ -581,7 +686,10 @@ pub struct Assignment {
 impl Router {
     pub fn new(default_upstream: impl Into<String>, ledger: Arc<RedemptionLedger>) -> Self {
         Self {
-            default_upstream: default_upstream.into(),
+            default_pool: Mutex::new(DefaultPool {
+                upstream: default_upstream.into(),
+                account: None,
+            }),
             ledger,
             mode: SwitchMode::default(),
             home: HomeConfig::off(),
@@ -695,8 +803,43 @@ impl Router {
         &self.ledger
     }
 
-    pub fn default_upstream(&self) -> &str {
-        &self.default_upstream
+    /// The default pool's upstream (empty: none).
+    pub fn default_upstream(&self) -> String {
+        self.default_pool().upstream
+    }
+
+    /// The default pool and the account the operator's rigs use there.
+    pub fn default_pool(&self) -> DefaultPool {
+        self.default_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Point idle rigs at another default pool or account, without
+    /// touching the rigs: each connection idling on the old one moves on
+    /// the next [`Router::reconcile`] (in place when seamless), and the
+    /// operator's own rigs authorize there as `<account>.<rig>` (see
+    /// [`default_worker`]). Rigs serving orders or on their home pools
+    /// stay; they come back to the new one.
+    pub fn set_default_pool(&self, pool: DefaultPool) {
+        {
+            let mut cur = self
+                .default_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *cur == pool {
+                return;
+            }
+            tracing::info!(upstream = %pool.upstream, account = ?pool.account, "default pool changed");
+            *cur = pool.clone();
+        }
+        let mut inner = self.lock();
+        for b in inner.conns.values_mut() {
+            if matches!(b.idle, Route::Default { .. }) {
+                b.idle = default_route(&pool, &b.serves);
+            }
+        }
     }
 
     /// Pick a route for a newly accepted miner connection.
@@ -898,6 +1041,11 @@ impl Router {
             if matches!(b.idle, Route::Default { .. }) && matches!(idle, Route::Home { .. }) {
                 tracing::info!(%conn, upstream = idle.upstream(), "miner has a home pool; it goes there after its next redemption or reconnect");
                 b.idle = idle;
+            } else if matches!(b.idle, Route::Default { .. }) {
+                // One of the operator's rigs now known: it takes the
+                // operator's account on the default pool (moved on the
+                // next reconcile).
+                b.idle = default_route(&self.default_pool(), &b.serves);
             }
             if let Some(mint) = left {
                 inner.served_until.insert(mint, unix_ms());
@@ -924,7 +1072,7 @@ impl Router {
         {
             return Some(format!("{REFUSE_WRONG_SECRET} {n}"));
         }
-        (id.home.is_none() && self.default_upstream.trim().is_empty())
+        (id.home.is_none() && self.default_upstream().trim().is_empty())
             .then(|| REFUSE_NO_HOME.to_string())
     }
 
@@ -999,9 +1147,7 @@ impl Router {
                 worker_name: h.worker_name.clone(),
                 worker_password: h.worker_password.clone(),
             },
-            None => Route::Default {
-                upstream: self.default_upstream.clone(),
-            },
+            None => default_route(&self.default_pool(), &self.serves(identity)),
         }
     }
 
@@ -1452,12 +1598,20 @@ impl Router {
                         }
                     }
                     Route::Default { .. } | Route::Home { .. } => {
-                        if mine.is_empty() || b.holding() {
-                            continue;
-                        }
-                        let t = pick_route(&mine, &inner, Some(conn), now, &b.idle);
-                        // Every order is capped: stay on the default pool.
-                        if t.redemption_id().is_none() {
+                        // The operator changed the default pool or its
+                        // account: idle rigs on the old one move.
+                        let stale = matches!(
+                            (&b.route, &b.idle),
+                            (Route::Default { .. }, Route::Default { .. })
+                        ) && b.route != b.idle;
+                        let t = if mine.is_empty() || b.holding() {
+                            b.idle.clone()
+                        } else {
+                            pick_route(&mine, &inner, Some(conn), now, &b.idle)
+                        };
+                        // No order to fill, or every order is capped: stay
+                        // where it idles.
+                        if t.redemption_id().is_none() && !stale {
                             continue;
                         }
                         t
@@ -1892,6 +2046,16 @@ fn in_first_half(r: &Redemption) -> bool {
     r.accumulated_hashes.saturating_mul(2) < r.target_hashes
 }
 
+/// The default pool route for a rig that `serves`: only the operator's
+/// own rigs take the operator's account; a supplier's rig, or one that
+/// fills no orders, keeps its own user.
+fn default_route(pool: &DefaultPool, serves: &Serves) -> Route {
+    Route::Default {
+        upstream: pool.upstream.clone(),
+        account: pool.account.clone().filter(|_| *serves == Serves::Operator),
+    }
+}
+
 /// Choose a route for connection `placing` (or a brand new one when
 /// `None`) over the active redemptions, oldest first. See the module docs
 /// for the rules; `idle` (the connection's home pool or the default pool)
@@ -2005,6 +2169,7 @@ mod tests {
         };
         let default = Route::Default {
             upstream: "10.0.0.6:3333".into(),
+            account: None,
         };
         assert_eq!(r.reach_for(&redemption), Reach::PublicOnly);
         assert_eq!(r.reach_for(&default), Reach::Any);
@@ -2058,6 +2223,7 @@ mod tests {
     fn default_route_never_rewrites() {
         let r = Route::Default {
             upstream: "pool:3333".into(),
+            account: None,
         };
         let auth = r#"{"id":2,"method":"mining.authorize","params":["miner.1","x"]}"#;
         assert_eq!(r.rewrite_miner_line(auth), None);
@@ -2085,7 +2251,8 @@ mod tests {
         assert_eq!(
             a.route,
             Route::Default {
-                upstream: "default:3333".into()
+                upstream: "default:3333".into(),
+                account: None
             }
         );
     }
@@ -2775,6 +2942,7 @@ mod tests {
                 a.conn,
                 Route::Default {
                     upstream: "default:3333".into(),
+                    account: None,
                 },
             );
         }
@@ -3216,7 +3384,8 @@ mod tests {
         assert_eq!(
             bob.route,
             Route::Default {
-                upstream: "default:3333".into()
+                upstream: "default:3333".into(),
+                account: None
             },
             "a stranger idles on the default pool and is never borrowed"
         );
@@ -3546,5 +3715,177 @@ mod tests {
         assert_eq!("seamless".parse::<SwitchMode>(), Ok(SwitchMode::Seamless));
         assert_eq!("Reconnect".parse::<SwitchMode>(), Ok(SwitchMode::Reconnect));
         assert!("bogus".parse::<SwitchMode>().is_err());
+    }
+
+    #[test]
+    fn default_worker_puts_the_rigs_label_under_the_account() {
+        assert_eq!(default_worker("hashu", "asherp.bitaxe"), "hashu.bitaxe");
+        assert_eq!(default_worker(" hashu ", " bitaxe "), "hashu.bitaxe");
+        assert_eq!(default_worker("hashu", "a.b.c"), "hashu.b.c");
+        assert_eq!(default_worker("hashu", "asherp."), "hashu");
+        assert_eq!(default_worker("hashu", ""), "hashu");
+    }
+
+    #[test]
+    fn default_account_is_checked() {
+        assert_eq!(check_default_account(None), Ok(None));
+        assert_eq!(check_default_account(Some("  ")), Ok(None));
+        assert_eq!(
+            check_default_account(Some(" hashu ")),
+            Ok(Some("hashu".into()))
+        );
+        for bad in ["a.b", "a b", "a,b", &"x".repeat(65)] {
+            assert!(check_default_account(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    fn pool_with(account: Option<&str>) -> DefaultPool {
+        DefaultPool {
+            upstream: "default:3333".into(),
+            account: account.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn default_route_with_an_account_renames_authorize_and_submit() {
+        let r = Route::Default {
+            upstream: "pool:3333".into(),
+            account: Some("hashu".into()),
+        };
+        let auth = r#"{"id":2,"method":"mining.authorize","params":["asherp.bitaxe","pw=s,d=9"]}"#;
+        let out: Value = serde_json::from_str(&r.rewrite_miner_line(auth).unwrap()).unwrap();
+        assert_eq!(out["params"], serde_json::json!(["hashu.bitaxe", "d=9"]));
+        let sub =
+            r#"{"id":3,"method":"mining.submit","params":["asherp.bitaxe","j","00","5f","1"]}"#;
+        let out: Value = serde_json::from_str(&r.rewrite_miner_line(sub).unwrap()).unwrap();
+        assert_eq!(out["params"][0], "hashu.bitaxe");
+        assert_eq!(out["params"][1], "j");
+        // A password with nothing of the proxy's is left as sent.
+        let plain = r#"{"id":2,"method":"mining.authorize","params":["asherp.bitaxe","x"]}"#;
+        let out: Value = serde_json::from_str(&r.rewrite_miner_line(plain).unwrap()).unwrap();
+        assert_eq!(out["params"], serde_json::json!(["hashu.bitaxe", "x"]));
+        let other = r#"{"id":1,"method":"mining.subscribe","params":[]}"#;
+        assert_eq!(r.rewrite_miner_line(other), None);
+        assert_eq!(r.rewrite_miner_line("not json"), None);
+        // On a switch the saved authorize is replayed the same way.
+        assert_eq!(
+            r.passthrough_authorize(&serde_json::json!(["asherp.bitaxe", "pw=s"])),
+            serde_json::json!(["hashu.bitaxe", "x"])
+        );
+        let plain = Route::Default {
+            upstream: "pool:3333".into(),
+            account: None,
+        };
+        assert_eq!(
+            plain.passthrough_authorize(&serde_json::json!(["asherp.bitaxe", "pw=s"])),
+            serde_json::json!(["asherp.bitaxe", "x"])
+        );
+    }
+
+    #[test]
+    fn only_the_operators_rigs_take_the_default_account() {
+        let router = secret_router(Arc::new(RedemptionLedger::new()));
+        router.set_default_pool(pool_with(Some("hashu")));
+        let account = |a: &Assignment| match &a.route {
+            Route::Default { account, .. } => account.clone(),
+            r => panic!("expected the default pool, got {r:?}"),
+        };
+        let ours = rig(&router, "asherp.bitaxe", "pw=op-secret");
+        assert_eq!(account(&ours), Some("hashu".into()));
+        // A supplier's rig and a stranger keep their own names.
+        assert_eq!(account(&rig(&router, "alice.rig1", "pw=a-secret")), None);
+        assert_eq!(account(&rig(&router, "bob.rig1", "x")), None);
+        // With no operator rigs named, every rig is the operator's.
+        let open = Router::new("default:3333", Arc::new(RedemptionLedger::new()));
+        open.set_default_pool(pool_with(Some("hashu")));
+        assert_eq!(
+            account(&open.assign(ConnectionId::next())),
+            Some("hashu".into())
+        );
+    }
+
+    #[test]
+    fn the_deprecated_worker_prefix_still_names_the_operators_rigs() {
+        let router = operator_router(Arc::new(RedemptionLedger::new()));
+        router.set_default_pool(pool_with(Some("acct")));
+        let r = rig(&router, "hashu.bitaxe", "x");
+        let line = r#"{"id":2,"method":"mining.authorize","params":["hashu.bitaxe","x"]}"#;
+        let out: Value = serde_json::from_str(&r.route.rewrite_miner_line(line).unwrap()).unwrap();
+        assert_eq!(out["params"][0], "acct.bitaxe");
+    }
+
+    #[test]
+    fn changing_the_default_pool_moves_idle_rigs_without_touching_them() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = secret_router(ledger.clone());
+        let ours = rig(&router, "asherp.bitaxe", "pw=op-secret");
+        let stranger = rig(&router, "bob.rig1", "x");
+        let home = rig(
+            &router,
+            "asherp.nerd",
+            "pw=op-secret,pool=public-pool.io:21496",
+        );
+        assert_eq!(router.reconcile(), 0, "nothing changed yet");
+
+        router.set_default_pool(DefaultPool {
+            upstream: "tls://new:4333".into(),
+            account: Some("hashu".into()),
+        });
+        assert_eq!(router.default_upstream(), "tls://new:4333");
+        assert_eq!(router.default_pool().account.as_deref(), Some("hashu"));
+        // Ours and the stranger move to the new pool; the home rig stays.
+        assert_eq!(router.reconcile(), 2);
+        assert_eq!(
+            switch_target(&ours),
+            Route::Default {
+                upstream: "tls://new:4333".into(),
+                account: Some("hashu".into()),
+            }
+        );
+        assert_eq!(
+            switch_target(&stranger),
+            Route::Default {
+                upstream: "tls://new:4333".into(),
+                account: None,
+            }
+        );
+        assert_eq!(*home.signal.borrow(), Signal::Stay);
+        router.switched(ours.conn, switch_target(&ours));
+        router.switched(stranger.conn, switch_target(&stranger));
+        assert_eq!(router.reconcile(), 0, "settled");
+        // Setting the same pool again changes nothing.
+        router.set_default_pool(router.default_pool());
+        assert_eq!(router.reconcile(), 0);
+
+        // The operator's rigs still fill orders (the home rig too).
+        open_for(&ledger, 1, None);
+        assert_eq!(router.reconcile(), 2);
+        assert_eq!(switch_target(&ours).redemption_id(), Some(rid(1)));
+    }
+
+    #[test]
+    fn a_rig_identified_late_takes_the_account() {
+        let router = secret_router(Arc::new(RedemptionLedger::new()));
+        router.set_default_pool(pool_with(Some("hashu")));
+        let a = router.assign_with(ConnectionId::next(), None);
+        assert_eq!(
+            a.route,
+            Route::Default {
+                upstream: "default:3333".into(),
+                account: None,
+            }
+        );
+        router.identify(
+            a.conn,
+            &serde_json::json!(["asherp.bitaxe", "pw=op-secret"]),
+        );
+        assert_eq!(router.reconcile(), 1);
+        assert_eq!(
+            switch_target(&a),
+            Route::Default {
+                upstream: "default:3333".into(),
+                account: Some("hashu".into()),
+            }
+        );
     }
 }

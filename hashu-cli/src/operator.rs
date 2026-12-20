@@ -258,6 +258,11 @@ pub struct MintControls {
     /// (`HASHU_EXPIRED_POOL_*`): where the mine starts until the operator
     /// sets one.
     expired_pool_env: Mutex<Option<ExpiredPoolSetting>>,
+    /// The default pool and account as the operator set them. Unset: the
+    /// environment's (`HASHU_UPSTREAM`, `HASHU_UPSTREAM_ACCOUNT`).
+    default_pool: Mutex<Option<DefaultPoolSetting>>,
+    /// The default pool from the environment, the starting value.
+    default_pool_env: Mutex<Option<DefaultPoolSetting>>,
     /// The ehash reserve (#257, see [`crate::reserve`]): a gap in what the
     /// mine owes holds sales and is mined into the reserve. Off by default.
     ehash_reserve: AtomicBool,
@@ -298,6 +303,34 @@ pub struct ExpiredPoolSetting {
     /// Backup ehash pools, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backups: Vec<ExpiredPoolBackup>,
+}
+
+/// The operator's default pool, as saved: where idle rigs mine and the
+/// pool account Hashu's own rigs authorize under there (`<account>.<rig>`,
+/// see [`hashu_proxy::router::default_worker`]). Changing it never needs
+/// the rigs touched.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DefaultPoolSetting {
+    /// The pool as typed (`stratum+tcp://`, `stratum+ssl://`,
+    /// `stratum2+tcp://`).
+    pub url: String,
+    /// Pool account; `None` passes each rig's own user through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+impl DefaultPoolSetting {
+    /// Check the setting into what the router runs.
+    pub fn check(&self) -> Result<hashu_proxy::router::DefaultPool, String> {
+        let url = self.url.trim();
+        let upstream = hashu_proxy::upstream::normalize_upstream(url).ok_or_else(|| {
+            format!(
+                "pool must be stratum+tcp://host:port, stratum+ssl://host:port or stratum2+tcp://host[:port]/<authority key> (got {url})"
+            )
+        })?;
+        let account = hashu_proxy::router::check_default_account(self.account.as_deref())?;
+        Ok(hashu_proxy::router::DefaultPool { upstream, account })
+    }
 }
 
 /// A backup ehash pool for expired epochs, as saved.
@@ -372,6 +405,9 @@ struct SavedSettings {
     /// Designated pool for expired epochs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expired_pool: Option<ExpiredPoolSetting>,
+    /// Default pool and account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_pool: Option<DefaultPoolSetting>,
     /// The ehash reserve is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ehash_reserve: Option<bool>,
@@ -406,6 +442,8 @@ impl MintControls {
             rig_efficiency: Arc::new(RigEfficiency::new()),
             expired_pool: Mutex::new(None),
             expired_pool_env: Mutex::new(None),
+            default_pool: Mutex::new(None),
+            default_pool_env: Mutex::new(None),
             ehash_reserve: AtomicBool::new(false),
             reserve_public: AtomicBool::new(false),
             terms: Arc::new(crate::terms::Terms::default()),
@@ -477,6 +515,14 @@ impl MintControls {
         if let Some(p) = saved.expired_pool {
             *self.expired_pool.lock().unwrap() = Some(p);
         }
+        if let Some(p) = saved.default_pool {
+            match p.check() {
+                Ok(_) => *self.default_pool.lock().unwrap() = Some(p),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), "ignoring saved default pool: {e}")
+                }
+            }
+        }
         if let Some(on) = saved.ehash_reserve {
             self.ehash_reserve.store(on, Ordering::Relaxed);
         }
@@ -535,6 +581,7 @@ impl MintControls {
             sat_melt_at_sats: self.sat_melt_at_sats(),
             rig_j_per_th: Some(self.rig_efficiency.stated()).filter(|m| !m.is_empty()),
             expired_pool: self.expired_pool.lock().unwrap().clone(),
+            default_pool: self.default_pool.lock().unwrap().clone(),
             ehash_reserve: Some(self.ehash_reserve()),
             reserve_public: Some(self.reserve_public()),
             rig_session_keep_days: Some(crate::telemetry::session_keep_days()),
@@ -560,6 +607,32 @@ impl MintControls {
             .unwrap()
             .clone()
             .map(|p| (p, "env"))
+    }
+    /// The default pool and where it comes from (`"settings"`: the
+    /// operator set it; `"env"`: the environment's).
+    pub fn default_pool(&self) -> Option<(DefaultPoolSetting, &'static str)> {
+        if let Some(p) = self.default_pool.lock().unwrap().clone() {
+            return Some((p, "settings"));
+        }
+        self.default_pool_env
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|p| (p, "env"))
+    }
+    /// The default pool from the environment, the starting value.
+    pub fn set_default_pool_env(&self, p: Option<DefaultPoolSetting>) {
+        *self.default_pool_env.lock().unwrap() = p;
+    }
+    /// The environment's default pool.
+    pub fn default_pool_env(&self) -> Option<DefaultPoolSetting> {
+        self.default_pool_env.lock().unwrap().clone()
+    }
+    /// Save the operator's default pool (`None`: back to the
+    /// environment's), and save. Applying it is the router's job.
+    pub fn set_default_pool(&self, p: Option<DefaultPoolSetting>) {
+        *self.default_pool.lock().unwrap() = p;
+        self.save();
     }
     /// Whether the ehash reserve is on.
     pub fn ehash_reserve(&self) -> bool {
@@ -1103,6 +1176,10 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
             "/api/expired-pool",
             get(expired_pool).post(set_expired_pool),
         )
+        .route(
+            "/api/default-pool",
+            get(default_pool).post(set_default_pool),
+        )
         .route("/api/expired-pool/release", post(release_expired_epoch))
         .route("/api/reserve", get(reserve).post(set_reserve))
         .route("/api/terms", get(terms_setting).post(set_terms_setting))
@@ -1343,6 +1420,111 @@ async fn set_rig_efficiency(State(s): State<Arc<OperatorState>>, body: Bytes) ->
     }
     tracing::info!(changes = changes.len(), "operator changed rig efficiency");
     Json(rig_efficiency_json(&s)).into_response()
+}
+
+/// `GET /api/default-pool`: where idle rigs mine and the account Hashu's
+/// own rigs use there, as running (`url`, `account`, `upstream`), where it
+/// comes from (`source`: `settings` or `env`) and the environment's
+/// (`env`), for a reset.
+async fn default_pool(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(default_pool_json(&s)).into_response()
+}
+
+fn default_pool_json(s: &OperatorState) -> Value {
+    let set = s.controls.default_pool();
+    let running = s.control.router.as_ref().map(|r| r.default_pool());
+    json!({
+        "url": set.as_ref().map(|(p, _)| p.url.clone()),
+        "account": set.as_ref().and_then(|(p, _)| p.account.clone()),
+        "source": set.as_ref().map(|(_, src)| *src),
+        "upstream": running.as_ref().map(|p| p.upstream.clone()),
+        "encrypted": set
+            .as_ref()
+            .and_then(|(p, _)| hashu_proxy::pool_check::transport_of(&p.url))
+            .map(|t| t.encrypted()),
+        "env": s.controls.default_pool_env(),
+        "available": s.control.router.is_some(),
+    })
+}
+
+/// `POST /api/default-pool` `{ "url": "stratum+ssl://…", "account": "…" | null }`
+/// points idle rigs at another pool or account, with no change on the
+/// rigs: those idling move in place, and Hashu's own rigs authorize as
+/// `<account>.<rig>`. A field left out keeps what is set. The pool is
+/// asked first (dial, subscribe, and authorize the bare account when one
+/// is given). `{ "reset": true }` goes back to the environment's.
+async fn set_default_pool(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let Some(router) = s.control.router.clone() else {
+        return bad("this mine runs no Stratum proxy".into());
+    };
+    let prev = s.controls.default_pool().map(|(p, _)| p);
+    let reset = v["reset"].as_bool() == Some(true);
+    let set = if reset {
+        match s.controls.default_pool_env() {
+            Some(p) => p,
+            None => return bad("no default pool in the environment to go back to".into()),
+        }
+    } else {
+        let url = match &v["url"] {
+            Value::String(u) => u.trim().to_string(),
+            Value::Null => match &prev {
+                Some(p) => p.url.clone(),
+                None => return bad("expected { \"url\": \"stratum+ssl://host:port\" }".into()),
+            },
+            _ => return bad("url must be a string".into()),
+        };
+        let account = match v.get("account") {
+            None => prev.as_ref().and_then(|p| p.account.clone()),
+            Some(Value::Null) => None,
+            Some(Value::String(a)) => Some(a.clone()),
+            Some(_) => return bad("account must be a string or null".into()),
+        };
+        DefaultPoolSetting { url, account }
+    };
+    let pool = match set.check() {
+        Ok(p) => p,
+        Err(e) => return bad(e),
+    };
+    let set = DefaultPoolSetting {
+        account: pool.account.clone(),
+        ..set
+    };
+    // The environment's pool is the mine's own config: not asked again.
+    if !reset && prev.as_ref() != Some(&set) {
+        if let Err(e) = check_default_pool(&set).await {
+            return bad(e);
+        }
+    }
+    router.set_default_pool(pool.clone());
+    router.reconcile();
+    s.controls.set_default_pool((!reset).then_some(set));
+    tracing::info!(upstream = %pool.upstream, account = ?pool.account, reset, "operator changed the default pool");
+    Json(default_pool_json(&s)).into_response()
+}
+
+/// Ask a new default pool before rigs go there: it must answer, and with
+/// an account, accept it.
+async fn check_default_pool(p: &DefaultPoolSetting) -> Result<(), String> {
+    use hashu_proxy::pool_check::{check_pool, Stage};
+    let worker = p.account.as_deref().unwrap_or("hashu");
+    let c = check_pool(&p.url, worker, None).await;
+    match c.stage {
+        None => Ok(()),
+        // Without an account each rig brings its own: only reachability counts.
+        Some(Stage::Authorize) if p.account.is_none() => Ok(()),
+        Some(Stage::Authorize) => Err(format!(
+            "the pool refused account {worker}: {}",
+            c.error.unwrap_or_default()
+        )),
+        Some(_) => Err(format!(
+            "the pool did not answer: {}",
+            c.error.unwrap_or_default()
+        )),
+    }
 }
 
 /// `GET /api/expired-pool`: the designated pool for expired epochs.
