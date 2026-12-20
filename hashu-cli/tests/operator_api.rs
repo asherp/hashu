@@ -125,6 +125,18 @@ async fn start_full(
     mrr_base: &str,
     epochs: bool,
 ) -> Api {
+    start_core(login, settings, records, mrr_base, epochs, None).await
+}
+
+/// As [`start_full`], with a proxy router behind the control state.
+async fn start_core(
+    login: bool,
+    settings: Option<&Path>,
+    records: Option<(&Path, &str)>,
+    mrr_base: &str,
+    epochs: bool,
+    proxy: Option<Arc<hashu_proxy::router::Router>>,
+) -> Api {
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
@@ -268,7 +280,7 @@ async fn start_full(
             default_upstream: "stratum+tcp://home.example:3333".into(),
             audit: Arc::new(ShareAudit::new()),
             allow_open: false,
-            router: None,
+            router: proxy,
         },
         meter,
         controls: controls.clone(),
@@ -774,6 +786,7 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
             "rig_j_per_th": { "ok.rig": 18.0, "typo.rig": 0.0 },
             "rig_session_keep_days": 0,
             "terms": { "NOPE": "x" },
+            "default_pool": { "url": "http://not-a-pool", "account": "a.b" },
         })
         .to_string(),
     )
@@ -784,6 +797,7 @@ async fn saved_settings_that_no_longer_make_sense_are_ignored() {
     // A saved efficiency out of range is dropped; the rest stays.
     assert_eq!(api.controls.rig_efficiency.get("ok.rig"), Some(18.0));
     assert_eq!(api.controls.rig_efficiency.get("typo.rig"), None);
+    assert!(api.controls.default_pool().is_none());
 
     // Unreadable or unparsable settings are an error at startup.
     let controls = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
@@ -2039,4 +2053,167 @@ async fn the_expired_epoch_pool_is_set_checked_and_saved() {
     assert!(!hashu_cli::expired::operator().unwrap().sealing());
     hashu_cli::expired::start(Some(cfg), true).unwrap();
     assert!(hashu_cli::expired::operator().unwrap().sealing());
+}
+
+/// A pool that answers subscribe, and authorize for any user but
+/// `nobody`, on as many connections as asked.
+async fn fake_pool() -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let v: Value = serde_json::from_str(&line).unwrap_or_default();
+                    let out = match v["method"].as_str() {
+                        Some("mining.subscribe") => {
+                            json!({"id": v["id"], "result": [[["mining.notify", "s"]], "abcdef01", 4], "error": null})
+                        }
+                        Some("mining.authorize") if v["params"][0] == "nobody" => {
+                            json!({"id": v["id"], "result": null, "error": [24, "unknown user", null]})
+                        }
+                        Some("mining.authorize") => {
+                            json!({"id": v["id"], "result": true, "error": null})
+                        }
+                        _ => continue,
+                    };
+                    if w.write_all(format!("{out}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    format!("stratum+tcp://{addr}")
+}
+
+/// The operator switches the default pool and its account at runtime;
+/// the rigs are never touched, the choice is saved, and reset goes back
+/// to the environment's.
+#[tokio::test]
+async fn default_pool_and_account_are_switched_saved_and_reset() {
+    use hashu_cli::operator::DefaultPoolSetting;
+    use hashu_proxy::router::{DefaultPool, Router};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let proxy = Arc::new(Router::new("old:3333", Arc::new(RedemptionLedger::new())));
+    let api = start_core(
+        false,
+        Some(&path),
+        None,
+        "http://127.0.0.1:9",
+        false,
+        Some(proxy.clone()),
+    )
+    .await;
+    api.controls.set_default_pool_env(Some(DefaultPoolSetting {
+        url: "stratum+tcp://old:3333".into(),
+        account: None,
+    }));
+    let (code, v) = api.get("/api/default-pool").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["source"], "env");
+    assert_eq!(v["url"], "stratum+tcp://old:3333");
+    assert_eq!(v["account"], Value::Null);
+    assert_eq!(v["encrypted"], false);
+    assert_eq!(v["available"], true);
+
+    let pool = fake_pool().await;
+    let (code, v) = api
+        .post(
+            "/api/default-pool",
+            json!({ "url": pool, "account": " hashu " }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["source"], "settings");
+    assert_eq!(v["account"], "hashu");
+    let up = pool.trim_start_matches("stratum+tcp://").to_string();
+    assert_eq!(
+        proxy.default_pool(),
+        DefaultPool {
+            upstream: up.clone(),
+            account: Some("hashu".into())
+        }
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["default_pool"],
+        json!({ "url": pool, "account": "hashu" })
+    );
+    // The public status shows the new pool.
+    let (_, st) = api.get("/status").await;
+    assert_eq!(st["default_upstream"], up.as_str());
+
+    // Only the account changes when the url is left out.
+    let (code, v) = api
+        .post("/api/default-pool", json!({ "account": null }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["url"], pool.as_str());
+    assert_eq!(proxy.default_pool().account, None);
+
+    // Refused, and nothing changes: a bad account, one the pool refuses,
+    // a pool that doesn't answer, not a pool URL, a wrong type.
+    for body in [
+        json!({ "account": "a.b" }),
+        json!({ "account": "nobody" }),
+        json!({ "url": "stratum+tcp://127.0.0.1:9", "account": "hashu" }),
+        json!({ "url": "http://pool.example" }),
+        json!({ "url": 5 }),
+        json!({ "account": 5 }),
+    ] {
+        let (code, v) = api.post("/api/default-pool", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let (code, _) = answer(
+        api.req(reqwest::Method::POST, "/api/default-pool")
+            .header("content-type", "application/json")
+            .body("nope"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(proxy.default_pool().upstream, up);
+
+    // Saved over the environment's at the next start.
+    let again = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
+    again.persist_to(path.clone()).unwrap();
+    let (p, src) = again.default_pool().unwrap();
+    assert_eq!((p.url.as_str(), src), (pool.as_str(), "settings"));
+
+    // Reset goes back to the environment's (not asked again).
+    let (code, v) = api
+        .post("/api/default-pool", json!({ "reset": true }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["source"], "env");
+    assert_eq!(proxy.default_upstream(), "old:3333");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.get("default_pool").is_none(), "{saved}");
+}
+
+/// Without a proxy, or with no environment pool to reset to, it says so.
+#[tokio::test]
+async fn default_pool_needs_a_proxy() {
+    let api = start(false, None).await;
+    let (_, v) = api.get("/api/default-pool").await;
+    assert_eq!(v["available"], false);
+    let (code, _) = api
+        .post("/api/default-pool", json!({ "url": "stratum+tcp://p:1" }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let proxy = Arc::new(hashu_proxy::router::Router::new(
+        "old:3333",
+        Arc::new(RedemptionLedger::new()),
+    ));
+    let api = start_core(false, None, None, "http://127.0.0.1:9", false, Some(proxy)).await;
+    let (code, _) = api
+        .post("/api/default-pool", json!({ "reset": true }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = api.post("/api/default-pool", json!({})).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
 }

@@ -153,6 +153,15 @@ fn an_upstream_that_is_not_stratum_is_refused() {
 }
 
 #[test]
+fn a_default_pool_account_with_a_dot_is_refused() {
+    refuses_with(
+        "--upstream-account",
+        "hashu.rig",
+        "HASHU_UPSTREAM_ACCOUNT: account must not contain",
+    );
+}
+
+#[test]
 fn a_fixed_price_needs_a_price() {
     refuses(
         &[
@@ -252,6 +261,7 @@ fn good_settings_serve_the_mint_and_control_api() {
     let control = free_addr();
     let mut args: Vec<&str> = GOOD.to_vec();
     args.extend(["--listen", &listen, "--control-bind", &control]);
+    args.extend(["--upstream-account", "hashu"]);
     let mut child = mint_run(dir.path(), &args).spawn().unwrap();
 
     let info_url = format!("http://{listen}/v1/info");
@@ -289,6 +299,11 @@ fn good_settings_serve_the_mint_and_control_api() {
     assert_eq!(op["mint"]["controls"]["price_source"], "fixed", "{op}");
     assert_eq!(op["mint"]["price"]["msat_per_pih"], 600, "{op}");
     assert_eq!(op["build"]["version"], env!("CARGO_PKG_VERSION"), "{op}");
+    let pool = get(&format!("http://{control}/api/default-pool")).expect("default pool");
+    let pool: serde_json::Value = serde_json::from_str(&pool).unwrap();
+    assert_eq!(pool["account"], "hashu", "{pool}");
+    assert_eq!(pool["source"], "env", "{pool}");
+    assert_eq!(pool["url"], "stratum+tcp://127.0.0.1:9", "{pool}");
 
     let out = terminate(&mut child);
     assert!(

@@ -435,6 +435,12 @@ pub struct RunArgs {
     /// Required: there is no built-in pool.
     #[arg(long, env = "HASHU_UPSTREAM")]
     pub upstream: Option<String>,
+    /// Pool account Hashu's own rigs authorize under on the default pool:
+    /// a rig `asherp.bitaxe` mines there as `<account>.bitaxe`. Unset:
+    /// each rig's own user. The operator app can change it (and the pool)
+    /// at runtime without touching the rigs.
+    #[arg(long, env = "HASHU_UPSTREAM_ACCOUNT")]
+    pub upstream_account: Option<String>,
     #[command(flatten)]
     pub home: crate::proxy::HomePoolArgs,
     /// Control API (`GET /status`) the MDK app polls, and the operator GUI
@@ -1145,6 +1151,9 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             "HASHU_UPSTREAM must be stratum+tcp://host:port, stratum+ssl://host:port or stratum2+tcp://host[:port]/<authority key> (got {raw_upstream})"
         );
     };
+    let upstream_account =
+        hashu_proxy::router::check_default_account(args.upstream_account.as_deref())
+            .map_err(|e| anyhow::anyhow!("HASHU_UPSTREAM_ACCOUNT: {e}"))?;
     // Bind the Stratum port before anything slow (oracle, Lightning node,
     // mint database). After a deploy the rigs are already retrying: a
     // bound port queues their connections until the proxy starts
@@ -1682,6 +1691,23 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .map(|base| supplier_domain(&args).unwrap_or(base)),
             }),
     );
+    // The default pool account, and the operator's saved pool over the
+    // environment's.
+    {
+        controls.set_default_pool_env(Some(operator::DefaultPoolSetting {
+            url: raw_upstream.to_string(),
+            account: upstream_account,
+        }));
+        if let Some((p, src)) = controls.default_pool() {
+            match p.check() {
+                Ok(pool) => {
+                    tracing::info!(upstream = %pool.upstream, account = ?pool.account, source = src, "default pool");
+                    router.set_default_pool(pool);
+                }
+                Err(e) => tracing::warn!("ignoring the default pool from {src}: {e}"),
+            }
+        }
+    }
     // The operator's own connected rigs, counted in capacity once the
     // operator sets a live horizon (operator GUI, "Live hashrate").
     {

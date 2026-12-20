@@ -125,6 +125,7 @@ pub async fn proxy_connection_with(
         .with_context(|| format!("connect upstream {upstream_addr}"))?;
     let route = Route::Default {
         upstream: upstream_addr.to_string(),
+        account: None,
     };
     let (_never, signal) = watch::channel(Signal::Stay);
     let ctx = Ctx {
@@ -1332,7 +1333,7 @@ impl Conn {
             None => m
                 .authorize_params
                 .as_ref()
-                .map(crate::home::strip_authorize_params)
+                .map(|p| sw.target.passthrough_authorize(p))
                 .unwrap_or_else(|| json!([])),
         };
         lines.push(json!({"id": ID_AUTHORIZE, "method": "mining.authorize", "params": auth}));
