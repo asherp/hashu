@@ -45,6 +45,12 @@ nav .links { display: flex; gap: 18px; font-size: 14px; flex-wrap: wrap; }
 nav .links a { color: var(--ink-2); text-decoration: none; }
 nav .links a:hover { color: var(--ink); }
 nav .links a.nav-redeem { color: var(--ink); font-weight: 600; }
+nav .links a.nav-wallet { color: var(--brand-ink); background: var(--brand); font-weight: 600; border-radius: 999px; padding: 0 12px; }
+nav .links a.nav-wallet:hover { color: var(--brand-ink); filter: brightness(1.05); }
+.hero.split { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 40px; align-items: center; }
+.phone { display: block; justify-self: center; width: 100%; max-width: 260px; border: 8px solid #222; border-radius: 34px; overflow: hidden; background: #000; box-shadow: 0 18px 40px rgba(0,0,0,0.22); }
+.phone img { display: block; width: 100%; height: auto; }
+@media (max-width: 760px) { .hero.split { grid-template-columns: 1fr; gap: 28px; } .phone { max-width: 230px; } }
 .hero { padding: 48px 0 32px; }
 .hero h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.05; letter-spacing: -0.02em; margin: 0 0 18px; max-width: 14ch; }
 .hero h1 span { color: var(--brand); }
@@ -57,7 +63,7 @@ nav .links a.nav-redeem { color: var(--ink); font-weight: 600; }
 .cta-links a { color: var(--ink-2); font-weight: 600; text-decoration: none; }
 .cta-links a:hover { color: var(--ink); }
 .cta-links a::after { content: " \2192"; color: var(--ink-3, #888); }
-@media (max-width: 520px) { .cta { display: grid; grid-template-columns: 1fr 1fr; } .btn { text-align: center; padding: 12px 10px; } }
+@media (max-width: 520px) { .cta { display: grid; grid-template-columns: 1fr 1fr; } .cta .btn.wide { grid-column: 1 / -1; } .btn { text-align: center; padding: 12px 10px; } }
 .btn.soldout { background: transparent; border-color: var(--line); color: var(--ink-3, #888); cursor: not-allowed; pointer-events: none; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 40px 0 8px; }
 .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
@@ -141,8 +147,8 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
       Hashu
     </a>
     <div class="links">
+      <a class="app-link nav-wallet" href="https://app.hashu.io/">Wallet</a>
       <a class="mint-link nav-redeem" data-path="checkout/#redeem" href="https://mint.hashu.io/checkout/#redeem">Redeem</a>
-      <a href="https://app.hashu.io/">Wallet</a>
       <a class="waitlist-link" href="/waitlist/" hidden>Hosted mines</a>
       <a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/">Slides</a>
       <a href="/redeem/">Pool guides</a>
@@ -153,16 +159,20 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
     </div>
   </nav>
 
-  <header class="hero">
+  <header class="hero split">
+    <div>
     <p class="kicker">Open source · Cashu · Stratum</p>
     <h1>Sell <span>hashes</span>, earn sats.</h1>
     <p>Miners sell hashrate as Chaumian hash vouchers: Cashu tokens counted in <a href="/units/">TiH</a>, redeemable only as work delivered to the holder's pool. No bitcoin is held or paid out.</p>
     <p class="live" id="live-status">Demo mine live on mainnet at mint.hashu.io</p>
     <div class="cta">
-      <a class="btn primary mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/">Buy hashrate</a>
+      <a class="btn primary app-link wide" href="https://app.hashu.io/">Open wallet</a>
+      <a class="btn mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/">Buy hashrate</a>
       <a class="btn mint-link" data-path="checkout/#redeem" href="https://mint.hashu.io/checkout/#redeem">Redeem vouchers</a>
     </div>
-    <p class="cta-links"><a href="https://app.hashu.io/">Open wallet</a><a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/">Slides</a><a href="https://github.com/asherp/hashu">GitHub</a></p>
+    <p class="cta-links"><a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/">Slides</a><a href="https://github.com/asherp/hashu">GitHub</a></p>
+    </div>
+    <a class="phone app-link" href="https://app.hashu.io/" aria-label="Open the Hashu wallet"><img src="/img/wallet.webp" width="780" height="1560" alt="Hashu wallet home screen: balance in TiH, Receive and Send, and the mine card with its hashrate and price."></a>
   </header>
 
   <section id="why">
@@ -280,7 +290,7 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
       <a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/"><b>Slides</b><span>Honorable mention, bitcoin++ Seoul privacy hackathon</span></a>
       <a class="mint-link" href="https://mint.hashu.io/"><b>Live mine</b><span class="mint-host">mint.hashu.io</span></a>
       <a class="mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/"><b>Buy hashrate</b><span>Checkout with Lightning, USDT or USDC</span></a>
-      <a href="https://app.hashu.io/"><b>Hashu wallet</b><span>Hold, send and redeem vouchers at app.hashu.io</span></a>
+      <a class="app-link" href="https://app.hashu.io/"><b>Hashu wallet</b><span>Hold, send and redeem vouchers at app.hashu.io</span></a>
       <a class="waitlist-link" href="/waitlist/" hidden><b>Want a hosted mine?</b><span>Miners: join the waitlist</span></a>
       <a href="/redeem/"><b>Redeem at your pool</b><span>Setup guides for OCEAN, Braiins, F2Pool and more</span></a>
       <a href="/compare/"><b>How Hashu compares</b><span>Cashu projects, hashrate rental, cloud mining</span></a>
@@ -319,6 +329,10 @@ fetch('/checkout/api/info', { cache: 'no-store' })
     const live = document.getElementById('live-status');
     if (live && (i.issuance_paused || i.available_tih === 0)) {
       live.textContent = 'Demo mine on mainnet · ' + (i.issuance_paused ? 'sales paused' : 'sold out');
+    }
+    // The operator's wallet (HASHU_APP_URL), when the mine names one.
+    if (/^https?:\/\//.test(i.app_url || '')) {
+      document.querySelectorAll('a.app-link').forEach((a) => { a.href = i.app_url.replace(/\/+$/, '') + '/'; });
     }
     if (!/^https?:\/\//.test(i.mint_url || '')) return;
     const base = i.mint_url.replace(/\/+$/, '') + '/';

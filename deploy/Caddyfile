@@ -37,9 +37,16 @@
 }
 
 # Link preview image (site/og.png) for the og:image / twitter:image tags
-# on the splash page and the mint landing, on every host.
+# on the splash page and the mint landing, plus the splash page's images
+# (site/img/), on every host.
 (preview_image) {
 	handle /og.png {
+		root * /srv/site
+		header Cache-Control "public, max-age=86400"
+		file_server
+	}
+	# Splash page images (site/img/), e.g. the wallet screenshot.
+	handle /img/* {
 		root * /srv/site
 		header Cache-Control "public, max-age=86400"
 		file_server
