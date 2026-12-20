@@ -8,7 +8,7 @@ version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 - #280 hashu.io: "Hashrate in your hands", wallet up front
-  - Phone screenshots in hero + The wallet strip
+  - Hero phone carousel of real wallet screenshots
   - Three steps; problem, uses and run-a-mine moved to /why/ and /uses/
   - New link preview image
 

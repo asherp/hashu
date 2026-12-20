@@ -49,14 +49,19 @@ nav .links a.nav-wallet { color: var(--brand-ink); background: var(--brand); fon
 nav .links a.nav-wallet:hover { color: var(--brand-ink); filter: brightness(1.05); }
 .hero.split { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 40px; align-items: center; }
 .phone { display: block; justify-self: center; width: 100%; max-width: 260px; border: 8px solid #222; border-radius: 34px; overflow: hidden; background: #000; box-shadow: 0 18px 40px rgba(0,0,0,0.22); }
-.phone img { display: block; width: 100%; height: auto; }
-.shots { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
-.shots li { margin: 0; text-align: center; }
-.shots img { display: block; width: 100%; height: auto; border: 5px solid #222; border-radius: 22px; background: #000; }
-.shots figcaption { margin-top: 10px; font-size: 14px; font-weight: 600; color: var(--ink-2); }
-.shots-cta { margin-top: 24px; }
-@media (max-width: 760px) { .shots { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 8px; } .shots li { flex: 0 0 62%; scroll-snap-align: center; } }
-@media (max-width: 760px) { .hero.split { grid-template-columns: 1fr; gap: 28px; } .phone { max-width: 230px; } }
+.phone .track { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.phone .track::-webkit-scrollbar { display: none; }
+.phone .track img { flex: 0 0 100%; width: 100%; height: auto; display: block; scroll-snap-align: center; }
+.carousel { justify-self: center; width: 100%; max-width: 260px; text-align: center; }
+.carousel .phone { max-width: none; }
+.carousel .cap { margin: 14px 0 6px; font-size: 15px; font-weight: 600; color: var(--ink); }
+.carousel .ctl { display: flex; align-items: center; justify-content: center; gap: 6px; }
+.carousel .ctl button { border: 0; background: transparent; color: var(--ink-2); cursor: pointer; font: inherit; }
+.carousel .arr { font-size: 22px; line-height: 1; padding: 4px 10px; }
+.carousel .dot { width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.carousel .dot::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+.carousel .dot[aria-current="true"]::before { background: var(--brand); }
+@media (max-width: 760px) { .hero.split { grid-template-columns: 1fr; gap: 28px; } .carousel { max-width: 230px; } }
 .hero { padding: 48px 0 32px; }
 .hero h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.05; letter-spacing: -0.02em; margin: 0 0 18px; max-width: 14ch; }
 .hero h1 span { color: var(--brand); }
@@ -177,20 +182,19 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
       <a class="btn mint-link" data-path="checkout/#redeem" href="https://mint.hashu.io/checkout/#redeem">Redeem vouchers</a>
     </div>
     </div>
-    <a class="phone app-link" href="https://app.hashu.io/" aria-label="Open the Hashu wallet"><img src="/img/wallet-mines.webp" width="540" height="1205" alt="Hashu wallet: balance in PiH, Receive and Send, and the mine.hashu.io card with hashrate, price and Redeem."></a>
+    <div class="carousel" role="region" aria-roledescription="carousel" aria-label="Wallet screenshots">
+      <div class="phone"><div class="track" tabindex="0">
+        <img src="/img/wallet-mines.webp" width="540" height="1205" data-cap="Your mines" alt="Hashu wallet: balance in PiH, Receive and Send, and the mine.hashu.io card with hashrate, price and Redeem.">
+        <img src="/img/wallet-redeem.webp" width="540" height="1205" loading="lazy" data-cap="Pick a pool" alt="Redeem to pool: pool, worker name and amount, with ETA.">
+        <img src="/img/wallet-redeem-waiting.webp" width="540" height="1205" loading="lazy" data-cap="Waiting for shares" alt="Redemption open, waiting for the first shares.">
+        <img src="/img/wallet-redeem-live.webp" width="540" height="1205" loading="lazy" data-cap="Shares arrive live" alt="Shares arriving live at Hashpool, 6.1 TiH/s.">
+        <img src="/img/wallet-redeem-audit.webp" width="540" height="1205" loading="lazy" data-cap="Audit passed" alt="Finished redemption: 8.24 PiH delivered to Braiins, 235 shares held, audit passed.">
+        <img src="/img/wallet-pools.webp" width="540" height="1205" loading="lazy" data-cap="Your pools" alt="Pools tab: Hashpool and Braiins cards with work sent.">
+      </div></div>
+      <p class="cap" aria-live="polite">Your mines</p>
+      <div class="ctl"><button class="arr" data-step="-1" aria-label="Previous">&lsaquo;</button><span class="dots"></span><button class="arr" data-step="1" aria-label="Next">&rsaquo;</button></div>
+    </div>
   </header>
-
-  <section id="wallet">
-    <h2>The wallet</h2>
-    <ul class="shots">
-      <li><figure style="margin:0"><img src="/img/wallet-redeem.webp" width="540" height="1205" loading="lazy" alt="Redeem to pool: pool, worker name and amount, with ETA."><figcaption>Pick a pool</figcaption></figure></li>
-      <li><figure style="margin:0"><img src="/img/wallet-redeem-waiting.webp" width="540" height="1205" loading="lazy" alt="Redemption open, waiting for the first shares."><figcaption>Waiting for shares</figcaption></figure></li>
-      <li><figure style="margin:0"><img src="/img/wallet-redeem-live.webp" width="540" height="1205" loading="lazy" alt="Shares arriving live at Hashpool, 6.1 TiH/s."><figcaption>Shares arrive live</figcaption></figure></li>
-      <li><figure style="margin:0"><img src="/img/wallet-redeem-audit.webp" width="540" height="1205" loading="lazy" alt="Finished redemption: 8.24 PiH delivered to Braiins, 235 shares held, audit passed."><figcaption>Audit passed</figcaption></figure></li>
-      <li><figure style="margin:0"><img src="/img/wallet-pools.webp" width="540" height="1205" loading="lazy" alt="Pools tab: Hashpool and Braiins cards with work sent."><figcaption>Your pools</figcaption></figure></li>
-    </ul>
-    <p class="shots-cta"><a class="btn primary app-link" href="https://app.hashu.io/">Open wallet</a></p>
-  </section>
 
   <section id="how">
     <h2>How it works</h2>
@@ -223,6 +227,49 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
   </footer>
 </div>
 <script>
+// Wallet screenshot carousel: swipe (scroll-snap), arrows, dots, and a
+// slow autoplay that stops for good once the visitor touches it.
+(function () {
+  const car = document.querySelector('.carousel');
+  if (!car) return;
+  const track = car.querySelector('.track');
+  const slides = [...track.querySelectorAll('img')];
+  const cap = car.querySelector('.cap');
+  const dots = slides.map((img, i) => {
+    const b = document.createElement('button');
+    b.className = 'dot';
+    b.setAttribute('aria-label', img.dataset.cap);
+    b.addEventListener('click', () => { stop(); go(i); });
+    car.querySelector('.dots').appendChild(b);
+    return b;
+  });
+  let cur = 0;
+  const show = (i) => {
+    cur = i;
+    dots.forEach((d, j) => d.setAttribute('aria-current', j === i ? 'true' : 'false'));
+    cap.textContent = slides[i].dataset.cap;
+  };
+  const go = (i) => {
+    i = (i + slides.length) % slides.length;
+    track.scrollTo({ left: i * track.clientWidth, behavior: 'smooth' });
+    show(i);
+  };
+  track.addEventListener('scroll', () => {
+    const i = Math.round(track.scrollLeft / Math.max(1, track.clientWidth));
+    if (i !== cur && i >= 0 && i < slides.length) show(i);
+  }, { passive: true });
+  car.querySelectorAll('.arr').forEach((b) => b.addEventListener('click', () => { stop(); go(cur + Number(b.dataset.step)); }));
+  track.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); stop(); go(cur + (e.key === 'ArrowRight' ? 1 : -1)); }
+  });
+  ['pointerdown', 'touchstart', 'wheel'].forEach((ev) => track.addEventListener(ev, () => stop(), { passive: true }));
+  let timer = null;
+  const stop = () => { clearInterval(timer); timer = null; };
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    timer = setInterval(() => { if (!document.hidden) go(cur + 1); }, 4000);
+  }
+  show(0);
+})();
 // No hashrate left to sell: buy links say so instead of opening checkout.
 function markSoldOut(soldOut) {
   document.querySelectorAll('a[data-buy]').forEach((a) => {
