@@ -99,6 +99,18 @@
 		file_server
 	}
 
+	# Why Hashu and Who it's for pages (site/why/, site/uses/), on every host.
+	redir /why /why/
+	handle /why/* {
+		root * /srv/site
+		file_server
+	}
+	redir /uses /uses/
+	handle /uses/* {
+		root * /srv/site
+		file_server
+	}
+
 	# Comparison page (site/compare/), on every host like the guides.
 	redir /compare /compare/
 	handle /compare/* {
