@@ -10,7 +10,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #280 hashu.io: "Hashrate in your hands", wallet up front
   - Hero phone carousel of real wallet screenshots
   - Three steps; problem, uses and run-a-mine moved to /why/ and /uses/
-  - New link preview image
+  - Nut November honorable mention in hero; new link preview image
 
 ## 2026.1220.1
 

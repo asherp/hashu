@@ -75,6 +75,10 @@ nav .links a.nav-wallet:hover { color: var(--brand-ink); filter: brightness(1.05
 .cta-links a:hover { color: var(--ink); }
 .cta-links a::after { content: " \2192"; color: var(--ink-3, #888); }
 @media (max-width: 520px) { .cta { display: grid; grid-template-columns: 1fr 1fr; } .cta .btn.wide { grid-column: 1 / -1; } .btn { text-align: center; padding: 12px 10px; } }
+.hero p.awards { max-width: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 0; font-size: 13px; font-weight: 600; }
+.awards a, .awards span { color: var(--ink-2); text-decoration: none; border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; white-space: nowrap; }
+.awards a:hover { color: var(--ink); border-color: var(--brand); }
+.awards a::before, .awards span::before { content: "\1F3C6\00A0"; }
 .btn.soldout { background: transparent; border-color: var(--line); color: var(--ink-3, #888); cursor: not-allowed; pointer-events: none; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 40px 0 8px; }
 .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
@@ -181,6 +185,7 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
       <a class="btn mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/">Buy hashrate</a>
       <a class="btn mint-link" data-path="checkout/#redeem" href="https://mint.hashu.io/checkout/#redeem">Redeem vouchers</a>
     </div>
+    <p class="awards"><a href="https://nutnovember.org/#winners" rel="noopener">Honorable mention, Nut November 2026</a><span>Honorable mention, bitcoin++ Seoul</span></p>
     </div>
     <div class="carousel" role="region" aria-roledescription="carousel" aria-label="Wallet screenshots">
       <div class="phone"><div class="track" tabindex="0">
