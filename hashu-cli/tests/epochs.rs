@@ -215,28 +215,34 @@ impl Harness {
             .melt_quote(PaymentMethod::Custom(EPOCH.into()), request, None, None)
             .await
             .unwrap();
-        // The mint settles it at once, but the wallet can miss the socket
-        // notice of that; ask instead of waiting on it. The confirm runs on
-        // its own task: dropping it on a timeout closed the request, which
-        // cancelled the melt mid-way on a loaded runner (quote left UNPAID).
+        // Send the melt, then ask for its state. Never ask while the
+        // confirm is still running: the status check resumes the wallet's
+        // half-done melt saga as if it were stale, releases the quote and
+        // unreserves the proofs, so the melt never reaches the mine (quote
+        // left UNPAID, the CI hang). The confirm runs on its own task, as
+        // dropping it mid-request cancelled the melt on a loaded runner;
+        // prefer-async returns once the mine has the request, without
+        // waiting on a socket notice the wallet can miss.
         let (w, id) = (wallet.clone(), quote.id.clone());
         let confirm = tokio::spawn(async move {
             let prepared = w.prepare_melt(&id, HashMap::new()).await?;
-            prepared.confirm().await
+            prepared.confirm_prefer_async().await.map(|_| ())
         });
+        step("confirm conversion", confirm).await.unwrap().unwrap();
         let mut state = MeltQuoteState::Unknown;
-        for _ in 0..1000 {
-            state = wallet
-                .check_melt_quote_status(&quote.id)
-                .await
-                .unwrap()
-                .state;
+        for _ in 0..250 {
+            state = step(
+                "check conversion",
+                wallet.check_melt_quote_status(&quote.id),
+            )
+            .await
+            .unwrap()
+            .state;
             if state == MeltQuoteState::Paid {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        confirm.abort();
         if state != MeltQuoteState::Paid {
             let q: Vec<_> = self
                 .mint
@@ -279,6 +285,17 @@ impl Harness {
     }
 }
 
+/// Longest any one wallet call may take before the test fails: a stuck
+/// call used to hang the CI job for most of an hour.
+const STEP: Duration = Duration::from_secs(30);
+
+/// Await `fut`, failing the test if it takes longer than [`STEP`].
+async fn step<F: std::future::Future>(what: &str, fut: F) -> F::Output {
+    tokio::time::timeout(STEP, fut)
+        .await
+        .unwrap_or_else(|_| panic!("{what} took over {STEP:?}"))
+}
+
 async fn buy(wallet: &Wallet, tih: u64) -> cdk::nuts::Proofs {
     let quote = wallet
         .mint_quote(
@@ -292,8 +309,12 @@ async fn buy(wallet: &Wallet, tih: u64) -> cdk::nuts::Proofs {
     for _ in 0..50 {
         // Check first, as the checkout page does: the fake node can report
         // the payment before the mint has stored the quote.
-        let _ = wallet.check_mint_quote_status(&quote.id).await;
-        if let Ok(p) = wallet.mint(&quote.id, SplitTarget::default(), None).await {
+        let _ = step(
+            "check mint quote",
+            wallet.check_mint_quote_status(&quote.id),
+        )
+        .await;
+        if let Ok(p) = step("mint", wallet.mint(&quote.id, SplitTarget::default(), None)).await {
             return p;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1076,7 +1097,9 @@ async fn epochs_switch_on_schedule_while_a_redemption_is_open() {
         .await
         .unwrap();
     assert!(matches!(
-        prepared.confirm_prefer_async().await.unwrap(),
+        step("confirm redemption", prepared.confirm_prefer_async())
+            .await
+            .unwrap(),
         MeltOutcome::Pending(_)
     ));
     let mut open = false;
@@ -1118,11 +1141,13 @@ async fn epochs_switch_on_schedule_while_a_redemption_is_open() {
     assert_eq!((s.spent_tih, s.change_tih), (5, 5));
     let mut state = MeltQuoteState::Unknown;
     for _ in 0..3 {
-        state = wallet
-            .check_melt_quote_status(&quote.id)
-            .await
-            .unwrap()
-            .state;
+        state = step(
+            "check redemption",
+            wallet.check_melt_quote_status(&quote.id),
+        )
+        .await
+        .unwrap()
+        .state;
         if state == MeltQuoteState::Paid {
             break;
         }
