@@ -3,23 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hashu · sell hashes, earn sats</title>
-<meta name="description" content="Hashu is open-source software that sells mining hashes as Chaumian hash vouchers on Cashu. A Hashu mine sells computation, not money: pay with Lightning, USDT/USDC or on-chain bitcoin, redeem by pointing hashrate at your pool.">
+<title>Hashu · hashrate in your hands</title>
+<meta name="description" content="Hashrate in your hands. Buy mining hashes, keep them on your phone, point them at your pool. Your pool pays you bitcoin; a Hashu mine never holds or pays out bitcoin.">
 <!-- Link preview card (Open Graph + X/Twitter). Crawlers need absolute URLs: the caddy entrypoint fills in __HASHU_SITE_ORIGIN__ with https://<first of HASHU_EXTRA_DOMAINS>. -->
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Hashu">
-<meta property="og:title" content="Hashu · sell hashes, earn sats">
-<meta property="og:description" content="Hashu is open-source software that sells mining hashes as Chaumian hash vouchers on Cashu. A Hashu mine sells computation, not money: pay with Lightning, USDT/USDC or on-chain bitcoin, redeem by pointing hashrate at your pool.">
+<meta property="og:title" content="Hashu · hashrate in your hands">
+<meta property="og:description" content="Hashrate in your hands. Buy mining hashes, keep them on your phone, point them at your pool. Your pool pays you bitcoin; a Hashu mine never holds or pays out bitcoin.">
 <meta property="og:url" content="__HASHU_SITE_ORIGIN__/">
 <meta property="og:image" content="__HASHU_SITE_ORIGIN__/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Hashu: sell hashes, earn sats. Chaumian hash vouchers on Cashu, redeemed as hashrate at any pool.">
+<meta property="og:image:alt" content="Hashu: hashrate in your hands. Buy hashes, keep them on your phone, point them at your pool.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Hashu · sell hashes, earn sats">
-<meta name="twitter:description" content="Hashu is open-source software that sells mining hashes as Chaumian hash vouchers on Cashu. A Hashu mine sells computation, not money: pay with Lightning, USDT/USDC or on-chain bitcoin, redeem by pointing hashrate at your pool.">
+<meta name="twitter:title" content="Hashu · hashrate in your hands">
+<meta name="twitter:description" content="Hashrate in your hands. Buy mining hashes, keep them on your phone, point them at your pool. Your pool pays you bitcoin; a Hashu mine never holds or pays out bitcoin.">
 <meta name="twitter:image" content="__HASHU_SITE_ORIGIN__/og.png">
-<meta name="twitter:image:alt" content="Hashu: sell hashes, earn sats. Chaumian hash vouchers on Cashu, redeemed as hashrate at any pool.">
+<meta name="twitter:image:alt" content="Hashu: hashrate in your hands. Buy hashes, keep them on your phone, point them at your pool.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23f7931a'/%3E%3Cpath d='M10.5 6V20A5.5 5.5 0 0 0 21.5 20V6' stroke='%23111' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3Cpath d='M5 11.5H27M5 18H27' stroke='%23111' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
 :root {
@@ -45,6 +45,23 @@ nav .links { display: flex; gap: 18px; font-size: 14px; flex-wrap: wrap; }
 nav .links a { color: var(--ink-2); text-decoration: none; }
 nav .links a:hover { color: var(--ink); }
 nav .links a.nav-redeem { color: var(--ink); font-weight: 600; }
+nav .links a.nav-wallet { color: var(--brand-ink); background: var(--brand); font-weight: 600; border-radius: 999px; padding: 0 12px; }
+nav .links a.nav-wallet:hover { color: var(--brand-ink); filter: brightness(1.05); }
+.hero.split { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 40px; align-items: center; }
+.phone { display: block; justify-self: center; width: 100%; max-width: 260px; border: 8px solid #222; border-radius: 34px; overflow: hidden; background: #000; box-shadow: 0 18px 40px rgba(0,0,0,0.22); }
+.phone .track { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.phone .track::-webkit-scrollbar { display: none; }
+.phone .track img { flex: 0 0 100%; width: 100%; height: auto; display: block; scroll-snap-align: center; }
+.carousel { justify-self: center; width: 100%; max-width: 260px; text-align: center; }
+.carousel .phone { max-width: none; }
+.carousel .cap { margin: 14px 0 6px; font-size: 15px; font-weight: 600; color: var(--ink); }
+.carousel .ctl { display: flex; align-items: center; justify-content: center; gap: 6px; }
+.carousel .ctl button { border: 0; background: transparent; color: var(--ink-2); cursor: pointer; font: inherit; }
+.carousel .arr { font-size: 22px; line-height: 1; padding: 4px 10px; }
+.carousel .dot { width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.carousel .dot::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+.carousel .dot[aria-current="true"]::before { background: var(--brand); }
+@media (max-width: 760px) { .hero.split { grid-template-columns: 1fr; gap: 28px; } .carousel { max-width: 230px; } }
 .hero { padding: 48px 0 32px; }
 .hero h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.05; letter-spacing: -0.02em; margin: 0 0 18px; max-width: 14ch; }
 .hero h1 span { color: var(--brand); }
@@ -57,7 +74,11 @@ nav .links a.nav-redeem { color: var(--ink); font-weight: 600; }
 .cta-links a { color: var(--ink-2); font-weight: 600; text-decoration: none; }
 .cta-links a:hover { color: var(--ink); }
 .cta-links a::after { content: " \2192"; color: var(--ink-3, #888); }
-@media (max-width: 520px) { .cta { display: grid; grid-template-columns: 1fr 1fr; } .btn { text-align: center; padding: 12px 10px; } }
+@media (max-width: 520px) { .cta { display: grid; grid-template-columns: 1fr 1fr; } .cta .btn.wide { grid-column: 1 / -1; } .btn { text-align: center; padding: 12px 10px; } }
+.hero p.awards { max-width: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 0; font-size: 13px; font-weight: 600; }
+.awards a, .awards span { color: var(--ink-2); text-decoration: none; border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; white-space: nowrap; }
+.awards a:hover { color: var(--ink); border-color: var(--brand); }
+.awards a::before, .awards span::before { content: "\1F3C6\00A0"; }
 .btn.soldout { background: transparent; border-color: var(--line); color: var(--ink-3, #888); cursor: not-allowed; pointer-events: none; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 40px 0 8px; }
 .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
@@ -141,10 +162,11 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
       Hashu
     </a>
     <div class="links">
+      <a class="app-link nav-wallet" href="https://app.hashu.io/">Wallet</a>
       <a class="mint-link nav-redeem" data-path="checkout/#redeem" href="https://mint.hashu.io/checkout/#redeem">Redeem</a>
-      <a href="https://app.hashu.io/">Wallet</a>
+      <a href="/why/">Why</a>
+      <a href="/uses/">Who it's for</a>
       <a class="waitlist-link" href="/waitlist/" hidden>Hosted mines</a>
-      <a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/">Slides</a>
       <a href="/redeem/">Pool guides</a>
       <a href="/compare/">Compare</a>
       <a href="/units/">Units</a>
@@ -153,139 +175,54 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
     </div>
   </nav>
 
-  <header class="hero">
-    <p class="kicker">Open source · Cashu · Stratum</p>
-    <h1>Sell <span>hashes</span>, earn sats.</h1>
-    <p>Miners sell hashrate as Chaumian hash vouchers: Cashu tokens counted in <a href="/units/">TiH</a>, redeemable only as work delivered to the holder's pool. No bitcoin is held or paid out.</p>
+  <header class="hero split">
+    <div>
+    <h1>Hashrate in your <span>hands</span>.</h1>
+    <p>Hashrate as ecash. Hold, swap, or connect your pool for bitcoin payouts.</p>
     <p class="live" id="live-status">Demo mine live on mainnet at mint.hashu.io</p>
     <div class="cta">
-      <a class="btn primary mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/">Buy hashrate</a>
+      <a class="btn primary app-link wide" href="https://app.hashu.io/">Open wallet</a>
+      <a class="btn mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/">Buy hashrate</a>
       <a class="btn mint-link" data-path="checkout/#redeem" href="https://mint.hashu.io/checkout/#redeem">Redeem vouchers</a>
     </div>
-    <p class="cta-links"><a href="https://app.hashu.io/">Open wallet</a><a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/">Slides</a><a href="https://github.com/asherp/hashu">GitHub</a></p>
-  </header>
-
-  <section id="why">
-    <h2>The problem</h2>
-    <div class="contrast">
-      <div class="card">
-        <h3>A typical ecash mint</h3>
-        <ul>
-          <li>Holds users' bitcoin and pays it back out on demand.</li>
-          <li>That is custody and transmission of money, with the regulatory weight that comes with it.</li>
-          <li>Tokens are claims on the operator's BTC reserves.</li>
-        </ul>
-      </div>
-      <div class="card us">
-        <h3>A Hashu mine</h3>
-        <ul>
-          <li>Sells a service: hashes of mining computation.</li>
-          <li>Never pays out bitcoin. Tokens are redeemed only as hashrate.</li>
-          <li>Tokens are backed only by the miners behind the mine.</li>
-        </ul>
-      </div>
+    <p class="awards"><a href="https://nutnovember.org/#winners" rel="noopener">Honorable mention, Nut November 2026</a><span>Honorable mention, bitcoin++ Seoul</span></p>
     </div>
-  </section>
+    <div class="carousel" role="region" aria-roledescription="carousel" aria-label="Wallet screenshots">
+      <div class="phone"><div class="track" tabindex="0">
+        <img src="/img/wallet-mines.webp" width="540" height="1205" data-cap="Your mines" alt="Hashu wallet: balance in PiH, Receive and Send, and the mine.hashu.io card with hashrate, price and Redeem.">
+        <img src="/img/wallet-redeem.webp" width="540" height="1205" loading="lazy" data-cap="Pick a pool" alt="Redeem to pool: pool, worker name and amount, with ETA.">
+        <img src="/img/wallet-redeem-waiting.webp" width="540" height="1205" loading="lazy" data-cap="Waiting for shares" alt="Redemption open, waiting for the first shares.">
+        <img src="/img/wallet-redeem-live.webp" width="540" height="1205" loading="lazy" data-cap="Shares arrive live" alt="Shares arriving live at Hashpool, 6.1 TiH/s.">
+        <img src="/img/wallet-redeem-audit.webp" width="540" height="1205" loading="lazy" data-cap="Audit passed" alt="Finished redemption: 8.24 PiH delivered to Braiins, 235 shares held, audit passed.">
+        <img src="/img/wallet-pools.webp" width="540" height="1205" loading="lazy" data-cap="Your pools" alt="Pools tab: Hashpool and Braiins cards with work sent.">
+      </div></div>
+      <p class="cap" aria-live="polite">Your mines</p>
+      <div class="ctl"><button class="arr" data-step="-1" aria-label="Previous">&lsaquo;</button><span class="dots"></span><button class="arr" data-step="1" aria-label="Next">&rsaquo;</button></div>
+    </div>
+  </header>
 
   <section id="how">
     <h2>How it works</h2>
-    <div class="grid4">
-      <div class="card"><div class="num">1</div><h3>Buy</h3><p>Pay a mainnet Lightning invoice, or pay in USDT or USDC. Dollars go to hashrate and on to bitcoin without an exchange.</p></div>
-      <div class="card"><div class="num">2</div><h3>Hold</h3><p>Receive TiH as Chaumian vouchers (Cashu tokens). Blind signatures mean the mine can't link who bought to who redeems.</p></div>
-      <div class="card"><div class="num">3</div><h3>Redeem</h3><p>Redeem the tokens with a pool URL and worker name. The mine's Stratum proxy points its miners at your pool until the work is delivered.</p></div>
-      <div class="card"><div class="num">4</div><h3>Reliability</h3><p>Every hour the mine signs its hardest shares sent to redeemers' pools, posts them on Nostr and timestamps them on Bitcoin, so anyone can check its <a href="https://mint.hashu.io/reliability/">reliability record</a>. Share proofs for your own redemption are on the roadmap.</p></div>
-    </div>
-    <p class="unit" style="margin-top:20px"><b>1 TiH</b> (tebihash) = 2<sup>40</sup> hashes = 256 difficulty-1 shares. 1 TH/s for one hour ≈ 3,274 TiH. Prices are per PiH (1,024 TiH), and purchases and redemptions start at 1 PiH.</p>
-  </section>
-
-  <section id="uses">
-    <h2>Who it's for</h2>
-    <div class="grid2">
-      <div class="card lead"><h3>Miners: earn more than your pool pays</h3><p>Run your rigs through a Hashu mine and set your own ask, above hashprice. While nobody is redeeming, the mine's Stratum proxy passes your hashrate straight through to your usual pool, so it earns what it earns today. When a buyer redeems, the proxy lends your rigs to the buyer's pool, and those hashes were already paid for at your ask, up front, straight to you, by the payment method you choose. Keep your ask above hashprice and every hash you sell earns more than your pool would have paid.</p><a class="waitlist-link" href="/waitlist/" hidden style="display:inline-block;margin-top:10px">Get a hosted mine: join the waitlist</a></div>
-      <div class="card wide"><h3>Anyone who wants to buy bitcoin privately</h3><p>Buying bitcoin usually means an exchange that ties the coins to your identity. With Hashu you buy hashes instead, with Lightning, USDT or USDC, and redeem them at the pool you choose, which pays freshly mined coins with no transaction history straight to your own bitcoin address. Blind signatures mean the mine can't link who paid to which pool the work went to. A Hashu mine never pays out bitcoin itself, so the coins come from the pool, not from the mine.</p></div>
-    </div>
-    <h3 class="sub-h">Other applications</h3>
-    <div class="grid2">
-      <div class="card"><h3>Free up Lightning inbound, get private coins</h3><p>Paying a Hashu mine's Lightning invoice frees up inbound capacity, much like a Loop Out. Redeem at your own pool account and it pays you freshly mined coins that aren't tied to your channels.</p></div>
-      <div class="card"><h3>Build a reputation as a miner</h3><p>Every hour a Hashu mine signs its hardest shares, posts them on Nostr and timestamps them on Bitcoin. That public <a href="https://mint.hashu.io/reliability/">reliability record</a> lets buyers check how well you deliver before they buy from you.</p></div>
-      <div class="card"><h3>Speculate on hashprice</h3><p>Hashes aren't pegged to sats: what they mine moves with difficulty and the price of bitcoin. Vouchers don't expire, so you can buy when you think hashes are cheap and redeem when you choose.</p></div>
-      <div class="card"><h3>Sell future hashrate in advance</h3><p>Plan the hashrate you'll run in coming difficulty epochs and sell those epochs now, against the plan. The work is delivered once each epoch starts, and buyers can compare your plan with what each past epoch delivered.</p></div>
-      <div class="card"><h3>Lock in future hashprice</h3><p>Buy vouchers for a coming difficulty epoch at today's price. Their work is delivered once that epoch starts, whatever hashprice has done by then.</p></div>
-      <div class="card"><h3>Earn sats from home mining</h3><p>A Bitaxe or other small rig can sell its hashes too. It keeps mining solo or at your own pool while nobody is redeeming, and earns your ask whenever a buyer's redemption borrows it.</p></div>
-    </div>
-    <p class="unit" style="margin-top:20px"><b>Good to know:</b> what your pool pays depends on network difficulty, pool luck and pool fees, so it isn't a fixed rate. How fast the work is delivered depends on the mine, so check the mine's estimated delivery time. Pools pay out once your balance passes their payout threshold. At low volume, a purchase and a redemption close together in time can still hint that they're linked. <b>Miners:</b> your ask is a fixed price in sats and vouchers don't expire, so hashes you've already sold are delivered at the price they sold for even if hashprice rises later. Raise your ask when hashprice moves.</p>
-  </section>
-
-  <section id="money">
-    <h2>Where the money goes</h2>
-    <div class="flows">
-      <div class="card">
-        <h3>Without Hashu</h3>
-        <svg class="mflow" viewBox="0 0 640 420" role="img" aria-label="Without Hashu: the miner sends hashes to a pool for BTC and sells that BTC to an exchange for fiat. You send fiat to the exchange and get KYC'd BTC.">
-<defs><marker id="mf-today-hash" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="f-hash" d="M0,0 L10,5 L0,10 z"/></marker><marker id="mf-today-pay" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="f-pay" d="M0,0 L10,5 L0,10 z"/></marker><marker id="mf-today-btc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="f-btc" d="M0,0 L10,5 L0,10 z"/></marker><marker id="mf-today-kyc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="f-kyc" d="M0,0 L10,5 L0,10 z"/></marker></defs>
-<path class="e s-hash" d="M111.6,251.6 Q180.9,315.7 266.0,356.6" marker-end="url(#mf-today-hash)"/>
-<path class="e s-btc" d="M278.4,338.4 Q209.1,274.3 124.0,233.4" marker-end="url(#mf-today-btc)"/>
-<path class="e s-btc" d="M124.0,186.6 Q209.1,145.7 278.4,81.6" marker-end="url(#mf-today-btc)"/>
-<path class="e s-pay" d="M266.0,63.4 Q180.9,104.3 111.6,168.4" marker-end="url(#mf-today-pay)"/>
-<path class="e s-pay" d="M528.4,168.4 Q459.1,104.3 374.0,63.4" marker-end="url(#mf-today-pay)"/>
-<path class="e s-kyc" d="M361.6,81.6 Q430.9,145.7 516.0,186.6" marker-end="url(#mf-today-kyc)"/>
-<text class="lbl f-hash" x="166.9" y="341.8">hashes</text>
-<text class="lbl f-btc" x="218.5" y="265.9">BTC</text>
-<text class="lbl f-btc" x="218.5" y="165.1">BTC</text>
-<text class="lbl f-pay" x="170.0" y="93.7">fiat</text>
-<text class="lbl f-pay" x="470.0" y="93.7">fiat</text>
-<text class="lbl f-kyc" x="412.3" y="178.6">KYC'd BTC</text>
-<g class="node"><rect x="262" y="352" width="116" height="56" rx="10"/><text class="nm" x="320" y="387">Pool</text></g>
-<g class="node"><rect x="12" y="182" width="116" height="56" rx="10"/><text class="nm" x="70" y="217">Miner</text></g>
-<g class="node ring-kyc"><rect x="262" y="12" width="116" height="56" rx="10"/><text class="nm" x="320" y="38">Exchange</text><text class="sub" x="320" y="55">KYC</text></g>
-<g class="node"><rect x="512" y="182" width="116" height="56" rx="10"/><text class="nm" x="570" y="217">You</text></g>
-</svg>
-        <p>Miners earn bitcoin at the pool, then sell it to an exchange to pay their bills. You buy those coins back from the exchange, tied to your identity.</p>
-      </div>
-      <div class="card us">
-        <h3>With Hashu</h3>
-        <svg class="mflow" viewBox="0 0 640 420" role="img" aria-label="With Hashu: the miner sells TiH vouchers to the user for sats or USDT. The user redeems the TiH at a pool and receives BTC with no KYC.">
-<defs><marker id="mf-hashu-hash" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="f-hash" d="M0,0 L10,5 L0,10 z"/></marker><marker id="mf-hashu-pay" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="f-pay" d="M0,0 L10,5 L0,10 z"/></marker><marker id="mf-hashu-btc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="f-btc" d="M0,0 L10,5 L0,10 z"/></marker><marker id="mf-hashu-kyc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="f-kyc" d="M0,0 L10,5 L0,10 z"/></marker></defs>
-<path class="e s-hash" d="M104.2,352.1 Q215.1,224.8 303.5,81.0" marker-end="url(#mf-hashu-hash)"/>
-<path class="e s-pay" d="M285.8,67.9 Q174.9,195.2 86.5,339.0" marker-end="url(#mf-hashu-pay)"/>
-<path class="e s-hash" d="M336.5,81.0 Q424.9,224.8 535.8,352.1" marker-end="url(#mf-hashu-hash)"/>
-<path class="e s-btc" d="M553.5,339.0 Q465.1,195.2 354.2,67.9" marker-end="url(#mf-hashu-btc)"/>
-<text class="lbl f-hash" x="258.3" y="262.1">TiH vouchers</text>
-<text class="lbl f-pay" x="134.8" y="171.2">sats / USDT</text>
-<text class="lbl f-hash" x="387.9" y="257.4">redeem TiH</text>
-<text class="lbl f-btc" x="505.2" y="171.2">BTC, no KYC</text>
-<g class="node"><rect x="262" y="12" width="116" height="56" rx="10"/><text class="nm" x="320" y="47">You</text></g>
-<g class="node"><rect x="12" y="352" width="116" height="56" rx="10"/><text class="nm" x="70" y="378">Miner</text><text class="sub" x="70" y="395">Hashu mine</text></g>
-<g class="node"><rect x="512" y="352" width="116" height="56" rx="10"/><text class="nm" x="570" y="387">Pool</text></g>
-</svg>
-        <p>You pay the miner in sats, USDT or USDC and get TiH vouchers. Redeeming them points the miner's hashrate at your pool, which pays you bitcoin directly. No exchange in between.</p>
-      </div>
-    </div>
-    <div class="flow-key" aria-hidden="true">
-      <span><i style="background:var(--brand)"></i>Hashes / TiH vouchers</span>
-      <span><i style="background:var(--pay)"></i>Fiat, sats or USDT</span>
-      <span><i style="background:var(--good)"></i>BTC, no KYC</span>
-      <span><i style="background:var(--bad)"></i>KYC'd BTC</span>
+    <div class="grid3">
+      <div class="card"><div class="num">1</div><h3>Buy</h3><p>Buy hashes in the wallet.</p></div>
+      <div class="card"><div class="num">2</div><h3>Hold</h3><p>Hold them, or swap them with anyone.</p></div>
+      <div class="card"><div class="num">3</div><h3>Mine</h3><p>Connect your pool for bitcoin payouts.</p></div>
     </div>
   </section>
 
-  <section id="run">
-    <h2>Run your own mine</h2>
-    <div class="grid2">
-      <div class="card"><h3>Self-hosted software, not a service</h3><p>Anyone with hashrate can run Hashu and sell it as vouchers: one binary runs the Cashu mint, the Lightning, USDT and USDC payment rails, the Stratum proxy and an operator dashboard. Pricing follows the live hashrate rental market.</p></div>
-      <div class="card"><h3>Built on open pieces</h3><p>Rust on the Cashu Development Kit (cdk), mainnet Lightning through phoenixd, and Tether's Mining Development Kit for the hardware side. Dual-licensed MIT / Apache-2.0.</p></div>
-    </div>
-    <div class="links-grid" style="margin-top:16px">
-      <a href="https://github.com/asherp/hashu"><b>Source</b><span>github.com/asherp/hashu</span></a>
-      <a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/"><b>Slides</b><span>Honorable mention, bitcoin++ Seoul privacy hackathon</span></a>
-      <a class="mint-link" href="https://mint.hashu.io/"><b>Live mine</b><span class="mint-host">mint.hashu.io</span></a>
-      <a class="mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/"><b>Buy hashrate</b><span>Checkout with Lightning, USDT or USDC</span></a>
-      <a href="https://app.hashu.io/"><b>Hashu wallet</b><span>Hold, send and redeem vouchers at app.hashu.io</span></a>
+  <section id="more">
+    <h2>More</h2>
+    <div class="links-grid">
+      <a href="/why/"><b>Why Hashu</b><span>Why a mine that never holds bitcoin</span></a>
+      <a href="/uses/"><b>Who it's for</b><span>Miners, private bitcoin buyers and more</span></a>
+      <a href="/uses/#run"><b>Run your own mine</b><span>Self-hosted, open source</span></a>
       <a class="waitlist-link" href="/waitlist/" hidden><b>Want a hosted mine?</b><span>Miners: join the waitlist</span></a>
-      <a href="/redeem/"><b>Redeem at your pool</b><span>Setup guides for OCEAN, Braiins, F2Pool and more</span></a>
-      <a href="/compare/"><b>How Hashu compares</b><span>Cashu projects, hashrate rental, cloud mining</span></a>
-      <a href="/units/"><b>Hash units</b><span>Why vouchers count TiH, and how it converts to TH/s</span></a>
-      <a class="mint-link" data-path="v1/info" href="https://mint.hashu.io/v1/info"><b>Mine API</b><span>/v1/info</span></a>
+      <a href="/redeem/"><b>Pool guides</b><span>OCEAN, Braiins, F2Pool and more</span></a>
+      <a href="/compare/"><b>Compare</b><span>Cashu projects, hashrate rental, cloud mining</span></a>
+      <a href="/units/"><b>Hash units</b><span>TiH and how it converts to TH/s</span></a>
+      <a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/"><b>Slides</b><span>Honorable mention, bitcoin++ Seoul</span></a>
+      <a href="https://github.com/asherp/hashu"><b>Source</b><span>github.com/asherp/hashu</span></a>
+      <a class="mint-link" href="https://mint.hashu.io/"><b>Live mine</b><span class="mint-host">mint.hashu.io</span></a>
     </div>
   </section>
 
@@ -295,6 +232,49 @@ footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--i
   </footer>
 </div>
 <script>
+// Wallet screenshot carousel: swipe (scroll-snap), arrows, dots, and a
+// slow autoplay that stops for good once the visitor touches it.
+(function () {
+  const car = document.querySelector('.carousel');
+  if (!car) return;
+  const track = car.querySelector('.track');
+  const slides = [...track.querySelectorAll('img')];
+  const cap = car.querySelector('.cap');
+  const dots = slides.map((img, i) => {
+    const b = document.createElement('button');
+    b.className = 'dot';
+    b.setAttribute('aria-label', img.dataset.cap);
+    b.addEventListener('click', () => { stop(); go(i); });
+    car.querySelector('.dots').appendChild(b);
+    return b;
+  });
+  let cur = 0;
+  const show = (i) => {
+    cur = i;
+    dots.forEach((d, j) => d.setAttribute('aria-current', j === i ? 'true' : 'false'));
+    cap.textContent = slides[i].dataset.cap;
+  };
+  const go = (i) => {
+    i = (i + slides.length) % slides.length;
+    track.scrollTo({ left: i * track.clientWidth, behavior: 'smooth' });
+    show(i);
+  };
+  track.addEventListener('scroll', () => {
+    const i = Math.round(track.scrollLeft / Math.max(1, track.clientWidth));
+    if (i !== cur && i >= 0 && i < slides.length) show(i);
+  }, { passive: true });
+  car.querySelectorAll('.arr').forEach((b) => b.addEventListener('click', () => { stop(); go(cur + Number(b.dataset.step)); }));
+  track.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); stop(); go(cur + (e.key === 'ArrowRight' ? 1 : -1)); }
+  });
+  ['pointerdown', 'touchstart', 'wheel'].forEach((ev) => track.addEventListener(ev, () => stop(), { passive: true }));
+  let timer = null;
+  const stop = () => { clearInterval(timer); timer = null; };
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    timer = setInterval(() => { if (!document.hidden) go(cur + 1); }, 4000);
+  }
+  show(0);
+})();
 // No hashrate left to sell: buy links say so instead of opening checkout.
 function markSoldOut(soldOut) {
   document.querySelectorAll('a[data-buy]').forEach((a) => {
@@ -319,6 +299,10 @@ fetch('/checkout/api/info', { cache: 'no-store' })
     const live = document.getElementById('live-status');
     if (live && (i.issuance_paused || i.available_tih === 0)) {
       live.textContent = 'Demo mine on mainnet · ' + (i.issuance_paused ? 'sales paused' : 'sold out');
+    }
+    // The operator's wallet (HASHU_APP_URL), when the mine names one.
+    if (/^https?:\/\//.test(i.app_url || '')) {
+      document.querySelectorAll('a.app-link').forEach((a) => { a.href = i.app_url.replace(/\/+$/, '') + '/'; });
     }
     if (!/^https?:\/\//.test(i.mint_url || '')) return;
     const base = i.mint_url.replace(/\/+$/, '') + '/';

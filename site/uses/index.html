@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Who Hashu is for</title>
+<meta name="description" content="Who Hashu is for: miners selling above hashprice, private bitcoin buyers, and other uses. Run your own mine.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23f7931a'/%3E%3Cpath d='M10.5 6V20A5.5 5.5 0 0 0 21.5 20V6' stroke='%23111' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3Cpath d='M5 11.5H27M5 18H27' stroke='%23111' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #f6f6f4; --surface: #ffffff; --ink: #1b1b1a; --ink-2: #55534f; --ink-3: #8a8782;
+  --line: rgba(27,27,26,0.12); --brand: #e8850c; --brand-fill: rgba(232,133,12,0.12); --brand-ink: #111;
+  --good: #2f8a57; --good-bg: rgba(47,138,87,0.14); --bad: #c2403a; --bad-bg: rgba(194,64,58,0.12); --pay: #3f63b8;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111110; --surface: #1a1a19; --ink: #f1efea; --ink-2: #b5b2ab; --ink-3: #85827c;
+    --line: rgba(241,239,234,0.14); --brand: #f7931a; --brand-fill: rgba(247,147,26,0.14);
+    --good: #5cc28a; --good-bg: rgba(92,194,138,0.16); --bad: #e06c6c; --bad-bg: rgba(224,108,108,0.14); --pay: #7f9cf0;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+a { color: inherit; }
+.wrap { max-width: 960px; margin: 0 auto; padding: 0 16px; }
+nav { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 0; flex-wrap: wrap; }
+.logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; text-decoration: none; }
+.logo svg { width: 28px; height: 28px; }
+nav .links { display: flex; gap: 18px; font-size: 14px; flex-wrap: wrap; }
+nav .links a { color: var(--ink-2); text-decoration: none; }
+nav .links a:hover { color: var(--ink); }
+nav .links a.nav-redeem { color: var(--ink); font-weight: 600; }
+nav .links a.nav-wallet { color: var(--brand-ink); background: var(--brand); font-weight: 600; border-radius: 999px; padding: 0 12px; }
+nav .links a.nav-wallet:hover { color: var(--brand-ink); filter: brightness(1.05); }
+.hero.split { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 40px; align-items: center; }
+.phone { display: block; justify-self: center; width: 100%; max-width: 260px; border: 8px solid #222; border-radius: 34px; overflow: hidden; background: #000; box-shadow: 0 18px 40px rgba(0,0,0,0.22); }
+.phone img { display: block; width: 100%; height: auto; }
+.shots { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
+.shots li { margin: 0; text-align: center; }
+.shots img { display: block; width: 100%; height: auto; border: 5px solid #222; border-radius: 22px; background: #000; }
+.shots figcaption { margin-top: 10px; font-size: 14px; font-weight: 600; color: var(--ink-2); }
+.shots-cta { margin-top: 24px; }
+@media (max-width: 760px) { .shots { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 8px; } .shots li { flex: 0 0 62%; scroll-snap-align: center; } }
+@media (max-width: 760px) { .hero.split { grid-template-columns: 1fr; gap: 28px; } .phone { max-width: 230px; } }
+.hero { padding: 48px 0 32px; }
+.hero h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.05; letter-spacing: -0.02em; margin: 0 0 18px; max-width: 14ch; }
+.hero h1 span { color: var(--brand); }
+.hero p { font-size: 19px; color: var(--ink-2); max-width: 60ch; margin: 0 0 28px; }
+.cta { display: flex; gap: 10px; flex-wrap: wrap; }
+.btn { display: inline-block; text-decoration: none; border: 1px solid var(--line); border-radius: 10px; padding: 12px 20px; font-weight: 600; font-size: 15px; }
+.btn.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); }
+.btn:hover { filter: brightness(1.05); }
+.hero p.cta-links { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 18px 0 0; font-size: 15px; }
+.cta-links a { color: var(--ink-2); font-weight: 600; text-decoration: none; }
+.cta-links a:hover { color: var(--ink); }
+.cta-links a::after { content: " \2192"; color: var(--ink-3, #888); }
+@media (max-width: 520px) { .cta { display: grid; grid-template-columns: 1fr 1fr; } .cta .btn.wide { grid-column: 1 / -1; } .btn { text-align: center; padding: 12px 10px; } }
+.btn.soldout { background: transparent; border-color: var(--line); color: var(--ink-3, #888); cursor: not-allowed; pointer-events: none; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 40px 0 8px; }
+.stat { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+.stat .k { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); }
+.stat .v { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; overflow-wrap: anywhere; }
+.stat .v small { font-size: 13px; font-weight: 500; color: var(--ink-2); }
+.pill { display: inline-block; border-radius: 999px; padding: 2px 10px; font-size: 13px; font-weight: 600; }
+.pill.ok { background: var(--good-bg); color: var(--good); }
+.pill.no { background: var(--bad-bg); color: var(--bad); }
+section { padding: 40px 0; border-top: 1px solid var(--line); }
+section > h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); margin: 0 0 20px; }
+.grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; min-width: 0; }
+.card h3 { margin: 0 0 6px; font-size: 18px; }
+.card p { margin: 0; color: var(--ink-2); }
+.card.lead, .card.wide { grid-column: 1 / -1; }
+.card.lead { border-color: var(--brand); }
+.card.lead h3 { color: var(--brand); }
+.card.lead .card-kicker { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); margin: 0 0 4px; }
+.card.lead h3.tagline { font-size: clamp(22px, 4vw, 28px); letter-spacing: -0.01em; margin-bottom: 10px; }
+.sub-h { margin: 28px 0 12px; font-size: 18px; }
+.num { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: var(--brand-fill); color: var(--brand); font-weight: 700; margin-bottom: 10px; }
+.flow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-weight: 600; margin: 4px 0 0; }
+.flow span { background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px; }
+.flow i { color: var(--ink-3); font-style: normal; }
+.unit { font-size: 15px; color: var(--ink-2); margin: 0; }
+.unit b { color: var(--ink); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+pre { margin: 10px 0 0; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow-x: auto; }
+.copy { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.copy code { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere; flex: 1 1 200px; }
+.copy button { border: 1px solid var(--line); background: transparent; color: var(--ink); border-radius: 8px; padding: 8px 14px; cursor: pointer; font: inherit; font-size: 14px; }
+dl { margin: 12px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 14px; }
+dt { color: var(--ink-3); }
+dd { margin: 0; overflow-wrap: anywhere; }
+footer { padding: 32px 0 48px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 14px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+
+.hero .kicker { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--brand); margin: 0 0 12px; }
+.hero p.live { display: inline-flex; align-items: baseline; gap: 8px; max-width: 100%; background: var(--good-bg); color: var(--good); border-radius: 12px; padding: 6px 14px; font-size: 14px; font-weight: 600; margin: 0 0 24px; }
+.hero p.live::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
+.contrast { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.contrast .card h3 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-3); }
+.contrast .card.us { border-color: var(--brand); }
+.contrast .card.us h3 { color: var(--brand); }
+.contrast ul { margin: 8px 0 0; padding-left: 18px; color: var(--ink-2); }
+.contrast li { margin: 4px 0; }
+.grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
+.links-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+[hidden] { display: none !important; }
+.links-grid a { display: block; text-decoration: none; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+.links-grid a:hover { border-color: var(--brand); }
+.links-grid b { display: block; font-size: 16px; }
+.links-grid span { color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere; }
+.flows { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.flows .card h3 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-3); }
+.flows .card.us { border-color: var(--brand); }
+.flows .card.us h3 { color: var(--brand); }
+.flows .card p { font-size: 15px; }
+.mflow { display: block; width: 100%; height: auto; margin: 8px 0 12px; }
+.mflow .e { fill: none; stroke-width: 3; stroke-linecap: round; }
+.mflow .s-hash { stroke: var(--brand); } .mflow .f-hash { fill: var(--brand); }
+.mflow .s-pay { stroke: var(--pay); } .mflow .f-pay { fill: var(--pay); }
+.mflow .s-btc { stroke: var(--good); } .mflow .f-btc { fill: var(--good); }
+.mflow .s-kyc { stroke: var(--bad); } .mflow .f-kyc { fill: var(--bad); }
+.mflow .lbl { font: 600 16px ui-monospace, SFMono-Regular, Menlo, monospace; text-anchor: middle; paint-order: stroke; stroke: var(--surface); stroke-width: 5px; }
+.mflow .node rect { fill: var(--bg); stroke: var(--line); stroke-width: 1.5; }
+.mflow .node.ring-kyc rect { stroke: var(--bad); stroke-width: 2.5; }
+.mflow .node.faded { opacity: 0.4; } .mflow .node.faded rect { stroke-dasharray: 5 4; }
+.mflow .nm { fill: var(--ink); font: 700 19px system-ui, -apple-system, "Segoe UI", sans-serif; text-anchor: middle; }
+.mflow .sub { fill: var(--ink-3); font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em; text-anchor: middle; }
+.mflow .ring-kyc .sub { fill: var(--bad); }
+.flow-key { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 16px 0 0; font-size: 14px; color: var(--ink-2); }
+.flow-key span { display: inline-flex; align-items: center; gap: 8px; }
+.flow-key i { width: 22px; height: 4px; border-radius: 2px; display: inline-block; }
+.page-h { padding: 40px 0 8px; }
+.page-h h1 { font-size: clamp(30px, 5vw, 44px); line-height: 1.1; letter-spacing: -0.02em; margin: 0 0 12px; }
+.page-h p { font-size: 18px; color: var(--ink-2); max-width: 60ch; margin: 0 0 24px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="logo" href="/">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#f7931a"/><path d="M10.5 6V20A5.5 5.5 0 0 0 21.5 20V6" stroke="#111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5 11.5H27M5 18H27" stroke="#111" stroke-width="2.6" stroke-linecap="round"/></svg>
+      Hashu
+    </a>
+    <div class="links">
+      <a class="app-link nav-wallet" href="https://app.hashu.io/">Wallet</a>
+      <a class="mint-link nav-redeem" data-path="checkout/#redeem" href="https://mint.hashu.io/checkout/#redeem">Redeem</a>
+      <a href="/why/">Why</a>
+      <a href="/uses/">Who it's for</a>
+      <a class="waitlist-link" href="/waitlist/" hidden>Hosted mines</a>
+      <a href="/redeem/">Pool guides</a>
+      <a href="/compare/">Compare</a>
+      <a href="/units/">Units</a>
+      <a href="https://github.com/asherp/hashu">GitHub</a>
+      <a class="mint-link" href="https://mint.hashu.io/">Live mine</a>
+    </div>
+  </nav>
+
+  <header class="page-h">
+    <h1>Who it's for</h1>
+    <p>Miners, people who want bitcoin privately, and more.</p>
+  </header>
+
+  <section id="uses">
+    <div class="grid2">
+      <div class="card lead"><p class="card-kicker">For miners</p><h3 class="tagline">Your mine. Your terms.</h3><p><b>Earn more than your pool pays.</b> Run your rigs through a Hashu mine and set your own ask, above hashprice. While nobody is redeeming, the mine's Stratum proxy passes your hashrate straight through to your usual pool, so it earns what it earns today. When a buyer redeems, the proxy lends your rigs to the buyer's pool, and those hashes were already paid for at your ask, up front, straight to you, by the payment method you choose. Keep your ask above hashprice and every hash you sell earns more than your pool would have paid.</p><a class="waitlist-link" href="/waitlist/" hidden style="display:inline-block;margin-top:10px">Get a hosted mine: join the waitlist</a></div>
+      <div class="card wide"><h3>Anyone who wants to buy bitcoin privately</h3><p>Buying bitcoin usually means an exchange that ties the coins to your identity. With Hashu you buy hashes instead, with Lightning, USDT or USDC, and redeem them at the pool you choose, which pays freshly mined coins with no transaction history straight to your own bitcoin address. Blind signatures mean the mine can't link who paid to which pool the work went to. A Hashu mine never pays out bitcoin itself, so the coins come from the pool, not from the mine.</p></div>
+    </div>
+    <h3 class="sub-h">Other applications</h3>
+    <div class="grid2">
+      <div class="card"><h3>Free up Lightning inbound, get private coins</h3><p>Paying a Hashu mine's Lightning invoice frees up inbound capacity, much like a Loop Out. Redeem at your own pool account and it pays you freshly mined coins that aren't tied to your channels.</p></div>
+      <div class="card"><h3>Build a reputation as a miner</h3><p>Every hour a Hashu mine signs its hardest shares, posts them on Nostr and timestamps them on Bitcoin. That public <a href="https://mint.hashu.io/reliability/">reliability record</a> lets buyers check how well you deliver before they buy from you.</p></div>
+      <div class="card"><h3>Speculate on hashprice</h3><p>Hashes aren't pegged to sats: what they mine moves with difficulty and the price of bitcoin. Vouchers don't expire, so you can buy when you think hashes are cheap and redeem when you choose.</p></div>
+      <div class="card"><h3>Sell future hashrate in advance</h3><p>Plan the hashrate you'll run in coming difficulty epochs and sell those epochs now, against the plan. The work is delivered once each epoch starts, and buyers can compare your plan with what each past epoch delivered.</p></div>
+      <div class="card"><h3>Lock in future hashprice</h3><p>Buy vouchers for a coming difficulty epoch at today's price. Their work is delivered once that epoch starts, whatever hashprice has done by then.</p></div>
+      <div class="card"><h3>Earn sats from home mining</h3><p>A Bitaxe or other small rig can sell its hashes too. It keeps mining solo or at your own pool while nobody is redeeming, and earns your ask whenever a buyer's redemption borrows it.</p></div>
+    </div>
+    <p class="unit" style="margin-top:20px"><b>Good to know:</b> what your pool pays depends on network difficulty, pool luck and pool fees, so it isn't a fixed rate. How fast the work is delivered depends on the mine, so check the mine's estimated delivery time. Pools pay out once your balance passes their payout threshold. At low volume, a purchase and a redemption close together in time can still hint that they're linked. <b>Miners:</b> your ask is a fixed price in sats and vouchers don't expire, so hashes you've already sold are delivered at the price they sold for even if hashprice rises later. Raise your ask when hashprice moves.</p>
+  </section>
+
+  <section id="run">
+    <h2>Run your own mine</h2>
+    <div class="grid2">
+      <div class="card"><h3>Self-hosted software, not a service</h3><p>Anyone with hashrate can run Hashu and sell it as vouchers: one binary runs the Cashu mint, the Lightning, USDT and USDC payment rails, the Stratum proxy and an operator dashboard. Pricing follows the live hashrate rental market.</p></div>
+      <div class="card"><h3>Built on open pieces</h3><p>Rust on the Cashu Development Kit (cdk), mainnet Lightning through phoenixd, and Tether's Mining Development Kit for the hardware side. Dual-licensed MIT / Apache-2.0.</p></div>
+    </div>
+    <div class="links-grid" style="margin-top:16px">
+      <a href="https://github.com/asherp/hashu"><b>Source</b><span>github.com/asherp/hashu</span></a>
+      <a class="mint-link" data-path="slides/" href="https://mint.hashu.io/slides/"><b>Slides</b><span>Honorable mention, bitcoin++ Seoul privacy hackathon</span></a>
+      <a class="mint-link" href="https://mint.hashu.io/"><b>Live mine</b><span class="mint-host">mint.hashu.io</span></a>
+      <a class="mint-link" data-path="checkout/" data-buy href="https://mint.hashu.io/checkout/"><b>Buy hashrate</b><span>Checkout with Lightning, USDT or USDC</span></a>
+      <a class="app-link" href="https://app.hashu.io/"><b>Hashu wallet</b><span>Hold, send and redeem vouchers at app.hashu.io</span></a>
+      <a class="waitlist-link" href="/waitlist/" hidden><b>Want a hosted mine?</b><span>Miners: join the waitlist</span></a>
+      <a href="/redeem/"><b>Redeem at your pool</b><span>Setup guides for OCEAN, Braiins, F2Pool and more</span></a>
+      <a href="/compare/"><b>How Hashu compares</b><span>Cashu projects, hashrate rental, cloud mining</span></a>
+      <a href="/units/"><b>Hash units</b><span>Why vouchers count TiH, and how it converts to TH/s</span></a>
+      <a class="mint-link" data-path="v1/info" href="https://mint.hashu.io/v1/info"><b>Mine API</b><span>/v1/info</span></a>
+    </div>
+  </section>
+
+  <footer>
+    <span>Inquiries: <a href="https://x.com/asherp" rel="noopener">@asherp</a> on X · <a href="mailto:hello@hashu.io">hello@hashu.io</a></span>
+    <span>Honorable mention, bitcoin++ Seoul 2026 privacy hackathon · <a href="https://github.com/asherp/hashu">github.com/asherp/hashu</a></span>
+  </footer>
+</div>
+<script>
+// No hashrate left to sell: buy links say so instead of opening checkout.
+function markSoldOut(soldOut) {
+  document.querySelectorAll('a[data-buy]').forEach((a) => {
+    if (!a.dataset.label) a.dataset.label = a.innerHTML;
+    a.classList.toggle('soldout', soldOut && a.classList.contains('btn'));
+    a.setAttribute('aria-disabled', soldOut ? 'true' : 'false');
+    a.title = soldOut ? 'Sold out: the mine has no hashrate available to sell right now' : '';
+    a.innerHTML = soldOut ? a.dataset.label.replace('Buy hashrate', 'Sold out') : a.dataset.label;
+  });
+}
+document.addEventListener('click', (ev) => {
+  const a = ev.target.closest('a[data-buy][aria-disabled="true"]');
+  if (a) ev.preventDefault();
+});
+// Point mint links at this deployment's mint (its advertised URL), so the
+// page also works on a stand-in host.
+fetch('/checkout/api/info', { cache: 'no-store' })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((i) => {
+    if (!i) return;
+    markSoldOut(i.available_tih === 0 || !!i.issuance_paused);
+    const live = document.getElementById('live-status');
+    if (live && (i.issuance_paused || i.available_tih === 0)) {
+      live.textContent = 'Demo mine on mainnet · ' + (i.issuance_paused ? 'sales paused' : 'sold out');
+    }
+    // The operator's wallet (HASHU_APP_URL), when the mine names one.
+    if (/^https?:\/\//.test(i.app_url || '')) {
+      document.querySelectorAll('a.app-link').forEach((a) => { a.href = i.app_url.replace(/\/+$/, '') + '/'; });
+    }
+    if (!/^https?:\/\//.test(i.mint_url || '')) return;
+    const base = i.mint_url.replace(/\/+$/, '') + '/';
+    document.querySelectorAll('a.mint-link').forEach((a) => { a.href = base + (a.dataset.path || ''); });
+    document.querySelectorAll('.mint-host').forEach((s) => { s.textContent = base.replace(/^https?:\/\//, '').replace(/\/$/, ''); });
+  })
+  .catch(() => {});
+// Hosted-mint waitlist links, only when the mint runs with HASHU_WAITLIST
+// (otherwise /waitlist/ is a 404), as on the mint's own landing page.
+fetch('/waitlist/api', { cache: 'no-store' })
+  .then((r) => { if (r.ok) document.querySelectorAll('a.waitlist-link').forEach((a) => { a.hidden = false; }); })
+  .catch(() => {});
+</script>
+</body>
+</html>
