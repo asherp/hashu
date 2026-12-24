@@ -136,7 +136,7 @@ impl Planner {
                 // Average over the time the epoch ran here, gaps included:
                 // an hour missing from the record delivered nothing.
                 let delivered_ths =
-                    (rec.is_some() && elapsed_h >= 1.0).then(|| work / TIH_PER_THH / elapsed_h);
+                    (rec.is_some() && elapsed_h >= 1.0).then_some(work / TIH_PER_THH / elapsed_h);
                 json!({
                     "epoch": e,
                     "current": e == current,

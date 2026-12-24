@@ -172,7 +172,7 @@ impl RigRate {
         let idle = now.saturating_duration_since(self.last).as_secs_f64();
         let work = self.decayed_hashes * (-idle / tau).exp();
         let time = tau * (1.0 - (-elapsed.as_secs_f64() / tau).exp());
-        (time > 0.0).then(|| work / time)
+        (time > 0.0).then_some(work / time)
     }
 }
 

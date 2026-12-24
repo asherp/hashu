@@ -66,7 +66,7 @@ impl Delivered {
     /// J/TH of the delivered work; `None` unless [`Self::complete`].
     pub fn j_per_th(&self) -> Option<f64> {
         self.complete()
-            .then(|| self.joules / (self.stated_hashes / HASHES_PER_TH))
+            .then_some(self.joules / (self.stated_hashes / HASHES_PER_TH))
     }
 
     /// Joules behind the delivered work; `None` unless [`Self::complete`].
