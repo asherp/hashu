@@ -7,7 +7,7 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-- #PRNUM Redeem only to listed pools (`HASHU_REDEEM_POOLS`)
+- #285 Redeem only to listed pools (`HASHU_REDEEM_POOLS`)
   - `known` = the redeem guides' pools; compose sets it
   - Checked on quote, pool change, redeem request, pool check
   - `redeem_pools` in checkout info and melt settings
