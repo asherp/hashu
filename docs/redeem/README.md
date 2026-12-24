@@ -54,6 +54,10 @@ Optionally add `"fallback_pools"`: up to three backup pools, each
 > name, so a typo there still passes. A mint run with
 > `HASHU_ENCRYPTED_POOLS_ONLY=true` refuses plain pools outright.
 >
+> A mine may redeem only to listed pools (`HASHU_REDEEM_POOLS`, shown as
+> `redeem_pools` in `/checkout/api/info`). Usually that's the pools in
+> these guides. For another pool, message the mine.
+>
 > The mint refuses a URL without a port, with a path, or with another
 > scheme when you ask for a quote, before you pay anything.
 

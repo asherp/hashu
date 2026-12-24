@@ -109,6 +109,8 @@ pub struct TenantConfig {
     pub max_tih: u64,
     /// Refuse plain `stratum+tcp://` redemption pools (`HASHU_ENCRYPTED_POOLS_ONLY`).
     pub encrypted_pools_only: bool,
+    /// Pools redemptions may go to (`HASHU_REDEEM_POOLS`).
+    pub redeem_pools: Arc<hashu_mint::pool_allowlist::PoolAllowlist>,
     /// Sell over cdk's fake wallet when a supplier has no address (testing).
     pub fake_lightning: bool,
     /// Live hashrate of a supplier's verified rigs (the proxy router).
@@ -385,7 +387,8 @@ impl Tenants {
                         .with_supplier(name)
                         .with_min_tih(self.cfg.min_redeem_tih)
                         .with_max_tih(self.cfg.max_tih)
-                        .with_encrypted_pools_only(self.cfg.encrypted_pools_only);
+                        .with_encrypted_pools_only(self.cfg.encrypted_pools_only)
+                        .with_pool_allowlist(self.cfg.redeem_pools.clone());
                     let m = match &self.cfg.rigs {
                         Some(r) => m.with_rigs(r.clone()),
                         None => m,
@@ -1076,6 +1079,7 @@ mod tests {
                 min_redeem_tih: 1,
                 max_tih: 1 << 20,
                 encrypted_pools_only: false,
+                redeem_pools: Default::default(),
                 fake_lightning: fake,
                 hashrate: Arc::new(move |n: &str| if n == "alice" { ths * 1e12 } else { 0.0 }),
                 stratum: crate::stratum_addr::StratumAddr::parse(

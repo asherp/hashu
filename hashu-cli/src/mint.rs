@@ -201,6 +201,13 @@ pub struct RunArgs {
     /// hijacked in transit, sending the redeemer's shares elsewhere.
     #[arg(long, env = "HASHU_ENCRYPTED_POOLS_ONLY", default_value_t = false)]
     pub encrypted_pools_only: bool,
+    /// Pools redemptions may go to, comma-separated: `known` (the public
+    /// pools in the redeem guides), `host` (any port) or `host:port`.
+    /// Quotes, pool changes and redeem requests naming another pool, as
+    /// the main pool or a backup, are refused. Keeps redeemers from
+    /// pointing the rigs back into a Hashu mine. Empty: any pool.
+    #[arg(long, env = "HASHU_REDEEM_POOLS", default_value = "", value_parser = parse_redeem_pools)]
+    pub redeem_pools: hashu_mint::pool_allowlist::PoolAllowlist,
     /// Serve the hosted-mint waitlist for miners at `/waitlist/` and store
     /// sign-ups in `<data-dir>/waitlist.jsonl` (operator view at
     /// `/waitlist` on the control API). Off: `/waitlist/` is a 404.
@@ -1119,6 +1126,10 @@ pub(crate) fn nostr_network(fake_lightning: bool) -> &'static str {
 }
 
 /// Parse `--contact` entries (`method:info`) into NUT-06 contact info.
+fn parse_redeem_pools(raw: &str) -> Result<hashu_mint::pool_allowlist::PoolAllowlist, String> {
+    hashu_mint::pool_allowlist::PoolAllowlist::parse(raw).map_err(|e| e.to_string())
+}
+
 fn parse_contacts(raw: &[String]) -> Result<Vec<cdk::nuts::ContactInfo>> {
     raw.iter()
         .map(|c| c.trim())
@@ -1330,6 +1341,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .with_min_tih(args.min_redeem_tih)
                     .with_max_tih(args.max_tih)
                     .with_encrypted_pools_only(args.encrypted_pools_only)
+                    .with_pool_allowlist(Arc::new(args.redeem_pools.clone()))
                     .with_rigs(rigs.clone());
                 // Pending melts from before a restart finalize when their
                 // redemptions end, like new ones.
@@ -1655,6 +1667,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         )
         .with_app_url(app_url(args.app_url.as_deref())?)
         .with_encrypted_pools_only(args.encrypted_pools_only)
+        .with_pool_allowlist(Arc::new(args.redeem_pools.clone()))
         .with_rigs(rigs.clone())
         .with_onchain(onchain_rail.clone())
         .with_epochs(epochs.clone())
@@ -2218,6 +2231,7 @@ fn supplier_mints(
             min_redeem_tih: args.min_redeem_tih,
             max_tih: args.max_tih,
             encrypted_pools_only: args.encrypted_pools_only,
+            redeem_pools: Arc::new(args.redeem_pools.clone()),
             fake_lightning,
             hashrate: Arc::new(move |name: &str| r.supplier_hashrate(name)),
             stratum: stratum.clone(),
