@@ -26,6 +26,7 @@ use hashu_mint::onchain::{
     EsploraSource, OnchainConfig, OnchainPayments, XpubAccount, METHOD as ONCHAIN,
 };
 use hashu_mint::payment::{tih_unit, TihIssuer};
+use hashu_mint::pool_allowlist::PoolAllowlist;
 use hashu_mint::pricing::{PricingError, TihPricer};
 use hashu_mint::tether::{
     FixedUsdtPrice, Stablecoin, TetherPayments, UsdtRail, UsdtSource, UsdtTransfer, METHOD as USDT,
@@ -115,6 +116,12 @@ async fn start() -> Shop {
 
 /// As [`start`], taking only encrypted pools when `encrypted_only`.
 async fn start_with(encrypted_only: bool) -> Shop {
+    start_with_pools(encrypted_only, PoolAllowlist::any()).await
+}
+
+/// As [`start_with`], redeeming only to `pools`.
+async fn start_with_pools(encrypted_only: bool, pools: PoolAllowlist) -> Shop {
+    let pools = Arc::new(pools);
     let ledger = Arc::new(RedemptionLedger::new());
     let mut b = MintBuilder::new(Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()));
     b.configure_unit(
@@ -249,6 +256,7 @@ async fn start_with(encrypted_only: bool) -> Shop {
             orders.clone(),
         )
         .with_encrypted_pools_only(encrypted_only)
+        .with_pool_allowlist(pools)
         .with_onchain(Some(onchain)),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -742,6 +750,68 @@ async fn encrypted_only_mines_refuse_plain_pools_in_requests() {
     }))
     .await;
     assert_eq!(code, StatusCode::OK, "{v}");
+}
+
+/// A mine with a pool list says which pools it takes, and refuses others
+/// in redemption requests (main or backup) and pool checks, without
+/// dialing them.
+#[tokio::test]
+async fn listed_pools_only_mines_refuse_other_pools() {
+    let shop = start_with_pools(false, PoolAllowlist::parse("known").unwrap()).await;
+    let (code, info) = shop.get("/checkout/api/info").await;
+    assert_eq!(code, StatusCode::OK);
+    let listed = info["redeem_pools"].as_array().unwrap();
+    assert!(listed.iter().any(|p| p == "mine.ocean.xyz"), "{info}");
+
+    let req = |v: Value| {
+        let shop = &shop;
+        async move {
+            shop.post("/checkout/api/redeem-request", &v.to_string())
+                .await
+        }
+    };
+    let (code, v) = req(json!({
+        "pool_url": "stratum+tcp://mine.hashu.io:3333", "worker_name": "w", "amount_tih": 2048
+    }))
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v.to_string().contains("doesn't redeem to mine.hashu.io"),
+        "{v}"
+    );
+    let (code, v) = req(json!({
+        "pool_url": "stratum+tcp://mine.ocean.xyz:3334", "worker_name": "w", "amount_tih": 2048,
+        "fallback_pools": [{ "pool_url": "stratum+tcp://other.example:3333", "worker_name": "w" }]
+    }))
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("other.example"), "{v}");
+    let (code, v) = req(json!({
+        "pool_url": "stratum+tcp://mine.ocean.xyz:3334", "worker_name": "w", "amount_tih": 2048
+    }))
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+
+    // Refused before any dial: this host doesn't even resolve.
+    let (code, v) = shop
+        .post(
+            "/checkout/api/pool-check",
+            &json!({ "pool_url": "stratum+tcp://nowhere.invalid:3333", "worker_name": "w" })
+                .to_string(),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["refused"], true, "{v}");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["refusal"].as_str().unwrap().contains("nowhere.invalid"));
+}
+
+/// A mine without a pool list says so with `redeem_pools: null`.
+#[tokio::test]
+async fn mines_without_a_pool_list_take_any_pool() {
+    let shop = start().await;
+    let (_, info) = shop.get("/checkout/api/info").await;
+    assert!(info["redeem_pools"].is_null(), "{info}");
 }
 
 /// Buying on-chain: the order gets a fresh address of the mine's xpub and

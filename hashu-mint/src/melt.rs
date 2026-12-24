@@ -44,6 +44,8 @@ use hashu_core::redemption::{
     PoolTarget, Redemption, RedemptionId, RedemptionLedger, RedemptionState, MAX_FALLBACK_POOLS,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::pool_allowlist::{unlisted_refusal, PoolAllowlist};
 use tokio::sync::Notify;
 
 /// Method name as it appears in melt requests and NUT-05 settings.
@@ -210,6 +212,8 @@ pub struct HashrateMelter {
     /// Refuse pools reached over plain `stratum+tcp://` (see
     /// [`is_encrypted_pool_url`]).
     encrypted_only: bool,
+    /// Pools redemptions may go to (`HASHU_REDEEM_POOLS`).
+    pools: Arc<PoolAllowlist>,
     /// cdk's melt quote for each of this mint's open redemptions, until
     /// the redemption ends and its payment event goes out.
     quotes: Arc<Mutex<HashMap<RedemptionId, QuoteId>>>,
@@ -235,6 +239,7 @@ impl HashrateMelter {
             supplier: None,
             rigs: None,
             encrypted_only: false,
+            pools: Arc::default(),
             quotes: Arc::default(),
             finished,
         }
@@ -279,6 +284,12 @@ impl HashrateMelter {
     /// worker name and redirect the shares (see [`is_encrypted_pool_url`]).
     pub fn with_encrypted_pools_only(mut self, on: bool) -> Self {
         self.encrypted_only = on;
+        self
+    }
+
+    /// Redeem only to the pools in `pools` (`HASHU_REDEEM_POOLS`).
+    pub fn with_pool_allowlist(mut self, pools: Arc<PoolAllowlist>) -> Self {
+        self.pools = pools;
         self
     }
 
@@ -350,6 +361,11 @@ impl HashrateMelter {
                 "amount_tih {} is above the maximum of {max}",
                 req.amount_tih
             )));
+        }
+        let urls = std::iter::once(req.pool_url.as_str())
+            .chain(req.fallback_pools.iter().map(|p| p.pool_url.as_str()));
+        if let Some(u) = self.pools.first_refused(urls) {
+            return Err(Error::Custom(unlisted_refusal(u)));
         }
         if self.encrypted_only {
             let urls = std::iter::once(&req.pool_url)
@@ -525,7 +541,14 @@ impl MintPayment for HashrateMelter {
         let mut custom = HashMap::new();
         custom.insert(
             METHOD.to_string(),
-            serde_json::json!({ "min_tih": self.min_tih, "max_fallback_pools": MAX_FALLBACK_POOLS }).to_string(),
+            {
+                let mut v = serde_json::json!({ "min_tih": self.min_tih, "max_fallback_pools": MAX_FALLBACK_POOLS });
+                // Only listed pools (`HASHU_REDEEM_POOLS`): hosts or host:port.
+                if let Some(pools) = self.pools.listed() {
+                    v["pools"] = serde_json::json!(pools);
+                }
+                v.to_string()
+            },
         );
         Ok(SettingsResponse {
             unit: TIH.to_string(),
@@ -692,6 +715,38 @@ mod tests {
         let ledger = Arc::new(RedemptionLedger::new());
         // Small amounts keep the tests readable: floor 1 TiH, as before #90.
         (HashrateMelter::new(ledger.clone()).with_min_tih(1), ledger)
+    }
+
+    #[tokio::test]
+    async fn pool_allowlist_refuses_unlisted_main_and_backup_pools() {
+        let req = |pool: &str, backup: &str| {
+            format!(
+                r#"{{"pool_url":"{pool}","worker_name":"w","amount_tih":1,"fallback_pools":[{{"pool_url":"{backup}","worker_name":"w"}}]}}"#
+            )
+        };
+        let listed = "stratum+tcp://solo.ckpool.org:3333";
+        let (open, _) = melter();
+        assert!(open.validated(&req(POOL, POOL)).is_ok());
+        let s = open.get_settings().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&s.custom[METHOD]).unwrap();
+        assert!(v.get("pools").is_none());
+
+        let strict = open.with_pool_allowlist(Arc::new(PoolAllowlist::parse("known").unwrap()));
+        assert!(strict.validated(&req(listed, listed)).is_ok());
+        let e = strict
+            .validated(&req(POOL, listed))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("doesn't redeem to pool.example"), "{e}");
+        // A backup pool is where the rigs go if the main one fails.
+        assert!(strict.validated(&req(listed, POOL)).is_err());
+        let s = strict.get_settings().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&s.custom[METHOD]).unwrap();
+        assert!(v["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "solo.ckpool.org"));
     }
 
     #[test]

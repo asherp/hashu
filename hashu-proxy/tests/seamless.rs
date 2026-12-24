@@ -683,6 +683,7 @@ async fn home_pool_miner_idles_at_home_and_is_borrowed_for_redemptions() {
                 solo_upstream: None,
                 allowed_hosts: vec!["127.0.0.1".into()],
                 operator_secret_sha256: None,
+                operator_secret_previous_sha256: None,
                 operator_worker: None,
             }),
     );
@@ -890,6 +891,7 @@ async fn supplier_order_is_filled_by_that_suppliers_rig_only() {
                 solo_upstream: None,
                 allowed_hosts: vec!["127.0.0.1".into()],
                 operator_secret_sha256: None,
+                operator_secret_previous_sha256: None,
                 operator_worker: Some("hashu".into()),
             })
             .with_suppliers(Arc::new(SupplierRegistry::from_secrets([(
