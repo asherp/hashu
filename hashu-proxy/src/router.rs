@@ -64,7 +64,7 @@
 //! them, so the ledger is the only interface between the three.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashu_core::redemption::{Redemption, RedemptionId, RedemptionLedger};
@@ -466,6 +466,9 @@ struct Binding {
     /// time the miner connected if the relay said (see
     /// [`crate::sessions`]).
     resumed: Option<Option<u64>>,
+    /// The `params` of the miner's `mining.authorize`, once seen, to sort
+    /// it again when the rig secret changes. Memory only.
+    authorize: Option<Value>,
 }
 
 /// Which orders a rig may fill.
@@ -641,7 +644,9 @@ pub struct Router {
     default_pool: Mutex<DefaultPool>,
     ledger: Arc<RedemptionLedger>,
     mode: SwitchMode,
-    home: HomeConfig,
+    /// Home pools and how Hashu's own rigs are told apart. The rig secret
+    /// in it can change at runtime ([`Router::set_operator_secret`]).
+    home: RwLock<HomeConfig>,
     registry: Arc<SupplierRegistry>,
     /// Which addresses redeemers' pools may be on (see
     /// [`crate::upstream::Reach`]). Public only unless the operator allows
@@ -692,7 +697,7 @@ impl Router {
             }),
             ledger,
             mode: SwitchMode::default(),
-            home: HomeConfig::off(),
+            home: RwLock::new(HomeConfig::off()),
             registry: Arc::new(SupplierRegistry::empty()),
             pool_reach: crate::upstream::Reach::PublicOnly,
             inner: Mutex::new(Inner::default()),
@@ -732,9 +737,13 @@ impl Router {
     }
 
     /// Give miners home pools (see [`crate::home`]). Off by default.
-    pub fn with_home_pools(mut self, cfg: HomeConfig) -> Self {
-        self.home = cfg;
+    pub fn with_home_pools(self, cfg: HomeConfig) -> Self {
+        *self.home.write().unwrap_or_else(|e| e.into_inner()) = cfg;
         self
+    }
+
+    fn home(&self) -> RwLockReadGuard<'_, HomeConfig> {
+        self.home.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Registered suppliers whose rigs fill only their own mint's orders
@@ -747,11 +756,108 @@ impl Router {
     /// Whether the proxy should read each miner's authorize before placing
     /// it: home pools, Hashu's own rigs or suppliers are configured.
     pub fn wants_authorize(&self) -> bool {
-        self.home != HomeConfig::off() || self.registry.path_configured()
+        *self.home() != HomeConfig::off() || self.registry.path_configured()
     }
 
-    pub fn home_config(&self) -> &HomeConfig {
-        &self.home
+    pub fn home_config(&self) -> HomeConfig {
+        self.home().clone()
+    }
+
+    /// Set the SHA-256 of the operator's rig secret (`None`: no secret;
+    /// with no `HASHU_OPERATOR_WORKER` either, every rig may be borrowed).
+    /// With `keep_previous`, rigs connected with the secret it replaces
+    /// keep counting as Hashu's, and new ones may still use it, until
+    /// none is left (see [`Router::rigs_on_previous_secret`]); without,
+    /// they stop counting at once (a leaked secret). Rigs are re-sorted
+    /// and moved on the spot.
+    pub fn set_operator_secret(&self, sha256: Option<String>, keep_previous: bool) {
+        let sha256 = sha256.map(|h| h.trim().to_ascii_lowercase());
+        {
+            let mut home = self.home.write().unwrap_or_else(|e| e.into_inner());
+            let old = home.operator_secret_sha256.take();
+            home.operator_secret_previous_sha256 = if keep_previous && old != sha256 {
+                old.or(home.operator_secret_previous_sha256.take())
+            } else {
+                None
+            };
+            home.operator_secret_sha256 = sha256;
+        }
+        self.resort_rigs();
+        self.retire_previous_secret();
+        self.reconcile();
+    }
+
+    /// How many connected rigs count as Hashu's only through the previous
+    /// rig secret.
+    pub fn rigs_on_previous_secret(&self) -> usize {
+        let home = self.home().clone();
+        if home.operator_secret_previous_sha256.is_none() {
+            return 0;
+        }
+        self.lock()
+            .conns
+            .values()
+            .filter_map(|b| b.authorize.as_ref())
+            .filter_map(|p| MinerIdentity::from_params(p, &home))
+            .filter(|i| i.previous_secret)
+            .count()
+    }
+
+    /// Drop the previous rig secret once no connected rig uses it.
+    fn retire_previous_secret(&self) {
+        if self.home().operator_secret_previous_sha256.is_some()
+            && self.rigs_on_previous_secret() == 0
+        {
+            let mut home = self.home.write().unwrap_or_else(|e| e.into_inner());
+            if home.operator_secret_previous_sha256.take().is_some() {
+                tracing::info!(
+                    "no rig uses the previous rig secret any more; it is no longer accepted"
+                );
+            }
+        }
+    }
+
+    /// Work out again which orders each connected rig fills, after the
+    /// rules changed (the rig secret). Moving them is [`Router::reconcile`]'s.
+    fn resort_rigs(&self) {
+        let known: Vec<(ConnectionId, Value)> = self
+            .lock()
+            .conns
+            .iter()
+            .filter_map(|(c, b)| Some((*c, b.authorize.clone()?)))
+            .collect();
+        let pool = self.default_pool();
+        let sorted: Vec<(ConnectionId, Serves, Option<Route>)> = known
+            .into_iter()
+            .map(|(c, p)| {
+                let id = MinerIdentity::from_params(&p, &self.home());
+                let serves = self.serves(id.as_ref());
+                let idle = id
+                    .as_ref()
+                    .is_some_and(|i| i.home.is_none())
+                    .then(|| default_route(&pool, &serves));
+                (c, serves, idle)
+            })
+            .collect();
+        let mut inner = self.lock();
+        let mut left = Vec::new();
+        for (c, serves, idle) in sorted {
+            let Some(b) = inner.conns.get_mut(&c) else {
+                continue;
+            };
+            if b.serves != serves {
+                if let Some(m) = b.serves.mint() {
+                    left.push(m);
+                }
+                b.serves = serves;
+            }
+            if let Some(idle) = idle {
+                b.idle = idle;
+            }
+        }
+        for m in left {
+            inner.served_until.insert(m, unix_ms());
+        }
     }
 
     /// Name the worker on a redeemer's pool after the mint that sold the
@@ -851,7 +957,7 @@ impl Router {
     /// `mining.authorize` when it has already sent it: a miner with a
     /// home pool idles there instead of on the default pool.
     pub fn assign_with(&self, conn: ConnectionId, authorize: Option<&Value>) -> Assignment {
-        let identity = authorize.and_then(|p| MinerIdentity::from_params(p, &self.home));
+        let identity = authorize.and_then(|p| MinerIdentity::from_params(p, &self.home()));
         if let Some(why) = identity.as_ref().and_then(|i| i.refused_pool.as_ref()) {
             tracing::warn!(%conn, reason = %why, "ignoring the miner's pool= option");
         }
@@ -897,6 +1003,7 @@ impl Router {
                 serves,
                 rig: label,
                 resumed: None,
+                authorize: authorize.cloned(),
             },
         );
         let rig = inner.conns.get(&conn).and_then(|b| b.rig.clone());
@@ -1016,13 +1123,16 @@ impl Router {
     /// (firmware that waits for the subscribe answer): remember who it
     /// is, and its home pool for when it next goes idle.
     pub fn identify(&self, conn: ConnectionId, authorize: &Value) {
-        let Some(id) = MinerIdentity::from_params(authorize, &self.home) else {
+        let Some(id) = MinerIdentity::from_params(authorize, &self.home()) else {
             return;
         };
         let idle = self.idle_route(Some(&id));
         let serves = self.serves(Some(&id));
         let mut inner = self.lock();
         if let Some(b) = inner.conns.get_mut(&conn) {
+            if b.authorize.is_none() {
+                b.authorize = Some(authorize.clone());
+            }
             if b.rig.is_none() {
                 b.rig = rig_label(authorize);
                 if let Some(rig) = &b.rig {
@@ -1057,7 +1167,7 @@ impl Router {
     /// registered supplier's name with a wrong or missing `pw=`, or a
     /// miner with no home pool when there is no default pool to idle on.
     pub fn refusal(&self, authorize: &Value) -> Option<String> {
-        let id = MinerIdentity::from_params(authorize, &self.home)?;
+        let id = MinerIdentity::from_params(authorize, &self.home())?;
         if id.named_like_operator {
             tracing::warn!(user = ?authorize.get(0), "rig is named like Hashu's (HASHU_OPERATOR_WORKER) but has no pw=<operator secret>, so it is never borrowed: add the secret to its password and set HASHU_OPERATOR_SECRET_SHA256");
         }
@@ -1075,7 +1185,7 @@ impl Router {
     /// Which orders a miner may fill. With Hashu's own rigs named, a
     /// miner not yet identified fills none.
     fn serves(&self, identity: Option<&MinerIdentity>) -> Serves {
-        let open = !self.home.has_operator();
+        let open = !self.home().has_operator();
         let Some(i) = identity else {
             return if open {
                 Serves::Operator
@@ -1126,7 +1236,9 @@ impl Router {
     /// How the operator's own rigs are told apart (see
     /// [`HomeConfig::rig_naming`]).
     pub fn rig_naming(&self) -> Value {
-        self.home.rig_naming()
+        let mut n = self.home().rig_naming();
+        n["previous_secret_rigs"] = Value::from(self.rigs_on_previous_secret());
+        n
     }
 
     /// Live hashrate (hashes per second) of a registered supplier's
@@ -1213,6 +1325,8 @@ impl Router {
             }
         }
         self.sessions().close(conn, unix_ms());
+        drop(inner);
+        self.retire_previous_secret();
     }
 
     /// Since when (Unix ms) no rig has been connected to fill `mint`'s
@@ -3673,6 +3787,81 @@ mod tests {
                 r.route
             );
         }
+    }
+
+    fn prefix_router(ledger: Arc<RedemptionLedger>, secret: Option<&str>) -> Router {
+        Router::new("default:3333", ledger).with_home_pools(HomeConfig {
+            operator_worker: Some("hashu".into()),
+            operator_secret_sha256: secret.map(crate::suppliers::secret_hash),
+            ..HomeConfig::off()
+        })
+    }
+
+    #[test]
+    fn a_rig_secret_set_at_runtime_applies_to_connected_rigs() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        // The prefix alone: nobody is borrowed.
+        let router = prefix_router(ledger.clone(), None);
+        open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
+        let a = rig(&router, "hashu.bitaxe", "pw=new");
+        assert_eq!(a.route.redemption_id(), None);
+        // The operator sets the secret the rig already sends: it is
+        // borrowed on the spot.
+        router.set_operator_secret(Some(crate::suppliers::secret_hash("new")), true);
+        assert_eq!(switch_target(&a).redemption_id(), Some(rid(1)));
+        assert_eq!(router.rigs_on_previous_secret(), 0);
+        assert_eq!(router.rig_naming()["secret"], true);
+        // Cleared: no secret, the prefix closes the mine again.
+        router.set_operator_secret(None, false);
+        assert_eq!(router.home_config().operator_secret_sha256, None);
+        let b = rig(&router, "hashu.mrr1", "pw=new");
+        assert_eq!(b.route.redemption_id(), None);
+    }
+
+    #[test]
+    fn rotating_the_rig_secret_keeps_old_rigs_until_they_reconnect() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = prefix_router(ledger.clone(), Some("old"));
+        open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
+        let a = rig(&router, "hashu.bitaxe", "pw=old");
+        assert_eq!(a.route.redemption_id(), Some(rid(1)));
+
+        router.set_operator_secret(Some(crate::suppliers::secret_hash("new")), true);
+        // Still Hashu's, and counted as on the old secret.
+        assert_eq!(router.rigs_on_previous_secret(), 1);
+        assert_eq!(router.rig_naming()["previous_secret_rigs"], 1);
+        assert_eq!(*a.signal.borrow(), Signal::Stay);
+        // A second rig may still join with the old one while it is kept.
+        let b = rig(&router, "hashu.mrr1", "pw=old");
+        assert_eq!(router.rigs_on_previous_secret(), 2);
+        // Both come back with the new secret: the old one is dropped.
+        router.release(a.conn);
+        router.release(b.conn);
+        assert_eq!(router.rigs_on_previous_secret(), 0);
+        assert_eq!(router.home_config().operator_secret_previous_sha256, None);
+        let late = rig(&router, "hashu.s19", "pw=old");
+        assert_eq!(late.route.redemption_id(), None);
+        let c = rig(&router, "hashu.bitaxe", "pw=new");
+        assert_eq!(c.route.redemption_id(), Some(rid(1)));
+    }
+
+    #[test]
+    fn dropping_the_old_rig_secret_at_once_moves_its_rigs_off() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = prefix_router(ledger.clone(), Some("leaked"));
+        open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
+        let a = rig(&router, "hashu.bitaxe", "pw=leaked");
+        assert_eq!(a.route.redemption_id(), Some(rid(1)));
+        router.set_operator_secret(Some(crate::suppliers::secret_hash("fresh")), false);
+        assert_eq!(router.rigs_on_previous_secret(), 0);
+        // No longer Hashu's: off the order, and idle without the account.
+        let to = switch_target(&a);
+        assert_eq!(to.redemption_id(), None);
+        assert!(matches!(to, Route::Default { account: None, .. }), "{to:?}");
+        assert!(rig(&router, "hashu.x", "pw=leaked")
+            .route
+            .redemption_id()
+            .is_none());
     }
 
     #[test]

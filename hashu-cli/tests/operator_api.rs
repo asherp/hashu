@@ -2217,3 +2217,142 @@ async fn default_pool_needs_a_proxy() {
     let (code, _) = api.post("/api/default-pool", json!({})).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
 }
+
+/// The operator sets the rig secret from the app: generated or typed,
+/// saved only as its SHA-256, applied at once, and the secret is shown in
+/// that one answer. Clear goes back to the environment's.
+#[tokio::test]
+async fn rig_secret_is_generated_typed_saved_and_cleared() {
+    use hashu_proxy::home::HomeConfig;
+    use hashu_proxy::router::Router;
+    use hashu_proxy::suppliers::secret_hash;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    let env_hash = secret_hash("from-env-secret");
+    let proxy = Arc::new(
+        Router::new("old:3333", Arc::new(RedemptionLedger::new())).with_home_pools(HomeConfig {
+            operator_worker: Some("asherp".into()),
+            operator_secret_sha256: Some(env_hash.clone()),
+            ..HomeConfig::off()
+        }),
+    );
+    let api = start_core(
+        false,
+        Some(&path),
+        None,
+        "http://127.0.0.1:9",
+        false,
+        Some(proxy.clone()),
+    )
+    .await;
+    api.controls.set_rig_secret_env(Some(env_hash.clone()));
+    let (code, v) = api.get("/api/rig-secret").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({ "set": true, "source": "env", "env": true, "previous_secret_rigs": 0, "available": true })
+    );
+
+    // Generated: returned once, saved as its hash only.
+    let (code, v) = api
+        .post("/api/rig-secret", json!({ "generate": true }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["source"], "settings");
+    let secret = v["secret"].as_str().unwrap().to_string();
+    assert_eq!(secret.len(), 32);
+    let hash = secret_hash(&secret);
+    assert_eq!(
+        proxy.home_config().operator_secret_sha256,
+        Some(hash.clone())
+    );
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains(&secret), "the secret itself is never saved");
+    let saved: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(saved["rig_secret_sha256"], hash.as_str());
+    // Never shown again.
+    let (_, v) = api.get("/api/rig-secret").await;
+    assert!(v.get("secret").is_none());
+    assert!(!v.to_string().contains(&hash));
+    // The previous secret (the env one) is kept for rigs still on it.
+    assert_eq!(
+        proxy.home_config().operator_secret_previous_sha256,
+        None,
+        "no rig is on it, so it is dropped at once"
+    );
+
+    // Typed, dropping the previous one at once.
+    let (code, v) = api
+        .post(
+            "/api/rig-secret",
+            json!({ "secret": " my-own-secret-1 ", "drop_previous": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["secret"], "my-own-secret-1");
+    assert_eq!(
+        proxy.home_config().operator_secret_sha256,
+        Some(secret_hash("my-own-secret-1"))
+    );
+    // Saved over the environment's at the next start.
+    let again = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
+    again.persist_to(path.clone()).unwrap();
+    let (h, src) = again.rig_secret().unwrap();
+    assert_eq!(
+        (h.as_str(), src),
+        (secret_hash("my-own-secret-1").as_str(), "settings")
+    );
+
+    // Refused, and nothing changes.
+    for body in [
+        json!({ "secret": "short" }),
+        json!({ "secret": "has,comma-in-it" }),
+        json!({ "secret": "has space in it" }),
+        json!({ "secret": "x".repeat(129) }),
+        json!({ "secret": 5 }),
+        json!({}),
+    ] {
+        let (code, v) = api.post("/api/rig-secret", body.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    assert_eq!(
+        proxy.home_config().operator_secret_sha256,
+        Some(secret_hash("my-own-secret-1"))
+    );
+
+    // Clear: back to the environment's.
+    let (code, v) = api.post("/api/rig-secret", json!({ "clear": true })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["source"], "env");
+    assert!(v.get("secret").is_none());
+    assert_eq!(proxy.home_config().operator_secret_sha256, Some(env_hash));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.get("rig_secret_sha256").is_none(), "{saved}");
+    // The operator app learns where the secret comes from.
+    let (_, st) = api.get("/api/operator").await;
+    assert_eq!(st["proxy"]["workers"]["secret_source"], "env", "{st}");
+}
+
+/// Without a proxy there is nothing to set; a bad saved hash is ignored.
+#[tokio::test]
+async fn rig_secret_needs_a_proxy() {
+    let api = start(false, None).await;
+    let (_, v) = api.get("/api/rig-secret").await;
+    assert_eq!(v["available"], false);
+    assert_eq!(v["set"], false);
+    let (code, _) = api
+        .post("/api/rig-secret", json!({ "generate": true }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator-settings.json");
+    std::fs::write(&path, r#"{"rig_secret_sha256":"nothex"}"#).unwrap();
+    let c = MintControls::with_capacity(0, Arc::new(CapacityBook::new()));
+    c.persist_to(path).unwrap();
+    assert_eq!(c.rig_secret(), None);
+    assert_eq!(hashu_cli::operator::check_secret_hash(" AB"), None);
+    assert_eq!(
+        hashu_cli::operator::check_secret_hash(&"AB".repeat(32)),
+        Some("ab".repeat(32))
+    );
+}

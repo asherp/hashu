@@ -168,6 +168,7 @@ impl HomePoolArgs {
             solo_upstream,
             allowed_hosts,
             operator_secret_sha256,
+            operator_secret_previous_sha256: None,
             operator_worker,
         })
     }

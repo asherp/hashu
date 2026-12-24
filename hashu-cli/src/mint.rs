@@ -1675,11 +1675,21 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // The proxy router, built here because supplier mints sell against
     // their rigs' hashrate.
     let registry = args.home.registry();
+    let home = args.home.config()?;
+    // The operator's saved rig secret wins over the environment's.
+    controls.set_rig_secret_env(home.operator_secret_sha256.clone());
+    let home = hashu_proxy::home::HomeConfig {
+        operator_secret_sha256: controls.rig_secret().map(|(h, src)| {
+            tracing::info!(source = src, "rig secret");
+            h
+        }),
+        ..home
+    };
     let router = Arc::new(
         Router::new(upstream.clone(), ledger.clone())
             .with_switch_mode(args.switch_mode)
             .with_private_pools(args.allow_private_pools)
-            .with_home_pools(args.home.config()?)
+            .with_home_pools(home)
             .with_suppliers(registry.clone())
             // Energy behind each delivered share, from the operator's
             // stated rig efficiencies.
