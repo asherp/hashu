@@ -23,6 +23,7 @@ pub mod oracle;
 pub mod payment;
 pub mod phoenixd;
 pub mod planner;
+pub mod pool_allowlist;
 pub mod pricing;
 pub mod reliability;
 pub mod reserve;

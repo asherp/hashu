@@ -310,6 +310,14 @@ async fn create(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
         Ok(t) => t,
         Err(r) => return r,
     };
+    let urls = std::iter::once(target.pool_url.as_str())
+        .chain(target.fallbacks.iter().map(|f| f.pool_url.as_str()));
+    if let Some(url) = s.redeem_pools.first_refused(urls) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            hashu_mint::pool_allowlist::unlisted_refusal(url),
+        );
+    }
     if s.encrypted_pools_only {
         for url in
             std::iter::once(&target.pool_url).chain(target.fallbacks.iter().map(|f| &f.pool_url))

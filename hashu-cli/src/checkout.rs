@@ -314,6 +314,8 @@ pub struct CheckoutState {
     /// Redeem only to `stratum+ssl://` or `stratum2+tcp://` pools
     /// (`HASHU_ENCRYPTED_POOLS_ONLY`).
     pub encrypted_pools_only: bool,
+    /// Pools redemptions may go to (`HASHU_REDEEM_POOLS`).
+    pub redeem_pools: Arc<hashu_mint::pool_allowlist::PoolAllowlist>,
     /// Whether the mints' rigs are down: then a redeemer may stop before
     /// the minimum is delivered (see `hashu_core::availability`).
     pub rigs: Option<Arc<RigsDown>>,
@@ -374,6 +376,7 @@ impl CheckoutState {
             orders,
             app_url: None,
             encrypted_pools_only: false,
+            redeem_pools: Default::default(),
             rigs: None,
             router: std::sync::OnceLock::new(),
             onchain: None,
@@ -409,6 +412,17 @@ impl CheckoutState {
     /// as the melter does for new redemptions.
     pub fn with_encrypted_pools_only(mut self, on: bool) -> Self {
         self.encrypted_pools_only = on;
+        self
+    }
+
+    /// Refuse unlisted pools when a redeemer changes pools, on redeem
+    /// requests and on pool checks, as the melter does for new
+    /// redemptions.
+    pub fn with_pool_allowlist(
+        mut self,
+        pools: Arc<hashu_mint::pool_allowlist::PoolAllowlist>,
+    ) -> Self {
+        self.redeem_pools = pools;
         self
     }
 
@@ -573,6 +587,15 @@ async fn pool_check(State(s): State<Arc<CheckoutState>>, Json(v): Json<Value>) -
     }
     if worker.is_empty() {
         return err(StatusCode::BAD_REQUEST, "worker_name is required");
+    }
+    // An unlisted pool is refused without dialing it.
+    if !s.redeem_pools.allows(&pool_url) {
+        return Json(json!({
+            "ok": false,
+            "refused": true,
+            "refusal": hashu_mint::pool_allowlist::unlisted_refusal(&pool_url),
+        }))
+        .into_response();
     }
     // Anyone can call this, so it must not become a way to reach the
     // mint's own network: only pools on public addresses are dialed.
@@ -893,6 +916,9 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         // When true, redemption pools must be stratum+ssl:// or
         // stratum2+tcp:// (HASHU_ENCRYPTED_POOLS_ONLY).
         "encrypted_pools_only": s.encrypted_pools_only,
+        // Pools redemptions may go to (HASHU_REDEEM_POOLS), as `host` or
+        // `host:port`; null: any pool.
+        "redeem_pools": s.redeem_pools.listed(),
         // Melt requests may carry `stop_hash`; its secret stops, pauses
         // and resumes the redemption at
         // `POST /checkout/api/redemption/{id}/{stop,pause,resume}`.
@@ -2238,10 +2264,11 @@ async fn redeemer_action(
             let _ = s.ledger.pause(&rid, Pauser::Redeemer);
         }
         "pool" => {
-            let (primary, fallbacks) = match new_pools(&v, &r, s.encrypted_pools_only) {
-                Ok(p) => p,
-                Err(why) => return err(StatusCode::BAD_REQUEST, why),
-            };
+            let (primary, fallbacks) =
+                match new_pools(&v, &r, s.encrypted_pools_only, &s.redeem_pools) {
+                    Ok(p) => p,
+                    Err(why) => return err(StatusCode::BAD_REQUEST, why),
+                };
             let _ = s.ledger.change_pools(&rid, primary, fallbacks);
         }
         _ => {
@@ -2263,6 +2290,7 @@ fn new_pools(
     v: &Value,
     r: &hashu_core::redemption::Redemption,
     encrypted_only: bool,
+    allowed: &hashu_mint::pool_allowlist::PoolAllowlist,
 ) -> Result<
     (
         hashu_core::redemption::PoolTarget,
@@ -2302,6 +2330,9 @@ fn new_pools(
         };
         if !is_routable_pool_url(&p.pool_url) {
             return Err(format!("{what} must be stratum+tcp://host:port, stratum+ssl://host:port or stratum2+tcp://host[:port]/<authority key>"));
+        }
+        if !allowed.allows(&p.pool_url) {
+            return Err(hashu_mint::pool_allowlist::unlisted_refusal(&p.pool_url));
         }
         if encrypted_only && !is_encrypted_pool_url(&p.pool_url) {
             return Err(unencrypted_refusal(&p.pool_url));
@@ -2585,14 +2616,38 @@ mod tests {
             "stratum+ssl://a:443".into(),
             "w".into(),
         );
+        let any = hashu_mint::pool_allowlist::PoolAllowlist::any();
         let plain = json!({"pool_url": "stratum+tcp://b:3333", "worker_name": "w"});
-        assert!(new_pools(&plain, &r, false).is_ok());
-        assert!(new_pools(&plain, &r, true)
+        assert!(new_pools(&plain, &r, false, &any).is_ok());
+        assert!(new_pools(&plain, &r, true, &any)
             .unwrap_err()
             .contains("encrypted"));
         let tls = json!({"pool_url": "stratum+ssl://b:443", "worker_name": "w",
             "fallback_pools": [{"pool_url": "stratum+tcp://c:1", "worker_name": "w"}]});
-        assert!(new_pools(&tls, &r, true).is_err());
+        assert!(new_pools(&tls, &r, true, &any).is_err());
+    }
+
+    #[test]
+    fn pool_change_refuses_unlisted_pools() {
+        use hashu_core::redemption::Redemption;
+        use hashu_mint::pool_allowlist::PoolAllowlist;
+        let r = Redemption::new(
+            RedemptionId::from_bytes([1; 16]),
+            8,
+            "stratum+tcp://solo.ckpool.org:3333".into(),
+            "w".into(),
+        );
+        let known = PoolAllowlist::parse("known").unwrap();
+        let listed = json!({"pool_url": "stratum+ssl://public-pool.io:4333", "worker_name": "w"});
+        assert!(new_pools(&listed, &r, false, &known).is_ok());
+        let loop_back = json!({"pool_url": "stratum+tcp://mine.hashu.io:3333", "worker_name": "w"});
+        assert!(new_pools(&loop_back, &r, false, &known)
+            .unwrap_err()
+            .contains("doesn't redeem to mine.hashu.io"));
+        // An unlisted backup pool is refused too.
+        let backup = json!({"pool_url": "stratum+ssl://public-pool.io:4333", "worker_name": "w",
+            "fallback_pools": [{"pool_url": "stratum+tcp://mine.hashu.io:3333", "worker_name": "w"}]});
+        assert!(new_pools(&backup, &r, false, &known).is_err());
     }
 
     #[test]
