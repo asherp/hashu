@@ -2356,3 +2356,50 @@ async fn rig_secret_needs_a_proxy() {
         Some("ab".repeat(32))
     );
 }
+
+/// A new secret keeps rigs on the old one until they reconnect; a leaked
+/// one can be dropped at once, and its rigs move off.
+#[tokio::test]
+async fn old_rig_secret_is_kept_until_dropped() {
+    use hashu_proxy::credit::ConnectionId;
+    use hashu_proxy::home::HomeConfig;
+    use hashu_proxy::router::Router;
+    use hashu_proxy::suppliers::secret_hash;
+    let proxy = Arc::new(
+        Router::new("old:3333", Arc::new(RedemptionLedger::new())).with_home_pools(HomeConfig {
+            operator_secret_sha256: Some(secret_hash("leaked-secret")),
+            ..HomeConfig::off()
+        }),
+    );
+    let api = start_core(
+        false,
+        None,
+        None,
+        "http://127.0.0.1:9",
+        false,
+        Some(proxy.clone()),
+    )
+    .await;
+    api.controls
+        .set_rig_secret_env(Some(secret_hash("leaked-secret")));
+    proxy.assign_with(
+        ConnectionId::next(),
+        Some(&json!(["a.bitaxe", "pw=leaked-secret"])),
+    );
+    let (_, v) = api
+        .post("/api/rig-secret", json!({ "generate": true }))
+        .await;
+    assert_eq!(v["previous_secret_rigs"], 1, "{v}");
+    assert!(proxy
+        .home_config()
+        .operator_secret_previous_sha256
+        .is_some());
+    let (code, v) = api
+        .post("/api/rig-secret", json!({ "drop_previous": true }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["previous_secret_rigs"], 0);
+    assert_eq!(v["source"], "settings", "the new secret stays");
+    assert!(v.get("secret").is_none());
+    assert_eq!(proxy.home_config().operator_secret_previous_sha256, None);
+}

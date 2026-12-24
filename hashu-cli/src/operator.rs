@@ -1599,6 +1599,15 @@ async fn set_rig_secret(State(s): State<Arc<OperatorState>>, body: Bytes) -> Res
         return bad("this mine runs no Stratum proxy".into());
     };
     let keep_previous = v["drop_previous"].as_bool() != Some(true);
+    let changes = ["generate", "secret", "clear"]
+        .iter()
+        .any(|k| !v[*k].is_null());
+    if !keep_previous && !changes {
+        // Only drop the old secret (a leak): its rigs move off now.
+        router.set_operator_secret(s.controls.rig_secret().map(|(h, _)| h), false);
+        tracing::info!("operator dropped the previous rig secret");
+        return Json(rig_secret_json(&s)).into_response();
+    }
     let (secret, saved) = if v["clear"].as_bool() == Some(true) {
         (None, None)
     } else {
