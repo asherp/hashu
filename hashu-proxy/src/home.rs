@@ -71,10 +71,11 @@ pub struct HomeConfig {
     /// idles where it chose and is never borrowed. When neither is set
     /// every rig may be borrowed.
     pub operator_secret_sha256: Option<String>,
-    /// Deprecated (`HASHU_OPERATOR_WORKER`): users equal to it or
-    /// starting with `<it>.` are also Hashu's rigs. Kept for one release
-    /// so existing rigs keep working; use
-    /// [`HomeConfig::operator_secret_sha256`] instead.
+    /// Deprecated (`HASHU_OPERATOR_WORKER`): the user prefix of Hashu's
+    /// rigs (`<it>.<rig>`), shown by the operator app's "Add worker"
+    /// helper. It no longer marks a rig as Hashu's on its own: a rig needs
+    /// `pw=` with [`HomeConfig::operator_secret_sha256`]'s secret. While
+    /// set, it still keeps every other rig from being borrowed.
     pub operator_worker: Option<String>,
 }
 
@@ -174,12 +175,16 @@ pub struct MinerIdentity {
     pub home: Option<HomePool>,
     /// Why a `pool=` option was ignored, for the log.
     pub refused_pool: Option<String>,
-    /// One of Hashu's own rigs: its `pw=` is the operator's secret, or
-    /// (deprecated) its user matches [`HomeConfig::operator_worker`].
+    /// The authorize user, trimmed.
+    pub user: String,
+    /// One of Hashu's own rigs: its `pw=` is the operator's secret. A
+    /// name alone never is: anyone can pick a name, including a pool that
+    /// sends a redemption's work back to the mine.
     pub operator: bool,
-    /// It is [`MinerIdentity::operator`] only through the deprecated
-    /// worker prefix, for a deprecation line in the log.
-    pub operator_by_worker: bool,
+    /// Its user matches the deprecated [`HomeConfig::operator_worker`]
+    /// prefix but it has no operator secret, so it is not Hashu's rig;
+    /// for a warning in the log.
+    pub named_like_operator: bool,
     /// The `pw=` option: the supplier secret this rig proves its name with
     /// (see [`crate::suppliers`]). Never passed to a pool.
     pub secret: Option<String>,
@@ -236,12 +241,13 @@ impl MinerIdentity {
         });
 
         let by_secret = cfg.is_operator_secret(secret.as_deref());
-        let by_worker = !by_secret && cfg.is_operator_worker(user);
+        let named_like_operator = !by_secret && cfg.is_operator_worker(user);
         Self {
+            user: user.to_string(),
             supplier,
             secret,
-            operator: by_secret || by_worker,
-            operator_by_worker: by_worker,
+            operator: by_secret,
+            named_like_operator,
             home: upstream.map(|upstream| HomePool {
                 upstream,
                 worker_name: user.to_string(),
@@ -469,25 +475,37 @@ mod tests {
     }
 
     #[test]
-    fn operator_worker_marks_hashus_rigs() {
+    fn operator_worker_alone_does_not_make_a_rig_hashus() {
         let cfg = HomeConfig {
             operator_worker: Some("hashu".into()),
             ..HomeConfig::default()
         };
+        // The name alone: anyone could send it.
         for u in ["hashu", "hashu.mrr1"] {
             let id = MinerIdentity::from_authorize(u, "x", &cfg);
-            assert!(id.operator, "{u}");
-            assert!(id.operator_by_worker, "{u}");
+            assert!(!id.operator, "{u}");
+            assert!(id.named_like_operator, "{u}");
             assert_eq!(id.home, None, "no pool= → default pool");
-            assert!(id.borrowable(&cfg));
+            assert!(!id.borrowable(&cfg));
         }
+        // With the operator secret it is Hashu's.
+        let cfg = HomeConfig {
+            operator_secret_sha256: Some(crate::suppliers::secret_hash("op")),
+            ..cfg
+        };
+        let id = MinerIdentity::from_authorize("hashu.mrr1", "pw=op", &cfg);
+        assert!(id.operator);
+        assert!(!id.named_like_operator);
+        assert!(id.borrowable(&cfg));
         // Operator rigs follow the same pool= rule as everyone else.
-        let id = MinerIdentity::from_authorize("hashu.mrr1", "pool=public-pool.io:21496", &cfg);
+        let id =
+            MinerIdentity::from_authorize("hashu.mrr1", "pw=op,pool=public-pool.io:21496", &cfg);
         assert!(id.operator);
         assert_eq!(id.home.unwrap().upstream, "public-pool.io:21496");
         // Prefix must end at a dot.
         let id = MinerIdentity::from_authorize("hashuevil.1", "x", &cfg);
         assert!(!id.operator);
+        assert!(!id.named_like_operator);
         assert!(!id.borrowable(&cfg));
         // Home miners: kept at home, never borrowed.
         let id = MinerIdentity::from_authorize(ADDR, "x", &cfg);
@@ -517,7 +535,7 @@ mod tests {
                 &cfg,
             );
             assert!(id.operator, "{u}");
-            assert!(!id.operator_by_worker);
+            assert!(!id.named_like_operator);
             assert!(id.borrowable(&cfg));
             let home = id.home.unwrap();
             assert_eq!(home.upstream, "solo.ckpool.org:3333");
