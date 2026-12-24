@@ -86,7 +86,7 @@ delivered to redemptions since the proxy started).
 | `HASHU_HOME_POOLS` | ckpool solo (3 regions), public-pool.io, Braiins, OCEAN | Hosts allowed in `pool=` |
 | `HASHU_HOME_POOLS_OFF` | `false` | `true` restores the old behaviour: everyone idles on `HASHU_UPSTREAM` |
 | `HASHU_OPERATOR_SECRET_SHA256` | unset | SHA-256 hex of your rig secret (`printf %s "$SECRET" \| sha256sum`). Rigs with `pw=$SECRET` in their password are your own, whatever their user: only they are borrowed for this mint's redemptions, other rigs stay where they idle. Unset: any rig may be borrowed |
-| `HASHU_OPERATOR_WORKER` | unset | **Deprecated**, kept for one release: users equal to it or starting with `<it>.` also count as your own rigs (logged with a deprecation line). Move your rigs to `pw=` |
+| `HASHU_OPERATOR_WORKER` | unset | **Deprecated**: the user prefix of your rigs (`<it>.<rig>`). A name alone no longer makes a rig yours (anyone can pick it): rigs need `pw=` with `HASHU_OPERATOR_SECRET_SHA256`'s secret. Set without the secret, no rig is borrowed |
 
 On `mint.hashu.io`, which is reserved for Hashu's own hashrate, set
 `HASHU_OPERATOR_SECRET_SHA256`: a stranger's Bitaxe then mines to its home

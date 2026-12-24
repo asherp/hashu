@@ -124,7 +124,7 @@ impl HomePoolArgs {
             .filter(|w| !w.is_empty())
             .map(str::to_string);
         if operator_worker.is_some() {
-            tracing::warn!("HASHU_OPERATOR_WORKER is deprecated: give your rigs pw=<secret> and set HASHU_OPERATOR_SECRET_SHA256 to its SHA-256");
+            tracing::warn!("HASHU_OPERATOR_WORKER is deprecated and no longer marks rigs as yours: give every rig pw=<secret> and set HASHU_OPERATOR_SECRET_SHA256 to its SHA-256");
         }
         let operator_secret_sha256 = match self
             .operator_secret_sha256
@@ -140,6 +140,9 @@ impl HomePoolArgs {
             ),
             None => None,
         };
+        if operator_worker.is_some() && operator_secret_sha256.is_none() {
+            tracing::warn!("HASHU_OPERATOR_WORKER is set without HASHU_OPERATOR_SECRET_SHA256: no rig fills this mint's orders until rigs send pw=<secret>");
+        }
         if self.home_pools_off {
             return Ok(HomeConfig {
                 operator_secret_sha256,
@@ -165,6 +168,7 @@ impl HomePoolArgs {
             solo_upstream,
             allowed_hosts,
             operator_secret_sha256,
+            operator_secret_previous_sha256: None,
             operator_worker,
         })
     }

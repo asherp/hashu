@@ -322,6 +322,8 @@ struct MinerFacts {
     authorize_id: Option<i64>,
     /// The first pool answered the miner's authorize.
     authorize_answered: bool,
+    /// The first pool answered the miner's configure.
+    configure_answered: bool,
     extranonce_subscribed: bool,
     suggest_difficulty: Option<Value>,
     /// Lowest difficulty to hand the miner (`mindiff=` in its password).
@@ -1081,6 +1083,18 @@ impl Conn {
             .and_then(Value::as_str);
         let id = v.as_ref().and_then(|v| v.get("id")).and_then(Value::as_i64);
         let mut out = line.to_string();
+        // An answer to the miner's own handshake. A miner that is itself a
+        // Hashu proxy (a redemption whose pool is another Hashu mine) uses
+        // the same handshake ids as ours, so this is checked before those
+        // answers are dropped as ours.
+        let answers_miner = method.is_none()
+            && id.is_some()
+            && ((id == self.miner.authorize_id && !self.miner.authorize_answered)
+                || (id == self.miner.subscribe_id && self.miner.downstream.is_none())
+                || (id == self.miner.configure_id && !self.miner.configure_answered));
+        if method.is_none() && id.is_some() && id == self.miner.configure_id {
+            self.miner.configure_answered = true;
+        }
         if method.is_none()
             && id.is_some()
             && id == self.miner.authorize_id
@@ -1101,7 +1115,7 @@ impl Conn {
         }
 
         if method.is_none() {
-            if id.is_some_and(|i| PROXY_IDS.contains(&i)) {
+            if !answers_miner && id.is_some_and(|i| PROXY_IDS.contains(&i)) {
                 return Ok(()); // late answer to our own handshake
             }
             if id.is_some() && id == self.miner.subscribe_id && self.miner.downstream.is_none() {
@@ -1114,6 +1128,14 @@ impl Conn {
             }
         }
         match method {
+            Some("client.reconnect") => {
+                // A pool must not send the rig away from the mine: a
+                // redeemer's pool could send it to any host, or back to a
+                // Hashu mine. The rig stays; if the pool then closes the
+                // session, the router handles it like any drop.
+                tracing::warn!(conn = %self.ctx.conn, upstream = self.cur.route.upstream(), "pool asked the rig to reconnect elsewhere; not passed on");
+                return Ok(());
+            }
             Some("mining.set_extranonce") => {
                 if self.on_pool_set_extranonce() {
                     return Ok(()); // translated; the miner keeps its own

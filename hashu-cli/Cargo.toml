@@ -59,10 +59,11 @@ ciborium = "0.2"
 glossia = { version = "0.7", default-features = false }
 # Renders the seller's terms of sale (--terms-file) at /terms/.
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# Rig secrets the operator app generates (base64url).
+base64 = "0.22"
 
 [dev-dependencies]
 hashu-mint = { workspace = true, features = ["testing"] }
-base64 = "0.22"
 tempfile = { workspace = true }
 reqwest = { workspace = true }
 wiremock = "0.6"
