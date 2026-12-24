@@ -35,7 +35,7 @@ melted back to sats.
 | Actor                | What they do                                                                                              | Trust placed in Hashu                                       |
 | -------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | **Operator**         | Runs Hashu. Sources hashrate (own ASICs / NiceHash / co-op / etc), holds mint signing keys + LN wallet.   | (this is the trusted role — see §6)                         |
-| **Voucher buyer**    | Pays Lightning, receives `TiH` vouchers, redeems against any pool.                                        | Mint will redeem; proxy will route honestly.                |
+| **Voucher buyer**    | Pays Lightning, receives `TiH` vouchers, redeems against a listed pool.                                   | Mint will redeem; proxy will route honestly.                |
 | **Pool operator**    | Receives shares routed by Hashu on behalf of redeemers (or the operator's default pool during idle).      | None directly; just sees inbound stratum traffic.           |
 | **Hashprice oracle** | Publishes sats/Th/day. Initial source: Luxor.                                                             | Operator selects; oracle is the pricing source-of-truth.    |
 

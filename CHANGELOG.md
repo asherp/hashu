@@ -9,8 +9,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 - #285 Redeem only to listed pools (`HASHU_REDEEM_POOLS`)
   - `known` = the redeem guides' pools; compose sets it
-  - Checked on quote, pool change, redeem request, pool check
-  - `redeem_pools` in checkout info and melt settings
+  - Checked on quote, pool change, redeem request, pool check; `redeem_pools` in info
+  - Terms (2026-12-24) and site copy: redeem to listed pools
 - #284 Redemptions whose pool leads back to the mine
   - Rigs are Hashu's only with `pw=<rig secret>`, set in the operator app or `HASHU_OPERATOR_SECRET_SHA256`; names alone no longer count
   - A rig named as one of the mine's own redemption workers is never borrowed (no loops, no double counting)
