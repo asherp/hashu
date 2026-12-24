@@ -1128,6 +1128,14 @@ impl Conn {
             }
         }
         match method {
+            Some("client.reconnect") => {
+                // A pool must not send the rig away from the mine: a
+                // redeemer's pool could send it to any host, or back to a
+                // Hashu mine. The rig stays; if the pool then closes the
+                // session, the router handles it like any drop.
+                tracing::warn!(conn = %self.ctx.conn, upstream = self.cur.route.upstream(), "pool asked the rig to reconnect elsewhere; not passed on");
+                return Ok(());
+            }
             Some("mining.set_extranonce") => {
                 if self.on_pool_set_extranonce() {
                     return Ok(()); // translated; the miner keeps its own

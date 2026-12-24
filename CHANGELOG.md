@@ -10,7 +10,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #284 Redemptions whose pool leads back to the mine
   - Rigs are Hashu's only with `pw=<operator secret>`; `HASHU_OPERATOR_WORKER` names alone no longer count
   - A rig named as one of the mine's own redemption workers is never borrowed (no loops, no double counting)
-  - Seamless switch to a pool that is another Hashu mine no longer stalls
+  - Seamless switch to a pool that is another Hashu mine no longer stalls; a pool's `client.reconnect` is no longer passed to rigs
 
 ## 2026.1221.1
 

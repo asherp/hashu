@@ -48,6 +48,12 @@ type Seen = mpsc::UnboundedSender<(&'static str, String, String)>;
 /// A pool that answers subscribe/authorize, then sends `difficulty` and
 /// one job, and accepts every submit. Reports each authorize and submit.
 async fn fake_pool(name: &'static str, difficulty: f64, seen: Seen) -> String {
+    pool_with(name, difficulty, seen, false).await
+}
+
+/// Like [`fake_pool`]; with `reconnect`, the pool also tells the rig to
+/// go to `elsewhere.example:3333` right after its first job.
+async fn pool_with(name: &'static str, difficulty: f64, seen: Seen, reconnect: bool) -> String {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
     tokio::spawn(async move {
@@ -79,6 +85,9 @@ async fn fake_pool(name: &'static str, difficulty: f64, seen: Seen) -> String {
                                 out.push(serde_json::json!({"id": null, "method": "mining.notify", "params": [
                                     "job1", HASH32_HEX, "aabbccdd", "11223344", [], "20000000", "1d00ffff", "60000000", true
                                 ]}));
+                                if reconnect {
+                                    out.push(serde_json::json!({"id": null, "method": "client.reconnect", "params": ["elsewhere.example", 3333, 0]}));
+                                }
                             }
                         }
                         _ => {}
@@ -286,6 +295,10 @@ async fn mine_shares(rig: &mut Miner, first: u32, n: u32) {
         rig.submit(id).await;
         loop {
             let l = rig.line().await.expect("answer to the share");
+            assert!(
+                !l.contains("client.reconnect"),
+                "a pool sent the rig away: {l}"
+            );
             let v: Value = serde_json::from_str(l.trim()).unwrap();
             if v["id"] == id {
                 assert_eq!(v["result"], true, "{l}");
@@ -421,6 +434,46 @@ async fn looped_order_never_fills_another_order() {
         // Each share fills one order: the looped one.
         assert_eq!(m.ledger.get(&rid(1)).unwrap().delivered_tih(), 0);
         assert_eq!(m.ledger.get(&rid(2)).unwrap().delivered_tih(), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_pool_cannot_send_the_rig_elsewhere() {
+    for mode in [SwitchMode::Reconnect, SwitchMode::Seamless] {
+        let (tx, mut seen) = mpsc::unbounded_channel();
+        let default_pool = pool_with("default", DIFF_1_TIH, tx.clone(), true).await;
+        let redeemer = pool_with("redeemer", DIFF_1_TIH, tx, true).await;
+        let m = mine_with(default_pool, mode, &[]).await;
+        // On the default pool: its reconnect never reaches the rig.
+        let mut rig = Miner::connect_with(&m.addr, "asherp.bitaxe", OP).await;
+        assert!(
+            rig.try_line(Duration::from_millis(300)).await.is_none(),
+            "{mode:?}"
+        );
+        drain(&mut seen).await;
+
+        m.ledger
+            .open(Redemption::new(
+                rid(1),
+                3,
+                format!("stratum+tcp://{redeemer}"),
+                "alice.rig".into(),
+            ))
+            .unwrap();
+        let mut rig = match mode {
+            SwitchMode::Reconnect => moved(rig, &m.addr).await,
+            SwitchMode::Seamless => rig,
+        };
+        assert_eq!(drain(&mut seen).await, vec![auth("redeemer", "alice.rig")]);
+        // On the redeemer's pool: the rig stays and keeps mining there.
+        mine_shares(&mut rig, 10, 3).await;
+        let r = m.ledger.get(&rid(1)).unwrap();
+        assert_eq!(r.state, RedemptionState::Completed, "{mode:?}");
+        // Nothing the rig read was a reconnect (mine_shares checks the
+        // lines it read; read what is left).
+        while let Some(l) = rig.try_line(Duration::from_millis(300)).await {
+            assert!(!l.contains("client.reconnect"), "{mode:?}: {l}");
+        }
     }
 }
 
