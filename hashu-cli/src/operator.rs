@@ -263,6 +263,11 @@ pub struct MintControls {
     default_pool: Mutex<Option<DefaultPoolSetting>>,
     /// The default pool from the environment, the starting value.
     default_pool_env: Mutex<Option<DefaultPoolSetting>>,
+    /// SHA-256 of the rig secret the operator set (never the secret).
+    /// Unset: the environment's (`HASHU_OPERATOR_SECRET_SHA256`).
+    rig_secret_sha256: Mutex<Option<String>>,
+    /// The environment's rig secret hash, the starting value.
+    rig_secret_env: Mutex<Option<String>>,
     /// The ehash reserve (#257, see [`crate::reserve`]): a gap in what the
     /// mine owes holds sales and is mined into the reserve. Off by default.
     ehash_reserve: AtomicBool,
@@ -408,6 +413,9 @@ struct SavedSettings {
     /// Default pool and account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_pool: Option<DefaultPoolSetting>,
+    /// SHA-256 of the operator's rig secret (never the secret itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rig_secret_sha256: Option<String>,
     /// The ehash reserve is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ehash_reserve: Option<bool>,
@@ -444,6 +452,8 @@ impl MintControls {
             expired_pool_env: Mutex::new(None),
             default_pool: Mutex::new(None),
             default_pool_env: Mutex::new(None),
+            rig_secret_sha256: Mutex::new(None),
+            rig_secret_env: Mutex::new(None),
             ehash_reserve: AtomicBool::new(false),
             reserve_public: AtomicBool::new(false),
             terms: Arc::new(crate::terms::Terms::default()),
@@ -523,6 +533,12 @@ impl MintControls {
                 }
             }
         }
+        if let Some(h) = saved.rig_secret_sha256 {
+            match check_secret_hash(&h) {
+                Some(h) => *self.rig_secret_sha256.lock().unwrap() = Some(h),
+                None => tracing::warn!(path = %path.display(), "ignoring saved rig secret hash"),
+            }
+        }
         if let Some(on) = saved.ehash_reserve {
             self.ehash_reserve.store(on, Ordering::Relaxed);
         }
@@ -582,6 +598,7 @@ impl MintControls {
             rig_j_per_th: Some(self.rig_efficiency.stated()).filter(|m| !m.is_empty()),
             expired_pool: self.expired_pool.lock().unwrap().clone(),
             default_pool: self.default_pool.lock().unwrap().clone(),
+            rig_secret_sha256: self.rig_secret_sha256.lock().unwrap().clone(),
             ehash_reserve: Some(self.ehash_reserve()),
             reserve_public: Some(self.reserve_public()),
             rig_session_keep_days: Some(crate::telemetry::session_keep_days()),
@@ -632,6 +649,28 @@ impl MintControls {
     /// environment's), and save. Applying it is the router's job.
     pub fn set_default_pool(&self, p: Option<DefaultPoolSetting>) {
         *self.default_pool.lock().unwrap() = p;
+        self.save();
+    }
+    /// The rig secret's SHA-256 and where it comes from (`"settings"`:
+    /// the operator set it; `"env"`: the environment's).
+    pub fn rig_secret(&self) -> Option<(String, &'static str)> {
+        if let Some(h) = self.rig_secret_sha256.lock().unwrap().clone() {
+            return Some((h, "settings"));
+        }
+        self.rig_secret_env
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|h| (h, "env"))
+    }
+    /// The environment's rig secret hash, the starting value.
+    pub fn set_rig_secret_env(&self, h: Option<String>) {
+        *self.rig_secret_env.lock().unwrap() = h;
+    }
+    /// Save the operator's rig secret hash (`None`: back to the
+    /// environment's). Applying it is the router's job.
+    pub fn set_rig_secret(&self, h: Option<String>) {
+        *self.rig_secret_sha256.lock().unwrap() = h;
         self.save();
     }
     /// Whether the ehash reserve is on.
@@ -1180,6 +1219,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
             "/api/default-pool",
             get(default_pool).post(set_default_pool),
         )
+        .route("/api/rig-secret", get(rig_secret).post(set_rig_secret))
         .route("/api/expired-pool/release", post(release_expired_epoch))
         .route("/api/reserve", get(reserve).post(set_reserve))
         .route("/api/terms", get(terms_setting).post(set_terms_setting))
@@ -1504,6 +1544,107 @@ async fn set_default_pool(State(s): State<Arc<OperatorState>>, body: Bytes) -> R
     s.controls.set_default_pool((!reset).then_some(set));
     tracing::info!(upstream = %pool.upstream, account = ?pool.account, reset, "operator changed the default pool");
     Json(default_pool_json(&s)).into_response()
+}
+
+/// A rig secret hash as saved: 64 hex characters, lowercase.
+pub fn check_secret_hash(h: &str) -> Option<String> {
+    let h = h.trim();
+    (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
+}
+
+/// Longest and shortest rig secret the operator may type.
+const RIG_SECRET_LEN: std::ops::RangeInclusive<usize> = 12..=128;
+
+/// A fresh rig secret: 24 random bytes, base64url (32 characters).
+fn new_rig_secret() -> String {
+    use base64::Engine;
+    use rand::RngCore;
+    let mut b = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+}
+
+/// `GET /api/rig-secret`: whether Hashu's rigs are told apart by a secret
+/// (`set`), where it comes from (`source`: `settings`, `env` or null),
+/// whether the environment has one to go back to (`env`), and how many
+/// connected rigs are still on the previous one (`previous_secret_rigs`).
+/// Never the secret or its hash.
+async fn rig_secret(State(s): State<Arc<OperatorState>>) -> Response {
+    Json(rig_secret_json(&s)).into_response()
+}
+
+fn rig_secret_json(s: &OperatorState) -> Value {
+    let set = s.controls.rig_secret();
+    json!({
+        "set": set.is_some(),
+        "source": set.as_ref().map(|(_, src)| *src),
+        "env": s.controls.rig_secret_env.lock().unwrap().is_some(),
+        "previous_secret_rigs": s.control.router.as_ref().map_or(0, |r| r.rigs_on_previous_secret()),
+        "available": s.control.router.is_some(),
+    })
+}
+
+/// `POST /api/rig-secret`: `{ "generate": true }` makes a random secret,
+/// `{ "secret": "…" }` takes the operator's; either is saved only as its
+/// SHA-256, applied at once, and returned (`secret`) in this answer only.
+/// `{ "clear": true }` goes back to the environment's. Rigs on the secret
+/// it replaces keep counting until they reconnect with the new one; with
+/// `"drop_previous": true` they stop at once (a leaked secret).
+async fn set_rig_secret(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    let Some(router) = s.control.router.clone() else {
+        return bad("this mine runs no Stratum proxy".into());
+    };
+    let keep_previous = v["drop_previous"].as_bool() != Some(true);
+    let changes = ["generate", "secret", "clear"]
+        .iter()
+        .any(|k| !v[*k].is_null());
+    if !keep_previous && !changes {
+        // Only drop the old secret (a leak): its rigs move off now.
+        router.set_operator_secret(s.controls.rig_secret().map(|(h, _)| h), false);
+        tracing::info!("operator dropped the previous rig secret");
+        return Json(rig_secret_json(&s)).into_response();
+    }
+    let (secret, saved) = if v["clear"].as_bool() == Some(true) {
+        (None, None)
+    } else {
+        let secret = if v["generate"].as_bool() == Some(true) {
+            new_rig_secret()
+        } else {
+            match v["secret"].as_str().map(str::trim) {
+                Some(t) if !RIG_SECRET_LEN.contains(&t.chars().count()) => {
+                    return bad(format!(
+                        "a rig secret is {} to {} characters",
+                        RIG_SECRET_LEN.start(),
+                        RIG_SECRET_LEN.end()
+                    ))
+                }
+                // A rig password is options split at commas and spaces.
+                Some(t) if t.contains(',') || t.chars().any(char::is_whitespace) => {
+                    return bad("a rig secret can't hold commas or spaces".into())
+                }
+                Some(t) => t.to_string(),
+                None => return bad(
+                    "expected { \"generate\": true }, { \"secret\": \"…\" } or { \"clear\": true }"
+                        .into(),
+                ),
+            }
+        };
+        let h = hashu_proxy::suppliers::secret_hash(&secret);
+        (Some(secret), Some(h))
+    };
+    s.controls.set_rig_secret(saved);
+    let running = s.controls.rig_secret().map(|(h, _)| h);
+    router.set_operator_secret(running, keep_previous);
+    tracing::info!(source = ?s.controls.rig_secret().map(|(_, src)| src), keep_previous, "operator changed the rig secret");
+    let mut out = rig_secret_json(&s);
+    if let Some(secret) = secret {
+        out["secret"] = Value::String(secret);
+    }
+    Json(out).into_response()
 }
 
 /// Ask a new default pool before rigs go there: it must answer, and with
@@ -3003,7 +3144,11 @@ async fn operator_json(s: &OperatorState) -> anyhow::Result<Value> {
             "default_upstream": s.control.default_upstream,
             // How a new rig names itself to mine for this mint (the
             // operator app's "Add worker"); null without a proxy router.
-            "workers": s.control.router.as_ref().map(|r| r.rig_naming()),
+            "workers": s.control.router.as_ref().map(|r| {
+                let mut n = r.rig_naming();
+                n["secret_source"] = json!(s.controls.rig_secret().map(|(_, src)| src));
+                n
+            }),
             "metrics": {
                 "connections_accepted": m.connections_accepted,
                 "shares_submitted": m.shares_submitted,

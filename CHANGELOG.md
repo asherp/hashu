@@ -7,6 +7,11 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #284 Redemptions whose pool leads back to the mine
+  - Rigs are Hashu's only with `pw=<rig secret>`, set in the operator app or `HASHU_OPERATOR_SECRET_SHA256`; names alone no longer count
+  - A rig named as one of the mine's own redemption workers is never borrowed (no loops, no double counting)
+  - Seamless switch to a pool that is another Hashu mine no longer stalls; a pool's `client.reconnect` is no longer passed to rigs
+
 ## 2026.1221.1
 
 - #280 hashu.io: "Hashrate in your hands", wallet up front
