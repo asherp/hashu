@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #287 Find a wallet's redemptions from its seed
+  - `POST /v1/hashu/redemptions/restore` takes spent voucher secrets
+  - Needs every input of a melt; works for past redemptions
+
 ## 2026.1224.1
 
 - #285 Redeem only to listed pools (`HASHU_REDEEM_POOLS`)

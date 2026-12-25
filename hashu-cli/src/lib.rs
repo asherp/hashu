@@ -34,6 +34,7 @@ pub mod paid;
 pub mod planner;
 pub mod proxy;
 pub mod redeem_request;
+pub mod redemption_restore;
 pub mod refusals;
 pub mod reliability;
 pub mod reserve;

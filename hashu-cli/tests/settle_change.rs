@@ -1711,3 +1711,107 @@ async fn a_stopped_redemptions_quote_answer_carries_its_change() {
     let sum: u64 = change.iter().map(|c| c["amount"].as_u64().unwrap()).sum();
     assert_eq!(sum, 9, "{body}");
 }
+
+/// Serve `/v1/hashu/redemptions/restore` against the harness mint.
+async fn serve_restore(h: &Harness) -> String {
+    let state = Arc::new(hashu_cli::redemption_restore::RedemptionRestore::new(
+        h.mint.clone(),
+        h.ledger.clone(),
+        None,
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = hashu_cli::redemption_restore::router(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("{url}/v1/hashu/redemptions/restore")
+}
+
+/// A wallet that lost its database finds its redemptions again from the
+/// secrets it can rebuild from its seed: every input of the melt, or
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn redemptions_are_found_from_the_secrets_spent_on_them() {
+    let h = harness(10).await;
+    let secrets: Vec<String> = h
+        .wallet
+        .get_unspent_proofs()
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p.secret.to_string())
+        .collect();
+    assert!(secrets.len() > 1, "need several inputs: {secrets:?}");
+    let (quote_id, rid) = redeem_all(&h, 10).await;
+    let url = serve_restore(&h).await;
+
+    let v = post_json(&url, serde_json::json!({ "secrets": secrets })).await;
+    let found = v["redemptions"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{v}");
+    let r = &found[0];
+    assert_eq!(r["redemption"], rid.to_string());
+    assert_eq!(r["quote"], quote_id);
+    assert_eq!(r["state"], "PENDING");
+    assert_eq!(
+        r["amount"].as_u64().unwrap() + r["fee_reserve"].as_u64().unwrap(),
+        10
+    );
+    assert!(r["request"].as_str().unwrap().contains("bob.rig1"));
+    assert!(r["spent_tih"].is_null());
+
+    // Part of the inputs (someone who held one of the vouchers) finds nothing.
+    let v = post_json(&url, serde_json::json!({ "secrets": &secrets[1..] })).await;
+    assert_eq!(v["redemptions"], serde_json::json!([]));
+    // Their public Ys are not secrets: nothing either.
+    let ys: Vec<String> = secrets
+        .iter()
+        .map(|s| cdk::dhke::hash_to_curve(s.as_bytes()).unwrap().to_hex())
+        .collect();
+    let v = post_json(&url, serde_json::json!({ "secrets": ys })).await;
+    assert_eq!(v["redemptions"], serde_json::json!([]));
+
+    // Once it ends, the answer says what it charged.
+    let half_share = (HASHES_PER_TIH * 7 / 2) as f64 / (1u64 << 32) as f64;
+    h.ledger.credit_share(&rid, half_share).unwrap();
+    h.ledger.settle(&rid).unwrap();
+    assert_eq!(paid_state(&h, &quote_id).await, MeltQuoteState::Paid);
+    let v = post_json(&url, serde_json::json!({ "secrets": secrets })).await;
+    assert_eq!(v["redemptions"][0]["state"], "PAID");
+    assert_eq!(v["redemptions"][0]["spent_tih"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redemption_restore_refuses_bad_requests() {
+    let h = harness(2).await;
+    let url = serve_restore(&h).await;
+    let c = reqwest::Client::new();
+    let r = c
+        .post(&url)
+        .body("nope")
+        .header("content-type", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let long = "x".repeat(2000);
+    let r = c
+        .post(&url)
+        .json(&serde_json::json!({ "secrets": [long] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let many = vec!["a"; hashu_cli::redemption_restore::MAX_SECRETS + 1];
+    let r = c
+        .post(&url)
+        .json(&serde_json::json!({ "secrets": many }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    let r = c
+        .request(reqwest::Method::OPTIONS, &url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+}
