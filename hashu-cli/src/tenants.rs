@@ -525,7 +525,14 @@ impl Tenants {
             .merge(supplier_router(SupplierCtx {
                 name: name.to_string(),
                 tenants: self.me.clone(),
-            }));
+            }))
+            .merge(crate::redemption_restore::router(Arc::new(
+                crate::redemption_restore::RedemptionRestore::new(
+                    mint.clone(),
+                    self.cfg.ledger.clone(),
+                    Some(name.to_string()),
+                ),
+            )));
         if let Some(rel) = &self.cfg.reliability {
             rel.set_keysets(name, crate::mint::tih_keyset_ids(&mint));
             match mint.mint_info().await {
