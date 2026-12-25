@@ -1929,6 +1929,9 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             crate::melt_change::fill,
         ))
         .merge(checkout::router(checkout.clone()))
+        .merge(crate::redemption_restore::router(Arc::new(
+            crate::redemption_restore::RedemptionRestore::new(mint.clone(), ledger.clone(), None),
+        )))
         .merge(crate::terms::router(controls.terms.clone()))
         .merge(crate::reliability::router(reliability.clone(), ""))
         .merge(tip_routes.unwrap_or_default())
