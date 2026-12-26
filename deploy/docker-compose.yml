@@ -384,6 +384,9 @@ services:
       # hashu.me wallet host (optional, needs an A record here, e.g.
       # app.example.com). Unset: the wallet isn't served.
       HASHU_APP_DOMAIN: ${HASHU_APP_DOMAIN:-}
+      # Dev copy of the wallet (optional, e.g. dev.example.com; A record
+      # here), built from hashu.me's dev branch. Unset: not served.
+      HASHU_DEV_APP_DOMAIN: ${HASHU_DEV_APP_DOMAIN:-}
       # Hashu Operator app host (optional, e.g. operator.example.com; A
       # record here). Unset: the operator app isn't served.
       HASHU_OPERATOR_APP_DOMAIN: ${HASHU_OPERATOR_APP_DOMAIN:-}

@@ -188,6 +188,7 @@ again at startup, so running them without compose fails the same way.
 | `COMPOSE_PROFILES=tor` | no | Also serve the mine as a Tor onion service, see [Tor](#tor-onion-address). Combine profiles with commas: `COMPOSE_PROFILES=tor,mdk`. |
 | `COMPOSE_PROFILES=mdk` + `HASHU_MDK_DOMAIN`, `MDK_DEMO_USER`, `MDK_DEMO_PASSWORD` | no | The mock MDK dashboard demo. Off by default; when on, all three are required. |
 | `HASHU_APP_DOMAIN` | no | Serves the [hashu.me wallet](https://github.com/asherp/hashu.me) (built into the caddy image) on this host, e.g. `app.hashu.io`. Needs an A record pointing here. The mint's landing and checkout pages then link to it ("Open wallet", "Open in wallet" for tokens). Unset: no wallet. |
+| `HASHU_DEV_APP_DOMAIN` | no | Serves a second copy of the wallet, built from hashu.me's `dev` branch, on this host, e.g. `dev.hashu.io`, so wallet changes can be tried before a release. Needs an A record pointing here. It talks to the same mines as the released wallet (real vouchers and sats) and keeps its own browser storage, so give it its own seed. Rebuilt on every hashu.me `dev` merge. Unset: not served. |
 | `HASHU_SELLER_NAME` | no | Legal name of the seller of this mint's vouchers, e.g. `Example Mining, LLC`, named on the checkout page. Unset: no seller line. |
 | `HASHU_TERMS_URL` | no | The seller's terms of sale. With `HASHU_SELLER_NAME`, the checkout links them and buyers and redeemers must tick a box accepting them. Separate from the wallet's terms. |
 | `HASHU_TERMS_FILE` | no | The seller's terms as Markdown, served at `/terms/` and linked from the checkout instead of `HASHU_TERMS_URL`. `deploy/terms/` is mounted at `/etc/hashu/terms`; Hashu's own terms are `/etc/hashu/terms/service-terms.md`. Startup fails if the file is missing. |
@@ -718,6 +719,10 @@ docker compose pull caddy && docker compose up -d --no-deps caddy
 ```
 
 HTTPS drops for the second or two caddy takes to restart; Stratum doesn't.
+
+A merge to hashu.me `dev` starts the same run. The image then also carries
+the wallet built from `dev`, served at `HASHU_DEV_APP_DOMAIN` when that is
+set (e.g. `dev.hashu.io`), while `HASHU_APP_DOMAIN` keeps serving `main`.
 
 Caveats for the demo:
 
