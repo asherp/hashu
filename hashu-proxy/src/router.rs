@@ -40,8 +40,9 @@
 //!   with two exceptions ([`rescue`]): a first-half order with no rig
 //!   takes the biggest rig from an order past half at once, even its only
 //!   rig; and an order with no rig for [`STARVE_AFTER`] takes one from an
-//!   order in the same half that has two or more. One rig per order per
-//!   pass.
+//!   order in the same half that has two or more. A first-half order
+//!   keeps its fastest rig and gives up a smaller one. One rig per order
+//!   per pass.
 //! - **Fallback pools.** A redemption lists its pool and up to
 //!   [`hashu_core::redemption::MAX_FALLBACK_POOLS`] fallbacks. A pool that
 //!   can't be dialed, refuses the authorize, drops the session
@@ -1689,7 +1690,7 @@ impl Router {
                         if let Some(r) = mine.iter().find(|r| r.id == *id) {
                             // An order starved of rigs takes this one if
                             // its own order keeps another.
-                            if let Some(to) = rescue(&mine, &inner, r, now, &rescued) {
+                            if let Some(to) = rescue(&mine, &inner, conn, r, now, &rescued) {
                                 if let Some(sid) = to.redemption_id() {
                                     rescued.insert(sid);
                                 }
@@ -1906,12 +1907,14 @@ impl Inner {
 /// anywhere: the oldest first-half order with no rig when `current` is
 /// past half (taking even its only rig), else the oldest order in the same
 /// half that has had no rig for [`STARVE_AFTER`] when `current` keeps
-/// another rig. Without this a rig never left an open order, so a new or
-/// starved order waited for the others to finish. `skip` lists orders
-/// already sent a rig this pass.
+/// another rig. A first-half `current` keeps its fastest rig: `conn` is
+/// given up only if it isn't that one. Without this a rig never left an
+/// open order, so a new or starved order waited for the others to finish.
+/// `skip` lists orders already sent a rig this pass.
 fn rescue(
     active: &[Redemption],
     inner: &Inner,
+    conn: ConnectionId,
     current: &Redemption,
     now: Instant,
     skip: &std::collections::HashSet<RedemptionId>,
@@ -1938,6 +1941,9 @@ fn rescue(
     if heading_to(current.id) < 2 {
         return None;
     }
+    if in_first_half(current) && fastest_on(inner, current.id, now) == Some(conn) {
+        return None;
+    }
     active
         .iter()
         .filter(empty)
@@ -1951,15 +1957,34 @@ fn rescue(
         .find_map(|r| redemption_route(r, inner, now))
 }
 
+/// The fastest rig heading to order `id`: highest measured rate, rigs
+/// without one after those with one, then the oldest connection (the
+/// order [`Router::reconcile_at`] places rigs in).
+fn fastest_on(inner: &Inner, id: RedemptionId, now: Instant) -> Option<ConnectionId> {
+    inner
+        .conns
+        .iter()
+        .filter(|(_, b)| b.effective().redemption_id() == Some(id))
+        .map(|(c, b)| (*c, b.rate.rate(now)))
+        .min_by(|a, b| match (a.1, b.1) {
+            (Some(x), Some(y)) => y.total_cmp(&x).then(a.0.cmp(&b.0)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.0.cmp(&b.0),
+        })
+        .map(|(c, _)| c)
+}
+
 /// When a mint's open orders should start getting hashrate: an estimate
 /// from the rigs' measured rates and the dedicated-assignment rules (see
 /// the module docs): a rig stays on its order until it is filled, except
 /// that a first-half order with no rig takes a rig as soon as that rig's
 /// order is past half (even its only rig), and an order waiting
 /// [`STARVE_AFTER`] takes a spare rig from an order in the same half that
-/// has two or more. Waiting first-half orders go before waiting orders
-/// past half, oldest first within each. It ignores the slowdown of an
-/// order that gives up a rig.
+/// has two or more (a first-half order keeps its fastest rig). Waiting
+/// first-half orders go before waiting orders past half, oldest first
+/// within each. It ignores the slowdown of an order that gives up a rig,
+/// and counts its fastest rig as the one it keeps.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RigQueue {
     /// Rigs that fill this mint's orders.
@@ -2029,11 +2054,13 @@ fn estimate_starts(
         |remaining: f64, target: f64, rate: f64| ((remaining - target / 2.0) / rate).max(0.0);
     let mut slots: Vec<Slot> = Vec::new();
     for o in orders {
-        let on: Vec<f64> = rigs
+        // Fastest first: the order keeps that one.
+        let mut on: Vec<f64> = rigs
             .iter()
             .filter(|r| r.0 == Some(o.id))
             .filter_map(|r| rate_of(r.1))
             .collect();
+        on.sort_by(|a, b| b.total_cmp(a));
         let count = rigs.iter().filter(|r| r.0 == Some(o.id)).count();
         out.orders.insert(
             o.id,
@@ -3284,11 +3311,78 @@ mod tests {
         open_thh(&ledger, 2, 1000);
         // Not starving yet: both stay.
         assert_eq!(router.reconcile_at(t0), 0);
-        // Starved: one rig (the bigger, placed first) moves over, only one.
+        // Starved: one rig moves over, only one. Order 1 is in its first
+        // half, so it keeps the bigger rig and gives up the smaller.
         assert_eq!(router.reconcile_at(t0 + STARVE_AFTER), 1);
-        assert_eq!(switch_target(&a).redemption_id(), Some(rid(2)));
+        assert_eq!(switch_target(&b).redemption_id(), Some(rid(2)));
+        assert_eq!(router.lock().conns[&a.conn].pending, None);
         // Served again: nothing more moves.
         assert_eq!(router.reconcile_at(t0 + STARVE_AFTER * 2), 0);
+    }
+
+    #[test]
+    fn a_first_half_order_keeps_its_fastest_rig_whatever_the_connection_order() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 1000);
+        // The smaller rig connected first.
+        let a = router.assign(ConnectionId::next());
+        let b = router.assign(ConnectionId::next());
+        let c = router.assign(ConnectionId::next());
+        warm(&router, a.conn, 1.0, t0);
+        warm(&router, b.conn, 7.0, t0);
+        warm(&router, c.conn, 3.0, t0);
+        open_thh(&ledger, 2, 1000);
+        assert_eq!(router.reconcile_at(t0), 0);
+        assert_eq!(router.reconcile_at(t0 + STARVE_AFTER), 1);
+        // The next fastest goes; the fastest stays.
+        assert_eq!(switch_target(&c).redemption_id(), Some(rid(2)));
+        let inner = router.lock();
+        assert_eq!(inner.conns[&a.conn].pending, None);
+        assert_eq!(inner.conns[&b.conn].pending, None);
+        assert_eq!(fastest_on(&inner, rid(1), t0 + STARVE_AFTER), Some(b.conn));
+    }
+
+    #[test]
+    fn unrated_rigs_count_as_slower_than_rated_ones() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 1000);
+        router.assign(ConnectionId::next());
+        router.assign(ConnectionId::next());
+        let c = router.assign(ConnectionId::next());
+        warm(&router, c.conn, 2.0, t0);
+        let inner = router.lock();
+        assert_eq!(fastest_on(&inner, rid(1), t0), Some(c.conn));
+        drop(inner);
+        // None rated: the oldest connection.
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        open_thh(&ledger, 1, 1000);
+        let d = router.assign(ConnectionId::next());
+        let _e = router.assign(ConnectionId::next());
+        assert_eq!(fastest_on(&router.lock(), rid(1), t0), Some(d.conn));
+    }
+
+    #[test]
+    fn an_order_past_half_gives_up_its_fastest_rig_to_a_starving_one() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 1000);
+        let a = router.assign(ConnectionId::next());
+        let b = router.assign(ConnectionId::next());
+        warm(&router, a.conn, 8.0, t0);
+        warm(&router, b.conn, 6.0, t0);
+        open_thh(&ledger, 2, 1000);
+        fill(&ledger, 1, 0.8);
+        fill(&ledger, 2, 0.6);
+        assert_eq!(router.reconcile_at(t0), 0);
+        // Both past half: the old rule, the bigger rig (placed first) moves.
+        assert_eq!(router.reconcile_at(t0 + STARVE_AFTER), 1);
+        assert_eq!(switch_target(&a).redemption_id(), Some(rid(2)));
     }
 
     #[test]
