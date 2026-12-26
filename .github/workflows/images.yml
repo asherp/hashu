@@ -3,7 +3,8 @@
 #
 #   ghcr.io/asherp/hashu           mint + payment rails + Stratum proxy
 #   ghcr.io/asherp/hashu-caddy     Caddy with the slides, splash site, redeem guides and the
-#                                  hashu.me wallet (asherp/hashu.me main) baked in
+#                                  hashu.me wallet (asherp/hashu.me main, plus its dev
+#                                  branch for HASHU_DEV_APP_DOMAIN) baked in
 #   ghcr.io/asherp/hashu-mdk       MDK dashboard demo
 #   ghcr.io/asherp/hashu-phoenixd  phoenixd with the seed-import entrypoint
 #   ghcr.io/asherp/hashu-relay     Stratum relay that keeps miners connected
@@ -13,7 +14,7 @@
 # Pushes to main publish :latest and :sha-<short>. Pull requests only build
 # (nothing is pushed), as a check that the images still build.
 #
-# A merge to asherp/hashu.me main starts this workflow with wallet_only
+# A merge to asherp/hashu.me main or dev starts this workflow with wallet_only
 # (hashu.me's .github/workflows/deploy-app.yml, which needs a token secret
 # there). A wallet_only run builds and publishes just hashu-caddy (the
 # wallet and the operator app are baked into it). The server's next
@@ -121,12 +122,17 @@ jobs:
       - uses: docker/setup-buildx-action@v3
         if: env.SKIP_IMAGE != 'true'
 
-      # The wallet's current commit, so the caddy image's wallet layer is
-      # rebuilt exactly when asherp/hashu.me main moves.
+      # The wallet's current main and dev commits, so the caddy image's
+      # wallet layers are rebuilt exactly when asherp/hashu.me main or dev
+      # moves.
       - name: Resolve hashu.me commit
         id: app
         if: env.SKIP_IMAGE != 'true'
-        run: echo "ref=$(git ls-remote https://github.com/asherp/hashu.me.git refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "ref=$(git ls-remote https://github.com/asherp/hashu.me.git refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
+          # Its dev branch, for the dev copy at HASHU_DEV_APP_DOMAIN
+          # (empty if there is no dev branch: then none is built).
+          echo "dev_ref=$(git ls-remote https://github.com/asherp/hashu.me.git refs/heads/dev | cut -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
         if: env.SKIP_IMAGE != 'true' && github.event_name != 'pull_request'
@@ -198,4 +204,5 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           build-args: |
             HASHU_APP_REF=${{ steps.app.outputs.ref || 'main' }}
+            HASHU_DEV_APP_REF=${{ steps.app.outputs.dev_ref }}
             HASHU_GIT_COMMIT=${{ github.sha }}

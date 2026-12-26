@@ -198,6 +198,11 @@ import /etc/caddy/generated/mdk-site.caddy
 # checkout router) answer it cross-origin.
 import /etc/caddy/generated/app-site.caddy
 
+# Dev copy of the wallet (optional, HASHU_DEV_APP_DOMAIN): hashu.me built
+# from HASHU_DEV_APP_REF (the images workflow passes hashu.me's dev
+# branch), so changes can be tried before a release.
+import /etc/caddy/generated/dev-app-site.caddy
+
 # Hashu Operator app (optional, HASHU_OPERATOR_APP_DOMAIN): hashu.me built
 # as its second app. It signs into this mint's /operator/ API (and supplier
 # mints' /api/) cross-origin with bearer tokens / dashboard keys.

@@ -42,50 +42,42 @@ else
   echo "# MDK demo off (HASHU_MDK_DOMAIN unset)" > "$GEN/mdk-site.caddy"
 fi
 
-if [ -n "${HASHU_APP_DOMAIN:-}" ]; then
-  case "$HASHU_APP_DOMAIN" in
-    *://*|*/*) fail "HASHU_APP_DOMAIN must be a bare host name like app.example.com (got $HASHU_APP_DOMAIN)" ;;
+# A PWA built into this image (the wallet, its dev copy, the operator app)
+# on its own host: pwa_site VAR ROOT FILE LABEL. A single-page app: unknown
+# paths get index.html. The service worker and manifest must not be
+# cached, or installed apps never see an update. Each app has its own
+# origin, so its browser storage stays apart from the others (the operator
+# app's sign-ins never sit next to the wallet's vouchers).
+pwa_site() {
+  var=$1 root=$2 file=$3 label=$4
+  eval "domain=\${$var:-}"
+  if [ -z "$domain" ]; then
+    echo "# $label off ($var unset)" > "$GEN/$file"
+    return
+  fi
+  case "$domain" in
+    *://*|*/*) fail "$var must be a bare host name like app.example.com (got $domain)" ;;
   esac
-  # hashu.me wallet PWA, built into this image at /srv/app. A single-page
-  # app: unknown paths get index.html. The service worker and manifest
-  # must not be cached, or installed wallets never see an update.
-  cat > "$GEN/app-site.caddy" <<SITE
-{\$HASHU_APP_DOMAIN} {
+  cat > "$GEN/$file" <<SITE
+{\$$var} {
 	import security_headers
 	encode gzip
-	root * /srv/app
+	root * $root
 	@fresh path /sw.js /manifest.json /index.html /
 	header @fresh Cache-Control "no-cache"
 	try_files {path} /index.html
 	file_server
 }
 SITE
-else
-  echo "# hashu.me wallet off (HASHU_APP_DOMAIN unset)" > "$GEN/app-site.caddy"
-fi
-
-if [ -n "${HASHU_OPERATOR_APP_DOMAIN:-}" ]; then
-  case "$HASHU_OPERATOR_APP_DOMAIN" in
-    *://*|*/*) fail "HASHU_OPERATOR_APP_DOMAIN must be a bare host name like operator.example.com (got $HASHU_OPERATOR_APP_DOMAIN)" ;;
-  esac
-  # Hashu Operator PWA (hashu.me built with HASHU_APP=operator), at
-  # /srv/operator. Its own origin keeps operator sign-ins apart from the
-  # wallet's vouchers; it calls each mint's /operator/api with a bearer
-  # token. Cached like the wallet.
-  cat > "$GEN/operator-app-site.caddy" <<SITE
-{\$HASHU_OPERATOR_APP_DOMAIN} {
-	import security_headers
-	encode gzip
-	root * /srv/operator
-	@fresh path /sw.js /manifest.json /index.html /
-	header @fresh Cache-Control "no-cache"
-	try_files {path} /index.html
-	file_server
 }
-SITE
-else
-  echo "# Hashu Operator app off (HASHU_OPERATOR_APP_DOMAIN unset)" > "$GEN/operator-app-site.caddy"
-fi
+# hashu.me wallet, built at /srv/app.
+pwa_site HASHU_APP_DOMAIN /srv/app app-site.caddy "hashu.me wallet"
+# The wallet built from HASHU_DEV_APP_REF (e.g. hashu.me dev), at
+# /srv/app-dev. It talks to the same mines as the released wallet.
+pwa_site HASHU_DEV_APP_DOMAIN /srv/app-dev dev-app-site.caddy "dev wallet"
+# Hashu Operator PWA (hashu.me built with HASHU_APP=operator), at
+# /srv/operator. It calls each mint's /operator/api with a bearer token.
+pwa_site HASHU_OPERATOR_APP_DOMAIN /srv/operator operator-app-site.caddy "Hashu Operator app"
 
 if [ -n "${HASHU_SUPPLIER_DOMAIN:-}" ]; then
   case "$HASHU_SUPPLIER_DOMAIN" in

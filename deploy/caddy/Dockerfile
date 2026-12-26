@@ -44,6 +44,22 @@ RUN if grep -q HASHU_APP quasar.config.js; then \
       HASHU_APP=operator npx quasar build -m pwa; \
     else mkdir -p dist/operator; fi
 
+# Optional second copy of the wallet from another ref (e.g. hashu.me's dev
+# branch), served at $HASHU_DEV_APP_DOMAIN so changes can be tried before a
+# release. Same repo as above; its own host keeps its own browser storage.
+# Unset HASHU_DEV_APP_REF builds nothing and that host answers 404.
+FROM node:22-bookworm AS wallet-dev
+ARG HASHU_APP_REPO=https://github.com/asherp/hashu.me.git
+ARG HASHU_DEV_APP_REF=
+WORKDIR /wallet
+RUN if [ -z "$HASHU_DEV_APP_REF" ]; then mkdir -p dist/pwa; exit 0; fi \
+ && git init -q . \
+ && git remote add origin "$HASHU_APP_REPO" \
+ && git fetch -q --depth 100 origin "$HASHU_DEV_APP_REF" \
+ && git checkout -q FETCH_HEAD \
+ && npm ci --no-audit --no-fund \
+ && npx quasar build -m pwa
+
 FROM caddy:2
 # The routes ship with the image, so the Caddyfile always matches the site,
 # slides and guides built here: `docker compose pull && up -d` alone picks
@@ -57,6 +73,7 @@ ENTRYPOINT ["hashu-caddy-entrypoint"]
 CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
 COPY --from=wallet /wallet/dist/pwa /srv/app
 COPY --from=wallet /wallet/dist/operator /srv/operator
+COPY --from=wallet-dev /wallet/dist/pwa /srv/app-dev
 COPY --from=slides /out /srv/slides
 # Project splash page (site/), served at / on HASHU_EXTRA_DOMAINS only (see Caddyfile).
 COPY site/ /srv/site/
