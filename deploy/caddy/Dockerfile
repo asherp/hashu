@@ -47,6 +47,8 @@ RUN if grep -q HASHU_APP quasar.config.js; then \
 # Optional second copy of the wallet from another ref (e.g. hashu.me's dev
 # branch), served at $HASHU_DEV_APP_DOMAIN so changes can be tried before a
 # release. Same repo as above; its own host keeps its own browser storage.
+# HASHU_CHANNEL=dev gives it its own icons and the name "Dev" (hashu.me
+# quasar.config.js), so it isn't mistaken for the released wallet.
 # Unset HASHU_DEV_APP_REF builds nothing and that host answers 404.
 FROM node:22-bookworm AS wallet-dev
 ARG HASHU_APP_REPO=https://github.com/asherp/hashu.me.git
@@ -58,7 +60,7 @@ RUN if [ -z "$HASHU_DEV_APP_REF" ]; then mkdir -p dist/pwa; exit 0; fi \
  && git fetch -q --depth 100 origin "$HASHU_DEV_APP_REF" \
  && git checkout -q FETCH_HEAD \
  && npm ci --no-audit --no-fund \
- && npx quasar build -m pwa
+ && HASHU_CHANNEL=dev npx quasar build -m pwa
 
 FROM caddy:2
 # The routes ship with the image, so the Caddyfile always matches the site,
