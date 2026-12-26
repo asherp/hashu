@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+## 2026.1226.3
+
 - #294 Earlier redemption keeps its fastest rig in its first half
   - A starving order gets a smaller rig from it
 
