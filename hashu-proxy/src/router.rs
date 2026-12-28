@@ -1870,6 +1870,13 @@ impl RedemptionBinding for Router {
     fn hashrate_of(&self, conn: ConnectionId) -> Option<f64> {
         Router::hashrate_of(self, conn)
     }
+
+    fn miner_of(&self, conn: ConnectionId) -> Option<String> {
+        self.lock()
+            .conns
+            .get(&conn)
+            .and_then(|b| b.supplier.clone())
+    }
 }
 
 impl Inner {
@@ -3668,6 +3675,22 @@ mod tests {
 
     fn rig(router: &Router, user: &str, pw: &str) -> Assignment {
         router.assign_with(ConnectionId::next(), Some(&serde_json::json!([user, pw])))
+    }
+
+    #[test]
+    fn a_rigs_miner_is_its_supplier_key() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = supplier_router(ledger.clone());
+        let alice = rig(
+            &router,
+            "alice.rig1",
+            "pw=a-secret,pool=public-pool.io:21496",
+        );
+        let other = rig(&router, "carol.rig2", "x");
+        let b: &dyn RedemptionBinding = &router;
+        assert_eq!(b.miner_of(alice.conn).as_deref(), Some("alice"));
+        assert_eq!(b.miner_of(other.conn).as_deref(), Some("carol"));
+        assert_eq!(b.miner_of(ConnectionId::next()), None);
     }
 
     #[test]

@@ -932,6 +932,24 @@ async fn rig_session_period_defaults_to_90_days_and_is_saved() {
     hashu_cli::telemetry::set_session_keep_days(90).unwrap();
 }
 
+/// Miner deliveries: hashes per miner and redemption, as decimal strings.
+#[tokio::test]
+async fn miner_deliveries_list_each_miners_work() {
+    let api = start(false, None).await;
+    let (code, v) = api.get("/api/miner-deliveries").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["miners"], json!([]));
+
+    let id = hashu_core::redemption::RedemptionId::from_bytes([7; 16]);
+    let d = &api.controls.miner_deliveries;
+    d.record("alice", id, u128::MAX - 1);
+    d.record("bob", id, 5);
+    let (_, v) = api.get("/api/miner-deliveries").await;
+    assert_eq!(v["miners"][0]["miner"], "alice");
+    assert_eq!(v["miners"][0]["hashes"], (u128::MAX - 1).to_string());
+    assert_eq!(v["miners"][1]["redemptions"][id.to_string()], "5");
+}
+
 /// Rig efficiency: stated per worker, checked, cleared with null, saved
 /// with the settings; with none stated the mine reports none.
 #[tokio::test]

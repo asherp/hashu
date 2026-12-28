@@ -23,10 +23,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hashu_core::redemption::{CreditOutcome, LedgerError, RedemptionId, RedemptionLedger};
+use hashu_core::redemption::{
+    hashes_for_difficulty, CreditOutcome, LedgerError, RedemptionId, RedemptionLedger,
+};
 use tokio::sync::broadcast;
 
 use crate::audit::{ShareAudit, ShareTiming};
+use crate::deliveries::MinerDeliveries;
 use crate::reliability::ReliabilityRecorder;
 use crate::ProxyMetrics;
 
@@ -73,6 +76,13 @@ pub trait RedemptionBinding: Send + Sync {
     fn hashrate_of(&self, _conn: ConnectionId) -> Option<f64> {
         None
     }
+
+    /// The miner behind `conn` (its supplier key), once known. Credited
+    /// shares count as that miner's delivered work (see
+    /// [`crate::deliveries`]).
+    fn miner_of(&self, _conn: ConnectionId) -> Option<String> {
+        None
+    }
 }
 
 /// The simplest binding: every connection serves the same redemption (or
@@ -116,6 +126,7 @@ pub struct ShareCrediter {
     ledger: Arc<RedemptionLedger>,
     audit: Arc<ShareAudit>,
     reliability: Option<Arc<ReliabilityRecorder>>,
+    deliveries: Option<Arc<MinerDeliveries>>,
     completions: broadcast::Sender<RedemptionId>,
     /// Held while a share is credited and journaled, so the journal (and
     /// the stream) sees shares in the order they were credited: seq,
@@ -148,6 +159,7 @@ impl ShareCrediter {
             ledger,
             audit,
             reliability: None,
+            deliveries: None,
             completions,
             order: Mutex::new(()),
         }
@@ -156,6 +168,12 @@ impl ShareCrediter {
     /// Also offer every credited share to the mint reliability record.
     pub fn with_reliability(mut self, recorder: Arc<ReliabilityRecorder>) -> Self {
         self.reliability = Some(recorder);
+        self
+    }
+
+    /// Also count every credited share as its miner's delivered work.
+    pub fn with_deliveries(mut self, deliveries: Arc<MinerDeliveries>) -> Self {
+        self.deliveries = Some(deliveries);
         self
     }
 
@@ -191,6 +209,19 @@ impl ShareCrediter {
         difficulty: f64,
         evidence: ShareEvidence,
     ) -> Result<CreditOutcome, LedgerError> {
+        self.credit_with_evidence_by(id, pool, None, difficulty, evidence)
+    }
+
+    /// Like [`Self::credit_with_evidence_on`], for a share mined by
+    /// `miner` (see [`Self::with_deliveries`]).
+    pub fn credit_with_evidence_by(
+        &self,
+        id: &RedemptionId,
+        pool: Option<usize>,
+        miner: Option<&str>,
+        difficulty: f64,
+        evidence: ShareEvidence,
+    ) -> Result<CreditOutcome, LedgerError> {
         let _order = self
             .order
             .lock()
@@ -198,6 +229,9 @@ impl ShareCrediter {
         let outcome = self.credit_on(id, pool, difficulty)?;
         let ignored = outcome.state.is_finished() && !outcome.newly_completed;
         if !ignored {
+            if let (Some(d), Some(m)) = (&self.deliveries, miner) {
+                d.record(m, *id, hashes_for_difficulty(difficulty));
+            }
             if let Some(r) = &self.reliability {
                 let mint = self
                     .ledger
@@ -320,10 +354,14 @@ impl CreditContext {
         let Some(id) = bound_to else {
             return;
         };
-        match self
-            .crediter
-            .credit_with_evidence_on(&id, pool, difficulty, evidence)
-        {
+        let miner = self.binding.miner_of(conn);
+        match self.crediter.credit_with_evidence_by(
+            &id,
+            pool,
+            miner.as_deref(),
+            difficulty,
+            evidence,
+        ) {
             Ok(outcome) => {
                 metrics.shares_credited.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
@@ -538,6 +576,52 @@ mod tests {
         for (n, f) in filled.iter().enumerate() {
             assert_eq!(*f, (n as u128 + 1) * HASHES_PER_DIFF_ONE);
         }
+    }
+
+    struct MinerBinding;
+
+    impl RedemptionBinding for MinerBinding {
+        fn current(&self, _conn: ConnectionId) -> Option<RedemptionId> {
+            None
+        }
+
+        fn miner_of(&self, conn: ConnectionId) -> Option<String> {
+            (conn.0 == 1).then(|| "alice".to_string())
+        }
+    }
+
+    #[test]
+    fn credited_shares_count_as_their_miners_delivered_work() {
+        let (ctx, _) = ctx_with(id(1), 1);
+        let deliveries = Arc::new(MinerDeliveries::new());
+        let ledger = ctx.crediter.ledger().clone();
+        let crediter = Arc::new(ShareCrediter::new(ledger).with_deliveries(deliveries.clone()));
+        let ctx = CreditContext::new(crediter, Arc::new(MinerBinding));
+        let m = ProxyMetrics::default();
+        // 1 TiH is 256 diff-1 shares: 255 leave it open.
+        ctx.credit_accepted(ConnectionId(1), Some(id(1)), Some(200.0), ev(), &m);
+        // A rig with no known miner counts for nobody.
+        ctx.credit_accepted(ConnectionId(2), Some(id(1)), Some(55.0), ev(), &m);
+        // Shares for the default pool are not deliveries.
+        ctx.credit_accepted(ConnectionId(1), None, Some(5.0), ev(), &m);
+        assert_eq!(
+            deliveries.delivered("alice", &id(1)),
+            200 * HASHES_PER_DIFF_ONE
+        );
+        // The share that completes it counts, overshoot included.
+        ctx.credit_accepted(ConnectionId(1), Some(id(1)), Some(10.0), ev(), &m);
+        assert_eq!(
+            deliveries.delivered("alice", &id(1)),
+            210 * HASHES_PER_DIFF_ONE
+        );
+        // Shares after completion count for nobody.
+        ctx.credit_accepted(ConnectionId(1), Some(id(1)), Some(10.0), ev(), &m);
+        assert_eq!(
+            deliveries.delivered("alice", &id(1)),
+            210 * HASHES_PER_DIFF_ONE
+        );
+        // The default binding knows no miners.
+        assert_eq!(StaticBinding::default().miner_of(ConnectionId(1)), None);
     }
 
     #[test]

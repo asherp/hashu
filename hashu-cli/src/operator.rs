@@ -87,6 +87,10 @@
 //!   [`hashu_proxy::efficiency`]); a rig with none has no efficiency and
 //!   the mine assumes nothing for it. Saved with the settings below.
 //!
+//! - `GET /api/miner-deliveries`: hashes each miner (supplier key)
+//!   delivered to redemptions, in total and per redemption (see
+//!   [`hashu_proxy::deliveries`]). Kept across restarts.
+//!
 //! - `GET /api/expired-pool`: the designated pool for expired epochs (see
 //!   [`crate::expired`]): whether it is on, the pool, where the setting
 //!   comes from (`settings` or `env`), the epochs sealed so far and the
@@ -156,6 +160,7 @@ use hashu_mint::heat;
 use hashu_mint::payment::tih_unit;
 use hashu_mint::pricing::{PricingError, TihPricer};
 use hashu_proxy::control::{route as control_route, ControlState};
+use hashu_proxy::deliveries::MinerDeliveries;
 use hashu_proxy::efficiency::RigEfficiency;
 use hashu_proxy::meter::HashrateMeter;
 use serde_json::{json, Value};
@@ -251,6 +256,9 @@ pub struct MintControls {
     /// [`hashu_proxy::efficiency`]): what the mine reports as its
     /// efficiency. A rig not listed has none, and nothing is assumed.
     pub rig_efficiency: Arc<RigEfficiency>,
+    /// Hashes each miner delivered to each redemption (see
+    /// [`hashu_proxy::deliveries`]): what a shared mine pays miners by.
+    pub miner_deliveries: Arc<MinerDeliveries>,
     /// The designated pool for expired epochs as the operator set it (see
     /// [`crate::expired`]). Unset: the environment's, if any.
     expired_pool: Mutex<Option<ExpiredPoolSetting>>,
@@ -448,6 +456,7 @@ impl MintControls {
             ehash_mints_off: Mutex::new(Vec::new()),
             sat_melt_at_sats: Mutex::new(None),
             rig_efficiency: Arc::new(RigEfficiency::new()),
+            miner_deliveries: Arc::new(MinerDeliveries::new()),
             expired_pool: Mutex::new(None),
             expired_pool_env: Mutex::new(None),
             default_pool: Mutex::new(None),
@@ -1211,6 +1220,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
             "/api/rig-efficiency",
             get(rig_efficiency).post(set_rig_efficiency),
         )
+        .route("/api/miner-deliveries", get(miner_deliveries))
         .route(
             "/api/expired-pool",
             get(expired_pool).post(set_expired_pool),
@@ -1431,6 +1441,30 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
         "j_per_th_min": hashu_proxy::efficiency::J_PER_TH_RANGE.start(),
         "j_per_th_max": hashu_proxy::efficiency::J_PER_TH_RANGE.end(),
     })
+}
+
+/// `GET /api/miner-deliveries`: hashes each miner delivered, in total
+/// and per redemption, most first. Hash counts are decimal strings.
+async fn miner_deliveries(State(s): State<Arc<OperatorState>>) -> Response {
+    let miners: Vec<Value> = s
+        .controls
+        .miner_deliveries
+        .totals()
+        .into_iter()
+        .map(|t| {
+            let per: serde_json::Map<String, Value> = t
+                .redemptions
+                .into_iter()
+                .map(|(id, h)| (id, Value::String(h.to_string())))
+                .collect();
+            json!({
+                "miner": t.miner,
+                "hashes": t.hashes.to_string(),
+                "redemptions": per,
+            })
+        })
+        .collect();
+    Json(json!({ "miners": miners })).into_response()
 }
 
 /// `POST /api/rig-efficiency` `{ "set": { "<worker>": J/TH | null } }`:
