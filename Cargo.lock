@@ -1982,6 +1982,7 @@ dependencies = [
  "nostr-sdk",
  "rand 0.8.6",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha1",

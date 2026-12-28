@@ -18,6 +18,7 @@ pub mod lnaddress;
 pub mod manifest;
 pub mod melt;
 pub mod nicehash;
+pub mod offers;
 pub mod onchain;
 pub mod oracle;
 pub mod payment;

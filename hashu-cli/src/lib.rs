@@ -41,6 +41,7 @@ pub mod reserve;
 pub mod sat_buy;
 pub mod sat_mints;
 pub mod share_stream;
+pub mod shared_mine;
 pub mod stratum_addr;
 pub mod supplier;
 pub mod supply;

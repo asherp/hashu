@@ -91,6 +91,10 @@
 //!   delivered to redemptions, in total and per redemption (see
 //!   [`hashu_proxy::deliveries`]). Kept across restarts.
 //!
+//! - `GET /api/offers`: shared mine miners' offers, cheapest first, each
+//!   with the miner's average hashrate and what it can sell now (see
+//!   [`crate::shared_mine`]).
+//!
 //! - `GET /api/expired-pool`: the designated pool for expired epochs (see
 //!   [`crate::expired`]): whether it is on, the pool, where the setting
 //!   comes from (`settings` or `env`), the epochs sealed so far and the
@@ -284,6 +288,9 @@ pub struct MintControls {
     /// Hashes each miner delivered to each redemption (see
     /// [`hashu_proxy::deliveries`]): what a shared mine pays miners by.
     pub miner_deliveries: Arc<MinerDeliveries>,
+    /// Shared mine miners' offers (see [`crate::shared_mine`]), once the
+    /// mine has opened its database.
+    pub offers: std::sync::OnceLock<Arc<hashu_mint::offers::OfferBook>>,
     /// The designated pool for expired epochs as the operator set it (see
     /// [`crate::expired`]). Unset: the environment's, if any.
     expired_pool: Mutex<Option<ExpiredPoolSetting>>,
@@ -482,6 +489,7 @@ impl MintControls {
             sat_melt_at_sats: Mutex::new(None),
             rig_efficiency: Arc::new(RigEfficiency::new()),
             miner_deliveries: Arc::new(MinerDeliveries::new()),
+            offers: std::sync::OnceLock::new(),
             expired_pool: Mutex::new(None),
             expired_pool_env: Mutex::new(None),
             default_pool: Mutex::new(None),
@@ -1246,6 +1254,12 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
             get(rig_efficiency).post(set_rig_efficiency),
         )
         .route("/api/miner-deliveries", get(miner_deliveries))
+        .route(
+            "/api/offers",
+            get(|State(s): State<Arc<OperatorState>>| async move {
+                Json(crate::shared_mine::operator_json(&s.controls))
+            }),
+        )
         .route(
             "/api/expired-pool",
             get(expired_pool).post(set_expired_pool),

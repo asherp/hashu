@@ -950,6 +950,127 @@ async fn miner_deliveries_list_each_miners_work() {
     assert_eq!(v["miners"][1]["redemptions"][id.to_string()], "5");
 }
 
+/// Shared mine offers: a shared miner sets and withdraws its offer with
+/// its key; the operator sees every offer with its cap.
+#[tokio::test]
+async fn shared_mine_miners_set_offers_capped_by_hashrate() {
+    let api = start(false, None).await;
+    // No shared mine database yet.
+    let (_, v) = api.get("/api/offers").await;
+    assert_eq!(v["on"], false);
+    let checkout_url = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let app = hashu_cli::checkout::router(api.checkout.clone());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        url
+    };
+    let offer = |miner: &str, key: Option<&str>, body: Option<Value>| {
+        let url = format!("{checkout_url}/v1/hashu/offers/{miner}");
+        let mut r = match &body {
+            Some(b) => api
+                .http
+                .post(url)
+                .header("content-type", "application/json")
+                .body(b.to_string()),
+            None => api.http.get(url),
+        };
+        if let Some(k) = key {
+            r = r.header(hashu_cli::shared_mine::KEY_HEADER, k);
+        }
+        answer(r)
+    };
+    let (code, _) = offer("alice", Some("a-key"), None).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+
+    let book = Arc::new(hashu_mint::offers::OfferBook::in_memory().unwrap());
+    let _ = api.controls.offers.set(book.clone());
+    let (code, _) = offer("alice", Some("a-key"), None).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "no proxy yet");
+
+    let registry = hashu_proxy::suppliers::SupplierRegistry::from_secrets([
+        ("alice", "a-key"),
+        ("bob", "b-key"),
+    ])
+    .with_shared(["alice"]);
+    let proxy = Arc::new(
+        hashu_proxy::router::Router::new("pool:3333", api.ledger.clone())
+            .with_suppliers(Arc::new(registry)),
+    );
+    let _ = api.checkout.router.set(proxy);
+
+    // Wrong key, or a supplier outside the shared mine: refused.
+    for (m, k) in [
+        ("alice", Some("nope")),
+        ("alice", None),
+        ("bob", Some("b-key")),
+    ] {
+        let (code, _) = offer(m, k, None).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED, "{m}");
+    }
+    // Nothing offered and no rigs: folding in hashrate records nobody.
+    hashu_cli::shared_mine::observe_once(&api.checkout);
+    assert_eq!(book.average_ths("alice").unwrap(), 0.0);
+    let (code, v) = offer("alice", Some("a-key"), None).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["offer"].is_null());
+    assert_eq!(
+        v["horizon_hours"],
+        hashu_cli::shared_mine::DEFAULT_HORIZON_HOURS
+    );
+
+    for body in [
+        json!({ "ask_sats_per_eih": 0 }),
+        json!({ "ask_sats_per_eih": "cheap" }),
+        json!({ "ask_sats_per_eih": 600, "max_tih": -1 }),
+        json!({ "ask_sats_per_eih": 600, "max_tih": 0 }),
+        json!("x"),
+    ] {
+        let (code, v) = offer("alice", Some("a-key"), Some(body.clone())).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {v}");
+    }
+    let (code, _) = answer(
+        api.http
+            .post(format!("{checkout_url}/v1/hashu/offers/alice"))
+            .header(hashu_cli::shared_mine::KEY_HEADER, "a-key")
+            .body("{"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    let (code, v) = offer(
+        "alice",
+        Some("a-key"),
+        Some(json!({ "ask_sats_per_eih": 600, "max_tih": null })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["offer"]["ask_sats_per_eih"], 600);
+    // No hashrate measured yet: nothing to sell.
+    assert_eq!(v["offer"]["available_tih"], 0);
+
+    // With 1 TH/s on average she can sell a horizon of it.
+    book.observe(&[("alice".into(), 1.0)], 24.0, 1).unwrap();
+    let (code, v) = offer(
+        "alice",
+        Some("a-key"),
+        Some(json!({ "ask_sats_per_eih": 600, "max_tih": 5000 })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["offer"]["available_tih"], 5000);
+    let (_, v) = api.get("/api/offers").await;
+    assert_eq!(v["on"], true);
+    assert_eq!(v["offers"][0]["miner"], "alice");
+    assert_eq!(v["offers"][0]["average_ths"], 1.0);
+    assert!(v["offers"][0]["cap_tih"].as_u64().unwrap() > 5000);
+
+    let (code, v) = offer("alice", Some("a-key"), Some(json!({ "remove": true }))).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["offer"].is_null());
+    assert!(book.offers().unwrap().is_empty());
+}
+
 /// Rig efficiency: stated per worker, checked, cleared with null, saved
 /// with the settings; with none stated the mine reports none.
 #[tokio::test]
