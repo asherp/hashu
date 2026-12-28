@@ -169,9 +169,34 @@ use crate::checkout::{self, CheckoutState};
 use hashu_proxy::reliability::OPERATOR_MINT;
 
 const PAGE: &str = include_str!("operator.html");
-/// The page with the checkout's amount picker inlined.
+/// The page with the checkout's amount picker and the icon inlined.
 static PAGE_HTML: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| crate::checkout::with_amount_js(PAGE));
+    std::sync::LazyLock::new(|| with_icon(&crate::checkout::with_amount_js(PAGE)));
+
+/// The operator app's icon (hashu.me `public-operator/icons`), so the
+/// dashboard's tab and home screen shortcut look like the app.
+const ICON_32: &[u8] = include_bytes!("assets/operator-icon-32.png");
+const ICON_180: &[u8] = include_bytes!("assets/operator-icon-180.png");
+const ICON_SLOT: &str = "<!--HASHU_ICON-->";
+
+/// `<link>` tags for the operator icon as data URLs: the login page shows
+/// it too, and it needs no route past the login.
+static ICON_LINKS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    format!(
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"data:image/png;base64,{}\">\n\
+         <link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"data:image/png;base64,{}\">",
+        b64(ICON_32),
+        b64(ICON_180)
+    )
+});
+
+/// `page` with the operator icon in its `<!--HASHU_ICON-->` slot.
+pub(crate) fn with_icon(page: &str) -> String {
+    debug_assert!(page.contains(ICON_SLOT), "page has no icon slot");
+    page.replacen(ICON_SLOT, &ICON_LINKS, 1)
+}
 
 /// Lowest markup the GUI accepts: −90%, so a price can never reach zero.
 pub const MIN_MARKUP_BPS: i64 = -9_000;
@@ -3247,6 +3272,22 @@ fn heat_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dashboard carries the operator app's icon as data URLs.
+    #[test]
+    fn page_has_operator_icon() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        assert!(!PAGE_HTML.contains(ICON_SLOT));
+        assert!(PAGE_HTML.contains(&format!(
+            "rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"data:image/png;base64,{}\"",
+            b64(ICON_32)
+        )));
+        assert!(PAGE_HTML.contains(&format!(
+            "rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"data:image/png;base64,{}\"",
+            b64(ICON_180)
+        )));
+    }
 
     /// Each sealed epoch's ehash is turned into the TiH it stands for at its
     /// own pool's share scale; a flat epoch, an unknown unit or a pool that
