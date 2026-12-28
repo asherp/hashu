@@ -1246,6 +1246,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .rig_efficiency
         .persist_to(&eff_path)
         .with_context(|| format!("open {}", eff_path.display()))?;
+    // Hashes each miner delivered, for paying miners per hash.
+    let deliveries_path = args.data_dir.join("miner-deliveries.jsonl");
+    controls
+        .miner_deliveries
+        .persist_to(&deliveries_path)
+        .with_context(|| format!("open {}", deliveries_path.display()))?;
     if controls.price_mode() == operator::PriceMode::Fixed
         && controls.fixed_msat_per_pih().is_none()
     {
@@ -1998,7 +2004,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let reliability_recorder = reliability.recorder();
     let crediter = Arc::new(
         ShareCrediter::with_audit(ledger.clone(), audit.clone())
-            .with_reliability(reliability_recorder.clone()),
+            .with_reliability(reliability_recorder.clone())
+            .with_deliveries(controls.miner_deliveries.clone()),
     );
     tokio::spawn(reliability.clone().run());
     tokio::spawn(reliability.clone().run_inbox());
