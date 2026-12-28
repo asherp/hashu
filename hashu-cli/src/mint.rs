@@ -1252,11 +1252,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .miner_deliveries
         .persist_to(&deliveries_path)
         .with_context(|| format!("open {}", deliveries_path.display()))?;
-    // Shared mine offers, in the shared mine's own database.
-    let offers_path = args.data_dir.join("shared-mine.sqlite");
-    let offers = hashu_mint::offers::OfferBook::open(&offers_path)
-        .with_context(|| format!("open {}", offers_path.display()))?;
-    let _ = controls.offers.set(Arc::new(offers));
+    // Shared mine offers live in the ops database; without one there is
+    // no shared mine.
+    if let Some(url) = Some(args.ops_database_url.trim()).filter(|u| !u.is_empty()) {
+        let _ = controls
+            .offers
+            .set(Arc::new(crate::shared_mine::OfferStore::new(url)));
+    }
     if controls.price_mode() == operator::PriceMode::Fixed
         && controls.fixed_msat_per_pih().is_none()
     {

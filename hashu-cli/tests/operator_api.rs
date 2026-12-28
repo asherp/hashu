@@ -950,6 +950,74 @@ async fn miner_deliveries_list_each_miners_work() {
     assert_eq!(v["miners"][1]["redemptions"][id.to_string()], "5");
 }
 
+/// A database of its own for one test, on the server `HASHU_TEST_OPS_DB`
+/// names (CI runs one); `None` skips the test.
+async fn fresh_ops_db(name: &str) -> Option<String> {
+    let url = std::env::var("HASHU_TEST_OPS_DB").ok()?;
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let db = format!("hashu_test_{name}");
+    client
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {db}"))
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    Some(format!("{base}/{db}"))
+}
+
+/// While the ops database can't be reached a shared miner can't offer,
+/// and the operator sees no offers.
+#[tokio::test]
+async fn shared_mine_offers_stop_while_the_database_is_down() {
+    let api = start(false, None).await;
+    // Nothing listens on port 1.
+    let store = hashu_cli::shared_mine::OfferStore::new("postgres://hashu:x@127.0.0.1:1/ops");
+    let _ = api.controls.offers.set(Arc::new(store));
+    let registry = hashu_proxy::suppliers::SupplierRegistry::from_secrets([("alice", "a-key")])
+        .with_shared(["alice"]);
+    let proxy = Arc::new(
+        hashu_proxy::router::Router::new("pool:3333", api.ledger.clone())
+            .with_suppliers(Arc::new(registry)),
+    );
+    let _ = api.checkout.router.set(proxy);
+    let checkout_url = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let app = hashu_cli::checkout::router(api.checkout.clone());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        url
+    };
+    let url = format!("{checkout_url}/v1/hashu/offers/alice");
+    for body in [
+        None,
+        Some(json!({ "ask_sats_per_eih": 600 })),
+        Some(json!({ "remove": true })),
+    ] {
+        let r = match &body {
+            Some(b) => api
+                .http
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(b.to_string()),
+            None => api.http.get(&url),
+        };
+        let (code, _) = answer(r.header(hashu_cli::shared_mine::KEY_HEADER, "a-key")).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
+    }
+    // Saving averages fails quietly; it is tried again next minute.
+    hashu_cli::shared_mine::observe_once(&api.checkout).await;
+    let (_, v) = api.get("/api/offers").await;
+    assert_eq!(v["on"], true);
+    assert_eq!(v["offers"], json!([]));
+    assert!(v["error"].is_string());
+}
+
 /// Shared mine offers: a shared miner sets and withdraws its offer with
 /// its key; the operator sees every offer with its cap.
 #[tokio::test]
@@ -983,7 +1051,10 @@ async fn shared_mine_miners_set_offers_capped_by_hashrate() {
     let (code, _) = offer("alice", Some("a-key"), None).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
 
-    let book = Arc::new(hashu_mint::offers::OfferBook::in_memory().unwrap());
+    let Some(db) = fresh_ops_db("shared_offers").await else {
+        return;
+    };
+    let book = Arc::new(hashu_cli::shared_mine::OfferStore::new(&db));
     let _ = api.controls.offers.set(book.clone());
     let (code, _) = offer("alice", Some("a-key"), None).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "no proxy yet");
@@ -1009,8 +1080,8 @@ async fn shared_mine_miners_set_offers_capped_by_hashrate() {
         assert_eq!(code, StatusCode::UNAUTHORIZED, "{m}");
     }
     // Nothing offered and no rigs: folding in hashrate records nobody.
-    hashu_cli::shared_mine::observe_once(&api.checkout);
-    assert_eq!(book.average_ths("alice").unwrap(), 0.0);
+    hashu_cli::shared_mine::observe_once(&api.checkout).await;
+    assert_eq!(book.average_ths("alice").await.unwrap(), 0.0);
     let (code, v) = offer("alice", Some("a-key"), None).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert!(v["offer"].is_null());
@@ -1050,7 +1121,9 @@ async fn shared_mine_miners_set_offers_capped_by_hashrate() {
     assert_eq!(v["offer"]["available_tih"], 0);
 
     // With 1 TH/s on average she can sell a horizon of it.
-    book.observe(&[("alice".into(), 1.0)], 24.0, 1).unwrap();
+    book.observe(&[("alice".into(), 1.0)], 24.0, 1)
+        .await
+        .unwrap();
     let (code, v) = offer(
         "alice",
         Some("a-key"),
@@ -1068,7 +1141,7 @@ async fn shared_mine_miners_set_offers_capped_by_hashrate() {
     let (code, v) = offer("alice", Some("a-key"), Some(json!({ "remove": true }))).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert!(v["offer"].is_null());
-    assert!(book.offers().unwrap().is_empty());
+    assert!(book.views(24.0, |_| 0).await.unwrap().is_empty());
 }
 
 /// Rig efficiency: stated per worker, checked, cleared with null, saved

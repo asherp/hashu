@@ -288,9 +288,9 @@ pub struct MintControls {
     /// Hashes each miner delivered to each redemption (see
     /// [`hashu_proxy::deliveries`]): what a shared mine pays miners by.
     pub miner_deliveries: Arc<MinerDeliveries>,
-    /// Shared mine miners' offers (see [`crate::shared_mine`]), once the
-    /// mine has opened its database.
-    pub offers: std::sync::OnceLock<Arc<hashu_mint::offers::OfferBook>>,
+    /// Shared mine miners' offers in the ops database (see
+    /// [`crate::shared_mine`]); unset without one.
+    pub offers: std::sync::OnceLock<Arc<crate::shared_mine::OfferStore>>,
     /// The designated pool for expired epochs as the operator set it (see
     /// [`crate::expired`]). Unset: the environment's, if any.
     expired_pool: Mutex<Option<ExpiredPoolSetting>>,
@@ -1257,7 +1257,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route(
             "/api/offers",
             get(|State(s): State<Arc<OperatorState>>| async move {
-                Json(crate::shared_mine::operator_json(&s.controls))
+                Json(crate::shared_mine::operator_json(&s.controls).await)
             }),
         )
         .route(

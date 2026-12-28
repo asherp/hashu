@@ -47,8 +47,6 @@ bitcoin = "0.32"
 # On-chain rail: BIP-157/158 compact block filter light client (matches
 # our scripts locally; peers never learn our addresses).
 bip157 = "0.9"
-# Shared mine database (offers, miner averages); same rusqlite as cdk-sqlite.
-rusqlite = { version = "0.31", features = ["bundled"] }
 
 [features]
 # A fake Nostr relay for tests in this and other workspace crates.
