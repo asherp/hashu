@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #300 Supplier dashboard shows the operator app's icon
+
 - #299 Operator dashboard shows the operator app's icon
   - Tab, login page and home screen shortcut
 

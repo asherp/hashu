@@ -89,6 +89,9 @@ const OWED_REFRESH: Duration = Duration::from_secs(5);
 const KEY_HEADER: &str = "x-hashu-key";
 
 const SUPPLIER_PAGE: &str = include_str!("supplier.html");
+/// The supplier dashboard with the operator app's icon inlined.
+static SUPPLIER_HTML: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| crate::operator::with_icon(SUPPLIER_PAGE));
 const JOIN_PAGE: &str = include_str!("join.html");
 
 /// How supplier mints are built.
@@ -777,7 +780,7 @@ impl SupplierCtx {
 /// `/`, `/api/supplier` and `/api/settings` on a supplier's mint.
 fn supplier_router(ctx: SupplierCtx) -> axum::Router {
     axum::Router::new()
-        .route("/", get(|| async { Html(SUPPLIER_PAGE) }))
+        .route("/", get(|| async { Html(SUPPLIER_HTML.as_str()) }))
         .route("/api/supplier", get(supplier_status))
         .route("/api/settings", get(get_settings).post(post_settings))
         .route("/api/restock", axum::routing::post(post_restock))
@@ -1602,8 +1605,9 @@ mod tests {
         let (_, body) = send(&app, "GET", bob, "/api/supplier", Some("nope"), None).await;
         let st: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(st["stratum"].is_null(), "{body}");
-        let (s, _) = send(&app, "GET", bob, "/", None, None).await;
+        let (s, body) = send(&app, "GET", bob, "/", None, None).await;
         assert_eq!(s, StatusCode::OK);
+        assert!(body.contains(r#"rel="icon" type="image/png""#), "{body}");
         let (s, body) = send(&app, "GET", op, "/join/", None, None).await;
         assert!(s == StatusCode::OK && body.contains("Sell your hashrate"));
 
