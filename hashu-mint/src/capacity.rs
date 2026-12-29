@@ -160,6 +160,10 @@ struct Inner {
     /// The ehash reserve's gap (#257) while it holds sales: TiH owed that
     /// neither the planned supply nor the reserve covers.
     reserve_gap: Option<f64>,
+    /// Shared mine miners' part of owed and sold ([`CapacityBook::set_shared`]),
+    /// left out of the mine's own.
+    shared_owed: f64,
+    shared_sold: f64,
 }
 
 /// Sales horizon with epochs on when the seller has set none: one epoch.
@@ -441,7 +445,19 @@ impl CapacityBook {
     /// Running total of TiH sold (and reserved by open quotes), from the
     /// mint's quotes; the live stock is drawn down by it.
     pub fn set_sold(&self, sold_tih: f64) {
-        self.inner.lock().unwrap().sold_tih = Some(sold_tih.max(0.0));
+        let mut g = self.inner.lock().unwrap();
+        g.sold_tih = Some((sold_tih - g.shared_sold).max(0.0));
+    }
+
+    /// What shared mine miners sold from their own offers (`sold_tih`,
+    /// including held quotes) and still owe (`owed_tih`). The mint's
+    /// quotes count those sales too; they come off what
+    /// [`Self::set_owed`] and [`Self::set_sold`] are given from then on,
+    /// since the miners' hashrate, not the mine's, backs them.
+    pub fn set_shared(&self, owed_tih: f64, sold_tih: f64) {
+        let mut g = self.inner.lock().unwrap();
+        g.shared_owed = owed_tih.max(0.0);
+        g.shared_sold = sold_tih.max(0.0);
     }
 
     /// Owed TiH the running rentals cannot cover.
@@ -529,7 +545,7 @@ impl CapacityBook {
     /// TiH already owed (from the mint's obligations).
     pub fn set_owed(&self, owed_tih: f64, now_ms: u64) {
         let mut g = self.inner.lock().unwrap();
-        g.owed_tih = owed_tih.max(0.0);
+        g.owed_tih = (owed_tih - g.shared_owed).max(0.0);
         g.owed_ms = Some(now_ms);
     }
 
@@ -777,6 +793,24 @@ mod tests {
         b.set_limit(Some(false));
         assert_eq!(b.snapshot(0).available_tih, None);
         assert!(b.check(1_000_000, 0).is_ok());
+    }
+
+    #[test]
+    fn shared_mine_sales_come_off_the_mines_own() {
+        let b = CapacityBook::new();
+        b.set_shared(30.0, 50.0);
+        b.set_owed(100.0, 0);
+        b.set_sold(120.0);
+        let g = b.inner.lock().unwrap();
+        assert_eq!(g.owed_tih, 70.0);
+        assert_eq!(g.sold_tih, Some(70.0));
+        drop(g);
+        // Never below nothing.
+        b.set_shared(500.0, 500.0);
+        b.set_owed(100.0, 0);
+        b.set_sold(100.0);
+        let g = b.inner.lock().unwrap();
+        assert_eq!((g.owed_tih, g.sold_tih), (0.0, Some(0.0)));
     }
 
     #[test]
