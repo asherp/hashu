@@ -7,7 +7,7 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-- #BACKUP Nightly encrypted backups to Backblaze B2
+- #305 Nightly encrypted backups to Backblaze B2
   - Ops database and data volume; 30 days kept
   - Opt-in `backup` service; restore command
 - #303 Miner delivery counts kept in the ops database
