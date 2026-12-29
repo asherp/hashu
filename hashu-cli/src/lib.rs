@@ -12,6 +12,7 @@
 
 pub mod checkout;
 pub mod config;
+pub mod deliveries_db;
 pub mod ehash_swap;
 pub mod epochs;
 pub mod expired;
@@ -28,6 +29,7 @@ pub mod network;
 pub mod nicehash_settings;
 pub mod operator;
 pub mod operator_auth;
+pub mod ops_db;
 pub mod oracle;
 pub mod orders;
 pub mod paid;

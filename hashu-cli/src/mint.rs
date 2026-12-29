@@ -1246,15 +1246,34 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .rig_efficiency
         .persist_to(&eff_path)
         .with_context(|| format!("open {}", eff_path.display()))?;
-    // Hashes each miner delivered, for paying miners per hash.
+    // Hashes each miner delivered, for paying miners per hash: in the ops
+    // database when there is one (an old journal is imported once),
+    // otherwise journaled in the data dir.
     let deliveries_path = args.data_dir.join("miner-deliveries.jsonl");
-    controls
-        .miner_deliveries
-        .persist_to(&deliveries_path)
-        .with_context(|| format!("open {}", deliveries_path.display()))?;
+    let ops_url = Some(args.ops_database_url.trim()).filter(|u| !u.is_empty());
+    let delivery_store = match ops_url {
+        Some(url) => {
+            let store = Arc::new(crate::deliveries_db::DeliveryStore::new(
+                url,
+                controls.miner_deliveries.clone(),
+            ));
+            store
+                .import_journal(&deliveries_path)
+                .with_context(|| format!("read {}", deliveries_path.display()))?;
+            tokio::spawn(store.clone().run());
+            Some(store)
+        }
+        None => {
+            controls
+                .miner_deliveries
+                .persist_to(&deliveries_path)
+                .with_context(|| format!("open {}", deliveries_path.display()))?;
+            None
+        }
+    };
     // Shared mine offers live in the ops database; without one there is
     // no shared mine.
-    if let Some(url) = Some(args.ops_database_url.trim()).filter(|u| !u.is_empty()) {
+    if let Some(url) = ops_url {
         let _ = controls
             .offers
             .set(Arc::new(crate::shared_mine::OfferStore::new(url)));
@@ -2174,6 +2193,15 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 tracing::warn!(error = %format!("{e:#}"), "could not save the dashboard feed")
             }
             Err(_) => tracing::warn!("saving the dashboard feed timed out"),
+        }
+    }
+    if let Some(d) = &delivery_store {
+        match tokio::time::timeout(Duration::from_secs(5), d.flush()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %format!("{e:#}"), "could not save miner deliveries")
+            }
+            Err(_) => tracing::warn!("saving miner deliveries timed out"),
         }
     }
     if let Err(e) = reliability_recorder.save() {
