@@ -352,7 +352,10 @@ To restore one (names are UTC times, as in the bucket):
 docker compose --profile backup run --rm -v "$PWD/restore:/restore" backup restore 20261229T090000Z /restore
 # restore/ops.dump: pg_restore -d hashu_ops into ops-db
 # restore/data.tar.gz: untar into the hashu_data volume, with hashu stopped
-# restore/phoenixd.tar.gz: untar into the phoenixd_data volume, with phoenixd stopped
+# restore/phoenixd.tar.gz: seed.dat and phoenix.conf into the phoenixd_data
+#   volume, with phoenixd stopped. The seed alone recovers the sats; leave the
+#   old *.db out (payment history only) unless it is from just now: Lightning
+#   punishes a node that runs on stale channel state.
 # restore/env: deploy/.env
 ```
 

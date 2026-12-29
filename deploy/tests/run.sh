@@ -279,6 +279,7 @@ echo db >"$B/data/mint.sqlite"
 mkdir -p "$B/phoenixd"
 echo words >"$B/phoenixd/seed.dat"
 echo chans >"$B/phoenixd/phoenix.mainnet.abc.db"
+echo log >"$B/phoenixd/phoenix.log"
 echo "HASHU_DOMAIN=x" >"$B/env"
 export BUCKET_DIR="$B/bucket"
 bk() { PATH="$B/bin:$PATH" HASHU_BACKUP_DATA="$B/data" HASHU_BACKUP_WORK="$B/work" \
@@ -297,7 +298,7 @@ out=$(bk env PSQL_FAIL=1 sh "$DEPLOY/backup.sh" once 2>&1); code=$?
 check "backup: a run the database can't record still backs up" eval '[ $code -eq 0 ] && [[ "$out" == *"could not record"* ]]'
 out=$(bk sh "$DEPLOY/backup.sh" restore "$bname" "$B/restored" 2>&1); code=$?
 check "backup: restore decrypts what was saved" eval '[ $code -eq 0 ] && [ "$(cat "$B/restored/ops.dump")" = "ops rows" ] && tar -xzOf "$B/restored/data.tar.gz" ./seed | grep -qx seed && tar -xzOf "$B/restored/data.tar.gz" ./mint.sqlite | grep -qx db'
-check "backup: phoenixd's seed and channels and .env come back too" eval 'tar -xzOf "$B/restored/phoenixd.tar.gz" ./seed.dat | grep -qx words && tar -xzOf "$B/restored/phoenixd.tar.gz" ./phoenix.mainnet.abc.db | grep -qx chans && grep -qx HASHU_DOMAIN=x "$B/restored/env" && ! grep -rq words "$B/bucket/bkt"'
+check "backup: phoenixd's seed and database (not its logs) and .env come back too" eval 'tar -xzOf "$B/restored/phoenixd.tar.gz" ./seed.dat | grep -qx words && tar -xzOf "$B/restored/phoenixd.tar.gz" ./phoenix.mainnet.abc.db | grep -qx chans && grep -qx HASHU_DOMAIN=x "$B/restored/env" && ! tar -tzf "$B/restored/phoenixd.tar.gz" | grep -q log && ! grep -rq words "$B/bucket/bkt"'
 out=$(bk env HASHU_BACKUP_PASSPHRASE=wrong sh "$DEPLOY/backup.sh" restore "$bname" "$B/bad" 2>&1); code=$?
 check "backup: a wrong passphrase restores nothing" eval '[ $code -ne 0 ]'
 out=$(bk env HASHU_BACKUP_PASSPHRASE= sh "$DEPLOY/backup.sh" once 2>&1); code=$?
