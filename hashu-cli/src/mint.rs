@@ -1252,6 +1252,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .miner_deliveries
         .persist_to(&deliveries_path)
         .with_context(|| format!("open {}", deliveries_path.display()))?;
+    // Shared mine offers live in the ops database; without one there is
+    // no shared mine.
+    if let Some(url) = Some(args.ops_database_url.trim()).filter(|u| !u.is_empty()) {
+        let _ = controls
+            .offers
+            .set(Arc::new(crate::shared_mine::OfferStore::new(url)));
+    }
     if controls.price_mode() == operator::PriceMode::Fixed
         && controls.fixed_msat_per_pih().is_none()
     {
@@ -1745,6 +1752,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     }
     // When waiting redemptions should get a rig, for the wallet.
     let _ = checkout.router.set(router.clone());
+    // Shared mine miners' averages, for their offers' caps.
+    tokio::spawn(crate::shared_mine::observe_forever(checkout.clone()));
     // Whether each mint's rigs are down, for pausing its redemptions.
     {
         let r = router.clone();

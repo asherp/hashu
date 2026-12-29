@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #301 Shared mine miners offer hashes at their own ask
+  - Capped at average hashrate × horizon
+  - `/v1/hashu/offers/{miner}`; operator `GET /api/offers`
+  - Kept in the ops database; off without one, paused while it is down
 - #296 Mine counts hashes each miner delivered
   - Per redemption, kept across restarts
   - Operator API: `GET /api/miner-deliveries`
