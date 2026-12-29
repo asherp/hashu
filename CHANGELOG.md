@@ -9,6 +9,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 ## 2026.1229.1
 
+- #308 Back up now from the dashboard
+  - Backups also hold phoenixd's seed and .env
 - #306 Dashboard shows the last backup
   - Each run recorded in ops-db: time, size, error
   - Warns when it failed or none in 36 h
