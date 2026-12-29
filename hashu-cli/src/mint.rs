@@ -1276,7 +1276,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     if let Some(url) = ops_url {
         let _ = controls
             .offers
-            .set(Arc::new(crate::shared_mine::OfferStore::new(url)));
+            .set(Arc::new(crate::shared_mine::OfferStore::new(
+                url,
+                controls.miner_deliveries.clone(),
+            )));
     }
     if controls.price_mode() == operator::PriceMode::Fixed
         && controls.fixed_msat_per_pih().is_none()
@@ -1287,10 +1290,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // follows; the GUI can switch between them while the mint runs.
     let oracle: Arc<dyn HashpriceOracle + Send + Sync> =
         Arc::new(operator::ControlledOracle(controls.clone()));
-    let sats_controlled = Arc::new(ControlledPricer::new(
-        Arc::new(sats_pricer(&oracle, None)),
-        controls.clone(),
-    ));
+    // Lightning also sells from shared mine miners' offers, when there
+    // are any (its issuer records their sales).
+    let sats_controlled = Arc::new(
+        ControlledPricer::new(Arc::new(sats_pricer(&oracle, None)), controls.clone())
+            .selling_offers(),
+    );
     let mut usdt_controlled: Option<Arc<ControlledPricer>> = None;
 
     // ---- mint ---------------------------------------------------------
@@ -1437,7 +1442,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         fake_lightning = kind == "fake";
         phoenixd = kind == "phoenixd";
         sweep_node = Some(node.clone());
-        let issuer = TihIssuer::new(sats_controlled.clone(), node, CurrencyUnit::Sat);
+        let mut issuer = TihIssuer::new(sats_controlled.clone(), node, CurrencyUnit::Sat);
+        if let Some(store) = controls.offers.get() {
+            issuer = issuer.with_recorder(store.clone());
+        }
         builder = add_lightning_issuance(builder, issuer, limits)
             .await
             .context("register Lightning rail")?;

@@ -22,6 +22,7 @@ name = "hashu"
 path = "src/main.rs"
 
 [dependencies]
+async-trait = "0.1"
 hashu-core = { workspace = true }
 hashu-mint = { workspace = true }
 hashu-proxy = { workspace = true }

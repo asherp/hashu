@@ -977,7 +977,10 @@ async fn fresh_ops_db(name: &str) -> Option<String> {
 async fn shared_mine_offers_stop_while_the_database_is_down() {
     let api = start(false, None).await;
     // Nothing listens on port 1.
-    let store = hashu_cli::shared_mine::OfferStore::new("postgres://hashu:x@127.0.0.1:1/ops");
+    let store = hashu_cli::shared_mine::OfferStore::new(
+        "postgres://hashu:x@127.0.0.1:1/ops",
+        api.controls.miner_deliveries.clone(),
+    );
     let _ = api.controls.offers.set(Arc::new(store));
     let registry = hashu_proxy::suppliers::SupplierRegistry::from_secrets([("alice", "a-key")])
         .with_shared(["alice"]);
@@ -1054,7 +1057,10 @@ async fn shared_mine_miners_set_offers_capped_by_hashrate() {
     let Some(db) = fresh_ops_db("shared_offers").await else {
         return;
     };
-    let book = Arc::new(hashu_cli::shared_mine::OfferStore::new(&db));
+    let book = Arc::new(hashu_cli::shared_mine::OfferStore::new(
+        &db,
+        api.controls.miner_deliveries.clone(),
+    ));
     let _ = api.controls.offers.set(book.clone());
     let (code, _) = offer("alice", Some("a-key"), None).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "no proxy yet");
@@ -1137,11 +1143,45 @@ async fn shared_mine_miners_set_offers_capped_by_hashrate() {
     assert_eq!(v["offers"][0]["miner"], "alice");
     assert_eq!(v["offers"][0]["average_ths"], 1.0);
     assert!(v["offers"][0]["cap_tih"].as_u64().unwrap() > 5000);
+    assert_eq!(v["sales"], json!([]));
+
+    // Lightning quotes fill from her offer before the mine's dearer stock.
+    #[derive(Debug)]
+    struct DearStock;
+    impl hashu_mint::pricing::TihPricer for DearStock {
+        fn price(&self, amount_tih: u64) -> Result<u64, hashu_mint::pricing::PricingError> {
+            Ok(amount_tih)
+        }
+    }
+    use hashu_mint::pricing::TihPricer;
+    let lightning =
+        hashu_cli::operator::ControlledPricer::new(Arc::new(DearStock), api.controls.clone())
+            .selling_offers();
+    let q = lightning.price_quote(1_000).unwrap();
+    assert_eq!(q.fills.len(), 1);
+    assert_eq!(
+        (q.fills[0].miner.as_str(), q.fills[0].tih),
+        ("alice", 1_000)
+    );
+    assert_eq!(q.fills[0].ask_sats_per_eih, 600);
+    assert!(q.price < lightning.price(1_000).unwrap(), "{q:?}");
+    // Past her 5,000 TiH the mine's stock fills the rest.
+    let q = lightning.price_quote(6_000).unwrap();
+    assert_eq!(q.fills[0].tih, 5_000);
+    assert!(q.price > 1_000);
+    // Other rails, and future epochs, sell the mine's stock only.
+    let usdt =
+        hashu_cli::operator::ControlledPricer::new(Arc::new(DearStock), api.controls.clone());
+    assert!(usdt.price_quote(1_000).unwrap().fills.is_empty());
+    // Paused: nothing sells.
+    api.controls.set_issuance_paused(true);
+    assert!(lightning.price_quote(1_000).is_err());
+    api.controls.set_issuance_paused(false);
 
     let (code, v) = offer("alice", Some("a-key"), Some(json!({ "remove": true }))).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert!(v["offer"].is_null());
-    assert!(book.views(24.0, |_| 0).await.unwrap().is_empty());
+    assert!(book.views(24.0).await.unwrap().is_empty());
 }
 
 /// Rig efficiency: stated per worker, checked, cleared with null, saved
