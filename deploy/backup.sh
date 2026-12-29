@@ -2,14 +2,16 @@
 # Off-droplet backups: every night, the ops database (what miners are owed,
 # their delivered hashes, offers, the dashboard feed) and the mine's data
 # volume (CDK's mint.sqlite, the share log, journals, the mint seed),
-# encrypted, to a Backblaze B2 bucket. Runs as the `backup` compose service
+# phoenixd's datadir (seed.dat, channels) and deploy/.env, encrypted, to a
+# Backblaze B2 bucket. Runs as the `backup` compose service
 # (profile `backup`); see deploy/README.md "Off-droplet backups".
 #
 #   backup.sh          wait for HASHU_BACKUP_AT each day, back up, repeat
 #   backup.sh once     back up now, then exit
 #   backup.sh restore NAME DIR
 #                      fetch and decrypt backup NAME (e.g. 20261229T090000Z)
-#                      into DIR: ops.dump (pg_restore it) and data.tar.gz
+#                      into DIR: ops.dump (pg_restore it), data.tar.gz,
+#                      phoenixd.tar.gz and env (deploy/.env)
 #
 # Environment (from deploy/.env):
 #   HASHU_BACKUP_B2_KEY_ID, HASHU_BACKUP_B2_APP_KEY   B2 application key
@@ -21,15 +23,22 @@
 #   HASHU_BACKUP_KEEP_DAYS    days kept in the bucket (default 30)
 #   PGHOST, PGUSER, PGDATABASE, PGPASSWORD   the ops database
 #   HASHU_BACKUP_DATA         the data volume, mounted read-only (/data)
+#   HASHU_BACKUP_PHOENIXD     phoenixd's datadir, read-only (/phoenixd)
+#   HASHU_BACKUP_ENV          deploy/.env, read-only (/env/.env)
 #
 # Each run is recorded in the ops database (table `backups`: when, size,
-# error) for the dashboard and the operator app.
+# error) for the dashboard and the operator app, whose "Back up now" adds a
+# row to `backup_requests`; the loop checks for one every
+# HASHU_BACKUP_POLL seconds (default 30).
 set -eu
 
 DATA=${HASHU_BACKUP_DATA:-/data}
 AT=${HASHU_BACKUP_AT:-09:00}
 KEEP=${HASHU_BACKUP_KEEP_DAYS:-30}
 WORK=${HASHU_BACKUP_WORK:-/tmp/hashu-backup}
+POLL=${HASHU_BACKUP_POLL:-30}
+PHOENIXD=${HASHU_BACKUP_PHOENIXD:-/phoenixd}
+ENV_FILE=${HASHU_BACKUP_ENV:-/env/.env}
 
 log() { printf '%s backup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "$*" >&2; exit 1; }
@@ -82,23 +91,43 @@ backup_once() { # name
   pg_dump --format=custom --no-owner --file "$dir/ops.dump"
   # Data volume: SQLite copied with its own backup API (safe while open),
   # everything else as is.
-  for db in "$DATA"/*.sqlite; do
-    [ -e "$db" ] || continue
-    sqlite3 "$db" ".backup '$dir/data/$(basename "$db")'"
+  snapshot "$DATA" "$dir/data" '*.sqlite' "$dir/data.tar.gz"
+  files="ops.dump data.tar.gz"
+  # phoenixd's datadir: seed.dat (recovers the node's sats) and its
+  # channel database (*.db, SQLite).
+  if [ -d "$PHOENIXD" ]; then
+    mkdir -p "$dir/phoenixd"
+    snapshot "$PHOENIXD" "$dir/phoenixd" '*.db' "$dir/phoenixd.tar.gz"
+    files="$files phoenixd.tar.gz"
+  fi
+  # deploy/.env: every setting and password a new server needs.
+  if [ -f "$ENV_FILE" ]; then
+    cp "$ENV_FILE" "$dir/env"
+    files="$files env"
+  fi
+  bytes=0
+  for f in $files; do
+    encrypt "$dir/$f" "$dir/$f.enc"
+    rclone copyto "$dir/$f.enc" "$(remote)/$name/$f.enc"
+    bytes=$((bytes + $(wc -c <"$dir/$f.enc")))
   done
-  tar -C "$DATA" --exclude='*.sqlite' --exclude='*.sqlite-wal' --exclude='*.sqlite-shm' -cf "$dir/data.tar" .
-  tar -C "$dir/data" -rf "$dir/data.tar" .
-  gzip "$dir/data.tar"
-  encrypt "$dir/ops.dump" "$dir/ops.dump.enc"
-  encrypt "$dir/data.tar.gz" "$dir/data.tar.gz.enc"
-  rclone copyto "$dir/ops.dump.enc" "$(remote)/$name/ops.dump.enc"
-  rclone copyto "$dir/data.tar.gz.enc" "$(remote)/$name/data.tar.gz.enc"
-  bytes=$(($(wc -c <"$dir/ops.dump.enc") + $(wc -c <"$dir/data.tar.gz.enc")))
-  log "saved $name ($(du -k "$dir/ops.dump.enc" | cut -f1) KB ops, $(du -k "$dir/data.tar.gz.enc" | cut -f1) KB data)"
+  log "saved $name ($files; $((bytes / 1024)) KB)"
   rclone delete --min-age "${KEEP}d" "$(remote)"
   rclone rmdirs --leave-root "$(remote)"
   rm -rf "$WORK"
   echo "$bytes" >"$WORK.bytes"
+}
+
+# tar.gz of SRC into OUT, with each file matching GLOB (SQLite) copied by
+# its own backup API (safe while open) through TMP, the rest as is.
+snapshot() { # src tmp glob out
+  for db in "$1"/$3; do
+    [ -e "$db" ] || continue
+    sqlite3 "$db" ".backup '$2/$(basename "$db")'"
+  done
+  tar -C "$1" --exclude="$3" --exclude="$3-wal" --exclude="$3-shm" --exclude="$3-journal" -cf "${4%.gz}" .
+  tar -C "$2" -rf "${4%.gz}" .
+  gzip "${4%.gz}"
 }
 
 now_ms() { echo "$(date -u +%s)000"; }
@@ -122,6 +151,22 @@ INSERT INTO backups VALUES (:'name', :'started', :'finished', :'ok',
 ON CONFLICT (name) DO UPDATE SET finished_ms = EXCLUDED.finished_ms,
     ok = EXCLUDED.ok, bytes = EXCLUDED.bytes, error = EXCLUDED.error;
 SQL
+}
+
+# Claim every waiting "back up now" request (table `backup_requests`, which
+# the mine adds to; hashu-cli/src/backups.rs). True if there was one.
+take_request() {
+  taken=$(psql -X -q -t -A -v ON_ERROR_STOP=1 -v now="$(now_ms)" 2>/dev/null <<'SQL'
+SET client_min_messages = warning;
+CREATE TABLE IF NOT EXISTS backup_requests (
+    id BIGSERIAL PRIMARY KEY,
+    requested_ms BIGINT NOT NULL,
+    started_ms BIGINT
+);
+UPDATE backup_requests SET started_ms = :'now' WHERE started_ms IS NULL RETURNING id;
+SQL
+  ) || return 1
+  [ -n "$taken" ]
 }
 
 # One backup, recorded either way; fails if the backup did.
@@ -148,12 +193,16 @@ restore() { # name dir
     die "usage: backup.sh restore NAME DIR"
   fi
   mkdir -p "$2"
-  for f in ops.dump data.tar.gz; do
-    rclone copyto "$(remote)/$1/$f.enc" "$2/$f.enc"
+  for f in ops.dump data.tar.gz phoenixd.tar.gz env; do
+    if ! rclone copyto "$(remote)/$1/$f.enc" "$2/$f.enc" 2>/dev/null; then
+      # Backups from before phoenixd and .env were added have neither.
+      case $f in ops.dump | data.tar.gz) die "$1 has no $f" ;; esac
+      continue
+    fi
     decrypt "$2/$f.enc" "$2/$f"
     rm -f "$2/$f.enc"
   done
-  log "restored $1 into $2: pg_restore ops.dump, untar data.tar.gz"
+  log "restored $1 into $2: pg_restore ops.dump, untar data.tar.gz (and phoenixd.tar.gz), env is deploy/.env"
 }
 
 main() {
@@ -163,12 +212,20 @@ main() {
     _run) backup_once "$2" ;;
     restore) restore "${2:-}" "${3:-}" ;;
     loop)
+      next=$(($(date -u +%s) + $(seconds_until "$AT")))
+      log "next backup at $AT UTC, in $((next - $(date -u +%s)))s"
       while :; do
-        wait=$(seconds_until "$AT")
-        log "next backup at $AT UTC, in ${wait}s"
-        sleep "$wait"
-        # A failed night is logged and tried again the next.
-        run_once || log "backup failed; next try tomorrow"
+        # "Back up now" from the dashboard, checked every POLL seconds.
+        if take_request; then
+          run_once || log "requested backup failed"
+        fi
+        if [ "$(date -u +%s)" -ge "$next" ]; then
+          # A failed night is logged and tried again the next.
+          run_once || log "backup failed; next try tomorrow"
+          next=$(($(date -u +%s) + $(seconds_until "$AT")))
+          log "next backup at $AT UTC, in $((next - $(date -u +%s)))s"
+        fi
+        sleep "$POLL"
       done
       ;;
     *) die "unknown command: $1" ;;
