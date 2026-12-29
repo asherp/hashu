@@ -69,6 +69,9 @@ const CHECK_QUEUE: Duration = Duration::from_secs(10);
 const MAX_FIELD: usize = 256;
 
 const LOGIN_PAGE: &str = include_str!("operator-login.html");
+/// The login page with the operator icon inlined.
+static LOGIN_HTML: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| crate::operator::with_icon(LOGIN_PAGE));
 
 /// Whether the request carried a valid session (or login is off).
 #[derive(Clone, Copy, Debug)]
@@ -495,7 +498,7 @@ fn login_page(status: StatusCode, msg: &str) -> Response {
     } else {
         format!(r#"<p class="err" role="alert">{msg}</p>"#)
     };
-    (status, Html(LOGIN_PAGE.replace("<!--NOTE-->", &note))).into_response()
+    (status, Html(LOGIN_HTML.replace("<!--NOTE-->", &note))).into_response()
 }
 
 /// Path prefix Caddy mounts the GUI under (`X-Forwarded-Prefix`), for the
@@ -883,6 +886,8 @@ mod tests {
         let (st, h, body) = send(&app, get("/", true)).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         assert!(body.contains(r#"action="login""#));
+        assert!(body.contains(r#"rel="icon" type="image/png""#));
+        assert!(!body.contains("<!--HASHU_ICON-->"));
         assert_eq!(h["x-frame-options"], "DENY");
         assert!(h["content-security-policy"]
             .to_str()

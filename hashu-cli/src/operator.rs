@@ -42,6 +42,8 @@
 //!   owed and TiH available to sell (see `hashu_mint::capacity`).
 //! - `GET /api/operator` also carries `heat`: the heat the hashrate turned
 //!   into, estimated as work × J/TH (see `hashu_mint::heat`).
+//! - `GET /api/operator` also carries `backups`: the last off-droplet
+//!   backup and a warning if it failed or is late (see [`crate::backups`]).
 //! - `GET /api/mrr`: whether MRR rental sync is connected, from env or the
 //!   GUI, the key's last 4 characters and the rental filter (never the
 //!   secret). `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
@@ -86,6 +88,14 @@
 //!   `{ "set": { "<worker>": J/TH | null } }` states or clears them (see
 //!   [`hashu_proxy::efficiency`]); a rig with none has no efficiency and
 //!   the mine assumes nothing for it. Saved with the settings below.
+//!
+//! - `GET /api/miner-deliveries`: hashes each miner (supplier key)
+//!   delivered to redemptions, in total and per redemption (see
+//!   [`hashu_proxy::deliveries`]). Kept across restarts.
+//!
+//! - `GET /api/offers`: shared mine miners' offers, cheapest first, each
+//!   with the miner's average hashrate and what it can sell now (see
+//!   [`crate::shared_mine`]).
 //!
 //! - `GET /api/expired-pool`: the designated pool for expired epochs (see
 //!   [`crate::expired`]): whether it is on, the pool, where the setting
@@ -148,14 +158,17 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use cdk::mint::Mint;
-use hashu_core::denom::{msat_per_pih_from_sats_per_ths, sats_per_th_day, TIH_PER_PIH};
+use hashu_core::denom::{
+    msat_per_pih_from_sats_per_ths, sats_per_th_day, TIH_PER_EIH, TIH_PER_PIH,
+};
 use hashu_core::hashprice::{HashpriceOracle, HashpriceSample};
 use hashu_core::redemption::{RedemptionLedger, HASHES_PER_TIH};
 use hashu_mint::capacity::{rental_from_json, CapacityBook};
 use hashu_mint::heat;
 use hashu_mint::payment::tih_unit;
-use hashu_mint::pricing::{PricingError, TihPricer};
+use hashu_mint::pricing::{Priced, PricingError, TihPricer};
 use hashu_proxy::control::{route as control_route, ControlState};
+use hashu_proxy::deliveries::MinerDeliveries;
 use hashu_proxy::efficiency::RigEfficiency;
 use hashu_proxy::meter::HashrateMeter;
 use serde_json::{json, Value};
@@ -164,9 +177,34 @@ use crate::checkout::{self, CheckoutState};
 use hashu_proxy::reliability::OPERATOR_MINT;
 
 const PAGE: &str = include_str!("operator.html");
-/// The page with the checkout's amount picker inlined.
+/// The page with the checkout's amount picker and the icon inlined.
 static PAGE_HTML: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| crate::checkout::with_amount_js(PAGE));
+    std::sync::LazyLock::new(|| with_icon(&crate::checkout::with_amount_js(PAGE)));
+
+/// The operator app's icon (hashu.me `public-operator/icons`), so the
+/// dashboard's tab and home screen shortcut look like the app.
+const ICON_32: &[u8] = include_bytes!("assets/operator-icon-32.png");
+const ICON_180: &[u8] = include_bytes!("assets/operator-icon-180.png");
+const ICON_SLOT: &str = "<!--HASHU_ICON-->";
+
+/// `<link>` tags for the operator icon as data URLs: the login page shows
+/// it too, and it needs no route past the login.
+static ICON_LINKS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    format!(
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"data:image/png;base64,{}\">\n\
+         <link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"data:image/png;base64,{}\">",
+        b64(ICON_32),
+        b64(ICON_180)
+    )
+});
+
+/// `page` with the operator icon in its `<!--HASHU_ICON-->` slot.
+pub(crate) fn with_icon(page: &str) -> String {
+    debug_assert!(page.contains(ICON_SLOT), "page has no icon slot");
+    page.replacen(ICON_SLOT, &ICON_LINKS, 1)
+}
 
 /// Lowest markup the GUI accepts: −90%, so a price can never reach zero.
 pub const MIN_MARKUP_BPS: i64 = -9_000;
@@ -251,6 +289,15 @@ pub struct MintControls {
     /// [`hashu_proxy::efficiency`]): what the mine reports as its
     /// efficiency. A rig not listed has none, and nothing is assumed.
     pub rig_efficiency: Arc<RigEfficiency>,
+    /// Hashes each miner delivered to each redemption (see
+    /// [`hashu_proxy::deliveries`]): what a shared mine pays miners by.
+    pub miner_deliveries: Arc<MinerDeliveries>,
+    /// Shared mine miners' offers in the ops database (see
+    /// [`crate::shared_mine`]); unset without one.
+    pub offers: std::sync::OnceLock<Arc<crate::shared_mine::OfferStore>>,
+    /// The backup job's runs in the ops database (see
+    /// [`crate::backups`]); unset without one.
+    pub backups: std::sync::OnceLock<Arc<crate::backups::BackupLog>>,
     /// The designated pool for expired epochs as the operator set it (see
     /// [`crate::expired`]). Unset: the environment's, if any.
     expired_pool: Mutex<Option<ExpiredPoolSetting>>,
@@ -448,6 +495,9 @@ impl MintControls {
             ehash_mints_off: Mutex::new(Vec::new()),
             sat_melt_at_sats: Mutex::new(None),
             rig_efficiency: Arc::new(RigEfficiency::new()),
+            miner_deliveries: Arc::new(MinerDeliveries::new()),
+            offers: std::sync::OnceLock::new(),
+            backups: std::sync::OnceLock::new(),
             expired_pool: Mutex::new(None),
             expired_pool_env: Mutex::new(None),
             default_pool: Mutex::new(None),
@@ -1060,6 +1110,8 @@ pub struct ControlledPricer {
     controls: Arc<MintControls>,
     /// False for a rail with its own fixed price (`--usdt-per-pih`).
     follows_hashprice: bool,
+    /// Lightning: fills quotes from shared mine miners' offers too.
+    sells_offers: bool,
 }
 
 impl fmt::Debug for ControlledPricer {
@@ -1077,7 +1129,16 @@ impl ControlledPricer {
             inner,
             controls,
             follows_hashprice: true,
+            sells_offers: false,
         }
+    }
+
+    /// Fill mint quotes from shared mine miners' offers as well as the
+    /// mine's own stock ([`TihPricer::price_quote`]). Only for a rail in
+    /// sats whose issuer records the miners' sales (Lightning).
+    pub fn selling_offers(mut self) -> Self {
+        self.sells_offers = true;
+        self
     }
 
     /// A rail with its own fixed price: the markup always applies.
@@ -1115,6 +1176,68 @@ impl TihPricer for ControlledPricer {
             self.controls.capacity.check(amount_tih, now_ms())?;
         }
         self.quote(amount_tih)
+    }
+
+    /// With shared mine offers to sell from, fill from the cheapest price
+    /// up: the mine's own stock at its price, each miner at its ask plus
+    /// the markup. Otherwise [`Self::price`].
+    fn price_quote(&self, amount_tih: u64) -> Result<Priced, PricingError> {
+        let own = || {
+            Ok(Priced {
+                price: self.price(amount_tih)?,
+                fills: Vec::new(),
+            })
+        };
+        if !self.sells_offers || crate::epochs::FUTURE_EPOCH_QUOTE.try_with(|_| ()).is_ok() {
+            return own();
+        }
+        if self.controls.issuance_paused() {
+            return Err(PricingError::Paused);
+        }
+        let now = now_ms();
+        let Some(miners) = self
+            .controls
+            .offers
+            .get()
+            .and_then(|s| s.fresh_views(now))
+            .map(|v| {
+                v.into_iter()
+                    .filter(|v| v.available_tih > 0)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+        else {
+            return own();
+        };
+        let stock = self.quote(TIH_PER_EIH).ok().map(|per_eih| {
+            let left = self
+                .controls
+                .capacity
+                .snapshot(now)
+                .available_tih
+                .unwrap_or(u64::MAX);
+            (per_eih, left)
+        });
+        let Some(f) = hashu_mint::offers::fill_with_stock(
+            &miners,
+            self.controls.markup_bps(),
+            stock,
+            amount_tih,
+        ) else {
+            let available = miners
+                .iter()
+                .map(|v| v.available_tih)
+                .chain(stock.map(|(_, l)| l))
+                .fold(0u64, u64::saturating_add);
+            return Err(PricingError::SoldOut {
+                requested: amount_tih,
+                available,
+            });
+        };
+        Ok(Priced {
+            price: f.msat.div_ceil(1000).max(1),
+            fills: f.fills,
+        })
     }
 }
 
@@ -1210,6 +1333,13 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route(
             "/api/rig-efficiency",
             get(rig_efficiency).post(set_rig_efficiency),
+        )
+        .route("/api/miner-deliveries", get(miner_deliveries))
+        .route(
+            "/api/offers",
+            get(|State(s): State<Arc<OperatorState>>| async move {
+                Json(crate::shared_mine::operator_json(&s.controls).await)
+            }),
         )
         .route(
             "/api/expired-pool",
@@ -1431,6 +1561,30 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
         "j_per_th_min": hashu_proxy::efficiency::J_PER_TH_RANGE.start(),
         "j_per_th_max": hashu_proxy::efficiency::J_PER_TH_RANGE.end(),
     })
+}
+
+/// `GET /api/miner-deliveries`: hashes each miner delivered, in total
+/// and per redemption, most first. Hash counts are decimal strings.
+async fn miner_deliveries(State(s): State<Arc<OperatorState>>) -> Response {
+    let miners: Vec<Value> = s
+        .controls
+        .miner_deliveries
+        .totals()
+        .into_iter()
+        .map(|t| {
+            let per: serde_json::Map<String, Value> = t
+                .redemptions
+                .into_iter()
+                .map(|(id, h)| (id, Value::String(h.to_string())))
+                .collect();
+            json!({
+                "miner": t.miner,
+                "hashes": t.hashes.to_string(),
+                "redemptions": per,
+            })
+        })
+        .collect();
+    Json(json!({ "miners": miners })).into_response()
 }
 
 /// `POST /api/rig-efficiency` `{ "set": { "<worker>": J/TH | null } }`:
@@ -3135,6 +3289,11 @@ async fn operator_json(s: &OperatorState) -> anyhow::Result<Value> {
         "capacity": capacity,
         "mrr": s.mrr.status(),
         "nicehash": s.nicehash.status(),
+        // The last off-droplet backup; null without an ops database.
+        "backups": match s.controls.backups.get() {
+            Some(b) => b.status(now as i64).await,
+            None => Value::Null,
+        },
         "heat": heat,
         "proxy": {
             "stratum_bind": s.info.stratum_bind,
@@ -3213,6 +3372,22 @@ fn heat_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dashboard carries the operator app's icon as data URLs.
+    #[test]
+    fn page_has_operator_icon() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        assert!(!PAGE_HTML.contains(ICON_SLOT));
+        assert!(PAGE_HTML.contains(&format!(
+            "rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"data:image/png;base64,{}\"",
+            b64(ICON_32)
+        )));
+        assert!(PAGE_HTML.contains(&format!(
+            "rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"data:image/png;base64,{}\"",
+            b64(ICON_180)
+        )));
+    }
 
     /// Each sealed epoch's ehash is turned into the TiH it stands for at its
     /// own pool's share scale; a flat epoch, an unknown unit or a pool that

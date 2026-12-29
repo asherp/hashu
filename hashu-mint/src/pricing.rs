@@ -57,10 +57,29 @@ fn sold_out_message(requested: u64, available: u64) -> String {
     }
 }
 
+/// A mint quote's price, with the shared mine miners' parts of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Priced {
+    /// In the rail's base unit.
+    pub price: u64,
+    /// What each miner sells in this quote, at their own ask (empty when
+    /// the mine sells only its own stock).
+    pub fills: Vec<crate::offers::Fill>,
+}
+
 /// Prices `TiH` in one payment rail's base unit.
 pub trait TihPricer: Send + Sync + Debug {
     /// Cost of `amount_tih` in the rail's base unit, rounded up.
     fn price(&self, amount_tih: u64) -> Result<u64, PricingError>;
+
+    /// Price a mint quote. A shared mine fills it from its miners' offers
+    /// ([`crate::offers`]); by default it is [`Self::price`] alone.
+    fn price_quote(&self, amount_tih: u64) -> Result<Priced, PricingError> {
+        Ok(Priced {
+            price: self.price(amount_tih)?,
+            fills: Vec::new(),
+        })
+    }
 }
 
 /// Lightning pricer: msat per PiH from the hashprice oracle (§4.4), plus

@@ -525,6 +525,7 @@ pub fn router(state: Arc<CheckoutState>) -> axum::Router {
         .merge(crate::redeem_request::routes())
         .merge(crate::ehash_swap::routes())
         .merge(crate::sat_buy::routes())
+        .merge(crate::shared_mine::routes())
         .route("/checkout/order/{id}", get(page))
         .route("/checkout/api/order/{id}", get(order))
         .route("/checkout/api/order/{id}/stop", post(stop_order))

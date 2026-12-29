@@ -279,6 +279,35 @@ services:
     networks: [backend, edge]
     restart: unless-stopped
 
+  # Off-droplet backups (opt-in: `--profile backup`): every night the ops
+  # database and the mine's data volume, encrypted, to Backblaze B2. See
+  # deploy/backup.sh and README "Off-droplet backups".
+  backup:
+    logging: *logging
+    profiles: [backup]
+    image: postgres:16-alpine
+    depends_on:
+      ops-db:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c", "apk add --no-cache rclone sqlite openssl >/dev/null && exec /bin/sh /etc/hashu/backup.sh \"$$@\"", "backup"]
+    environment:
+      PGHOST: ops-db
+      PGUSER: hashu
+      PGDATABASE: hashu_ops
+      PGPASSWORD: ${OPS_DB_PASSWORD:?set OPS_DB_PASSWORD in .env}
+      HASHU_BACKUP_B2_KEY_ID: ${HASHU_BACKUP_B2_KEY_ID:-}
+      HASHU_BACKUP_B2_APP_KEY: ${HASHU_BACKUP_B2_APP_KEY:-}
+      HASHU_BACKUP_B2_BUCKET: ${HASHU_BACKUP_B2_BUCKET:-}
+      HASHU_BACKUP_PASSPHRASE: ${HASHU_BACKUP_PASSPHRASE:-}
+      HASHU_BACKUP_AT: ${HASHU_BACKUP_AT:-09:00}
+      HASHU_BACKUP_KEEP_DAYS: ${HASHU_BACKUP_KEEP_DAYS:-30}
+    volumes:
+      - ./backup.sh:/etc/hashu/backup.sh:ro
+      - hashu_data:/data:ro
+    # Reaches ops-db; B2 over the internet.
+    networks: [backend]
+    restart: unless-stopped
+
   # Stratum relay: what miners connect to (raw TCP, no TLS). It holds each
   # miner's connection and, when `hashu` restarts (every deploy), resumes
   # the miner's session on the new build without the miner reconnecting.

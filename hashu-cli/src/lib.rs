@@ -10,8 +10,10 @@
 //!   hashu mint run       — run mint + proxy in one process (done)
 //!   hashu redemptions    — list active redemptions
 
+pub mod backups;
 pub mod checkout;
 pub mod config;
+pub mod deliveries_db;
 pub mod ehash_swap;
 pub mod epochs;
 pub mod expired;
@@ -28,6 +30,7 @@ pub mod network;
 pub mod nicehash_settings;
 pub mod operator;
 pub mod operator_auth;
+pub mod ops_db;
 pub mod oracle;
 pub mod orders;
 pub mod paid;
@@ -41,6 +44,7 @@ pub mod reserve;
 pub mod sat_buy;
 pub mod sat_mints;
 pub mod share_stream;
+pub mod shared_mine;
 pub mod stratum_addr;
 pub mod supplier;
 pub mod supply;

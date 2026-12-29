@@ -239,5 +239,72 @@ check "install: run from a checkout installs into that checkout" eval '[ ! -d "$
 out=$(bash "$DEPLOY/install.sh" --bogus 2>&1); code=$?
 check "install: unknown option fails" eval '[ $code -eq 1 ] && [[ "$out" == *"unknown option"* ]]'
 
+# ---- backup.sh, with pg_dump, sqlite3 and rclone stubbed -------------
+B=$(mktemp -d)
+mkdir -p "$B/bin" "$B/data" "$B/bucket"
+cat >"$B/bin/pg_dump" <<'STUB'
+#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --file ] && { shift; echo "ops rows" >"$1"; }; shift; done
+STUB
+cat >"$B/bin/sqlite3" <<'STUB'
+#!/bin/sh
+to=$(printf '%s' "$2" | sed "s/^.backup '\(.*\)'$/\1/"); cp "$1" "$to"
+STUB
+cat >"$B/bin/rclone" <<'STUB'
+#!/bin/sh
+# b2:bucket/path -> $BUCKET_DIR/bucket/path
+map() { printf '%s' "$1" | sed "s|^b2:|$BUCKET_DIR/|"; }
+[ -z "${RCLONE_FAIL:-}" ] || { echo "rclone: $RCLONE_FAIL" >&2; exit 1; }
+case $1 in
+  copyto) mkdir -p "$(dirname "$(map "$3")")"; cp "$(map "$2")" "$(map "$3")" ;;
+  delete) echo "delete $*" >>"$BUCKET_DIR/calls" ;;
+  rmdirs) ;;
+esac
+STUB
+cat >"$B/bin/psql" <<'STUB'
+#!/bin/sh
+# Keeps each run's -v values, one line per run: name=… ok=… bytes=… err=…
+line=""
+while [ $# -gt 0 ]; do [ "$1" = -v ] && { shift; line="$line $1"; }; shift; done
+cat >/dev/null
+[ -z "${PSQL_FAIL:-}" ] || exit 2
+echo "$line" >>"$BUCKET_DIR/runs"
+STUB
+chmod +x "$B/bin/"*
+echo seed >"$B/data/seed"
+echo share >"$B/data/share-audit.jsonl"
+echo db >"$B/data/mint.sqlite"
+export BUCKET_DIR="$B/bucket"
+bk() { PATH="$B/bin:$PATH" HASHU_BACKUP_DATA="$B/data" HASHU_BACKUP_WORK="$B/work" \
+  HASHU_BACKUP_B2_KEY_ID=k HASHU_BACKUP_B2_APP_KEY=a HASHU_BACKUP_B2_BUCKET=bkt \
+  HASHU_BACKUP_PASSPHRASE=pass "$@"; }
+out=$(bk sh "$DEPLOY/backup.sh" once 2>&1); code=$?
+bname=$(find "$B/bucket/bkt/hashu" -mindepth 1 -maxdepth 1 -printf "%f\n" 2>/dev/null | head -1)
+check "backup: once saves the ops dump and the data volume, encrypted" eval '[ $code -eq 0 ] && [ -s "$B/bucket/bkt/hashu/$bname/ops.dump.enc" ] && [ -s "$B/bucket/bkt/hashu/$bname/data.tar.gz.enc" ] && ! grep -q seed "$B/bucket/bkt/hashu/$bname/data.tar.gz.enc"'
+check "backup: old backups are pruned after the kept days" eval 'grep -q "delete --min-age 30d b2:bkt/hashu" "$B/bucket/calls"'
+check "backup: work files are removed" eval '[ ! -e "$B/work" ] && [ ! -e "$B/work.err" ] && [ ! -e "$B/work.bytes" ]'
+check "backup: a good run is recorded with its size" eval 'grep -q "name=$bname .*ok=true bytes=[1-9][0-9]* err=$" "$B/bucket/runs"'
+out=$(bk env RCLONE_FAIL="401 unauthorized" sh "$DEPLOY/backup.sh" once 2>&1); code=$?
+check "backup: a failed run fails, says why, and is recorded with the error" eval '[ $code -eq 1 ] && [[ "$out" == *"401 unauthorized"* ]] && tail -n 1 "$B/bucket/runs" | grep -q "ok=false bytes= err=rclone: 401 unauthorized" && [ ! -e "$B/work" ]'
+out=$(bk env PSQL_FAIL=1 sh "$DEPLOY/backup.sh" once 2>&1); code=$?
+check "backup: a run the database can't record still backs up" eval '[ $code -eq 0 ] && [[ "$out" == *"could not record"* ]]'
+out=$(bk sh "$DEPLOY/backup.sh" restore "$bname" "$B/restored" 2>&1); code=$?
+check "backup: restore decrypts what was saved" eval '[ $code -eq 0 ] && [ "$(cat "$B/restored/ops.dump")" = "ops rows" ] && tar -xzOf "$B/restored/data.tar.gz" ./seed | grep -qx seed && tar -xzOf "$B/restored/data.tar.gz" ./mint.sqlite | grep -qx db'
+out=$(bk env HASHU_BACKUP_PASSPHRASE=wrong sh "$DEPLOY/backup.sh" restore "$bname" "$B/bad" 2>&1); code=$?
+check "backup: a wrong passphrase restores nothing" eval '[ $code -ne 0 ]'
+out=$(bk env HASHU_BACKUP_PASSPHRASE= sh "$DEPLOY/backup.sh" once 2>&1); code=$?
+check "backup: a missing setting fails and names it" eval '[ $code -eq 1 ] && [[ "$out" == *"HASHU_BACKUP_PASSPHRASE is not set"* ]]'
+out=$(bk env HASHU_BACKUP_AT=9am sh "$DEPLOY/backup.sh" once 2>&1); code=$?
+check "backup: a bad time fails" eval '[ $code -eq 1 ] && [[ "$out" == *"not HH:MM"* ]]'
+out=$(bk env HASHU_BACKUP_KEEP_DAYS=x sh "$DEPLOY/backup.sh" once 2>&1); code=$?
+check "backup: bad kept days fail" eval '[ $code -eq 1 ] && [[ "$out" == *"whole number"* ]]'
+out=$(bk sh "$DEPLOY/backup.sh" restore 2>&1); code=$?
+check "backup: restore needs a name and a folder" eval '[ $code -eq 1 ] && [[ "$out" == *usage* ]]'
+out=$(bk sh "$DEPLOY/backup.sh" bogus 2>&1); code=$?
+check "backup: unknown command fails" eval '[ $code -eq 1 ] && [[ "$out" == *"unknown command"* ]]'
+s=$(HASHU_BACKUP_LIB=1 sh -c '. "$1"; seconds_until 00:00' _ "$DEPLOY/backup.sh")
+check "backup: the next run is within a day" eval '[ "$s" -gt 0 ] && [ "$s" -le 86400 ]'
+rm -rf "$B"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -19,6 +19,11 @@
 //! ```json
 //! { "suppliers": { "alice": { "secret_sha256": "<64 hex chars>", "key_sha256": "<64 hex chars>" } } }
 //! ```
+//!
+//! `"shared": true` on an entry makes it a miner in the operator's shared
+//! mine instead: its rigs fill the operator's orders under its name, and
+//! it sells through an offer (`hashu_mint::offers`) rather than a mine of
+//! its own.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -100,6 +105,11 @@ struct Entry {
     /// from before rig and dashboard secrets were split.
     #[serde(default)]
     key_sha256: Option<String>,
+    /// A miner in the operator's shared mine: its rigs fill the operator's
+    /// orders and it is paid per hash delivered, instead of running a mine
+    /// of its own (see `docs`, shared mine). Set by the operator.
+    #[serde(default)]
+    shared: bool,
 }
 
 /// What [`SupplierRegistry::check`] says about a rig.
@@ -168,6 +178,7 @@ impl SupplierRegistry {
                     Entry {
                         secret_sha256: secret_hash(s),
                         key_sha256: None,
+                        shared: false,
                     },
                 )
             })
@@ -179,6 +190,26 @@ impl SupplierRegistry {
                 entries,
             }),
         }
+    }
+
+    /// Make the named suppliers miners in the operator's shared mine, for
+    /// tests (in a file: `"shared": true` on their entry).
+    pub fn with_shared<'a>(self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        {
+            let mut st = self.lock();
+            for n in names {
+                if let Some(e) = st.entries.get_mut(n) {
+                    e.shared = true;
+                }
+            }
+        }
+        self
+    }
+
+    /// Whether `name` is a miner in the operator's shared mine.
+    pub fn is_shared(&self, name: &str) -> bool {
+        self.refresh();
+        self.lock().entries.get(name).is_some_and(|e| e.shared)
     }
 
     /// Whether a registry file is configured (it may not exist yet).
@@ -280,6 +311,7 @@ impl SupplierRegistry {
             Entry {
                 secret_sha256: secret_sha256.to_string(),
                 key_sha256: key_sha256.map(str::to_string),
+                shared: false,
             },
         );
         st.loaded_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -490,5 +522,23 @@ mod tests {
         let f = std::fs::File::options().write(true).open(&path).unwrap();
         f.set_modified(t).unwrap();
         assert!(r.contains("alice"));
+    }
+
+    #[test]
+    fn shared_mine_miners_are_marked_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suppliers.json");
+        let body = format!(
+            r#"{{"suppliers":{{"alice":{{"secret_sha256":"{h}","shared":true}},"bob":{{"secret_sha256":"{h}"}}}}}}"#,
+            h = secret_hash("s3cret")
+        );
+        std::fs::write(&path, body).unwrap();
+        let r = SupplierRegistry::from_file(&path);
+        assert!(r.is_shared("alice"));
+        assert!(!r.is_shared("bob"));
+        assert!(!r.is_shared("carol"));
+        // Registering keeps a new name out of the shared mine.
+        r.register("dave", &secret_hash("x"), None).unwrap();
+        assert!(!r.is_shared("dave"));
     }
 }

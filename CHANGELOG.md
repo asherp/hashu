@@ -7,6 +7,29 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #306 Dashboard shows the last backup
+  - Each run recorded in ops-db: time, size, error
+  - Warns when it failed or none in 36 h
+- #305 Nightly encrypted backups to Backblaze B2
+  - Ops database and data volume; 30 days kept
+  - Opt-in `backup` service; restore command
+- #304 Lightning quotes sell from miners' offers
+  - Cheapest first with the mine's own stock; markup on top
+  - Sales held in ops-db; owed caps each offer
+- #303 Miner delivery counts kept in the ops database
+  - Added every 2 s and on shutdown; queued while it is down
+  - Old `miner-deliveries.jsonl` imported once
+- #301 Shared mine miners offer hashes at their own ask
+  - Capped at average hashrate × horizon
+  - `/v1/hashu/offers/{miner}`; operator `GET /api/offers`
+  - Kept in the ops database; off without one, paused while it is down
+- #296 Mine counts hashes each miner delivered
+  - Per redemption, kept across restarts
+  - Operator API: `GET /api/miner-deliveries`
+- #300 Supplier dashboard shows the operator app's icon
+- #299 Operator dashboard shows the operator app's icon
+  - Tab, login page and home screen shortcut
+
 ## 2026.1226.3
 
 - #294 Earlier redemption keeps its fastest rig in its first half

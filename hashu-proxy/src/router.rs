@@ -481,6 +481,10 @@ pub enum Serves {
     Operator,
     /// Orders from this registered supplier's mint only.
     Supplier(String),
+    /// Orders from the operator's own mint, as this registered miner of
+    /// the shared mine: tallied under its name, and not counted in the
+    /// operator's own hashrate (its hashes are sold through its offer).
+    Shared(String),
     /// None: the rig mines to its home pool and is never borrowed.
     Nobody,
 }
@@ -490,7 +494,7 @@ impl Serves {
     /// operator's, `Some(Some(name))` for a supplier's, `None` for none.
     fn mint(&self) -> Option<Option<String>> {
         match self {
-            Serves::Operator => Some(None),
+            Serves::Operator | Serves::Shared(_) => Some(None),
             Serves::Supplier(n) => Some(Some(n.clone())),
             Serves::Nobody => None,
         }
@@ -499,7 +503,7 @@ impl Serves {
     /// Whether a rig with this role may fill `r`.
     pub fn fits(&self, r: &Redemption) -> bool {
         match self {
-            Serves::Operator => r.supplier.is_none(),
+            Serves::Operator | Serves::Shared(_) => r.supplier.is_none(),
             Serves::Supplier(n) => r.supplier.as_deref() == Some(n.as_str()),
             Serves::Nobody => false,
         }
@@ -998,7 +1002,7 @@ impl Router {
                 rate: RigRate::new(now),
                 idle,
                 supplier: identity.map(|i| match &serves {
-                    Serves::Supplier(n) => n.clone(),
+                    Serves::Supplier(n) | Serves::Shared(n) => n.clone(),
                     _ => i.supplier,
                 }),
                 serves,
@@ -1142,7 +1146,7 @@ impl Router {
             }
             if b.supplier.is_none() {
                 b.supplier = Some(match &serves {
-                    Serves::Supplier(n) => n.clone(),
+                    Serves::Supplier(n) | Serves::Shared(n) => n.clone(),
                     _ => id.supplier,
                 });
             }
@@ -1201,6 +1205,9 @@ impl Router {
             return Serves::Operator;
         }
         if let Check::Verified(n) = self.registry.check(&i.supplier, i.secret.as_deref()) {
+            if self.registry.is_shared(&n) {
+                return Serves::Shared(n);
+            }
             return Serves::Supplier(n);
         }
         if open {
@@ -1254,6 +1261,25 @@ impl Router {
             .sum()
     }
 
+    /// Live hashrate (H/s) of each shared-mine miner's verified rigs, by
+    /// name: what each can offer against. Miners with no measured rig yet
+    /// are left out.
+    pub fn shared_miner_rates(&self) -> Vec<(String, f64)> {
+        let now = Instant::now();
+        let mut out: std::collections::BTreeMap<String, f64> = Default::default();
+        for b in self.lock().conns.values() {
+            if let (Serves::Shared(n), Some(r)) = (&b.serves, b.rate.rate(now)) {
+                *out.entry(n.clone()).or_default() += r;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// The registered suppliers and shared-mine miners.
+    pub fn registry(&self) -> &Arc<SupplierRegistry> {
+        &self.registry
+    }
+
     /// Summed measured hashrate (H/s) of rigs that fill the operator's own
     /// mint's orders: Hashu's rigs, or any unregistered rig when no operator
     /// worker is set. Home-pool-only and supplier rigs are not counted.
@@ -1297,7 +1323,7 @@ impl Router {
             let Some(k) = &b.supplier else { continue };
             let v = out.entry(k.clone()).or_insert_with(|| view(k));
             v.connections += 1;
-            v.verified |= matches!(b.serves, Serves::Supplier(_));
+            v.verified |= matches!(b.serves, Serves::Supplier(_) | Serves::Shared(_));
             v.hashrate += b.rate.rate(now).unwrap_or(0.0);
             if let Route::Home { upstream, .. } = &b.idle {
                 v.home_upstream = Some(upstream.clone());
@@ -1869,6 +1895,13 @@ impl RedemptionBinding for Router {
 
     fn hashrate_of(&self, conn: ConnectionId) -> Option<f64> {
         Router::hashrate_of(self, conn)
+    }
+
+    fn miner_of(&self, conn: ConnectionId) -> Option<String> {
+        self.lock()
+            .conns
+            .get(&conn)
+            .and_then(|b| b.supplier.clone())
     }
 }
 
@@ -3668,6 +3701,58 @@ mod tests {
 
     fn rig(router: &Router, user: &str, pw: &str) -> Assignment {
         router.assign_with(ConnectionId::next(), Some(&serde_json::json!([user, pw])))
+    }
+
+    #[test]
+    fn shared_mine_miners_fill_the_operators_orders_under_their_name() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone())
+            .with_home_pools(HomeConfig {
+                operator_worker: Some("hashu".into()),
+                operator_secret_sha256: Some(crate::suppliers::secret_hash("op")),
+                ..HomeConfig::default()
+            })
+            .with_suppliers(Arc::new(
+                SupplierRegistry::from_secrets([("alice", "a-secret"), ("bob", "b-secret")])
+                    .with_shared(["alice", "nobody"]),
+            ));
+        assert!(router.registry().is_shared("alice"));
+        assert!(!router.registry().is_shared("bob"));
+        open_for(&ledger, 1, Some("bob"));
+        open_for(&ledger, 2, None);
+        let alice = rig(&router, "alice.rig1", "pw=a-secret");
+        let bob = rig(&router, "bob.rig1", "pw=b-secret");
+        // Alice fills the operator's order; Bob only his own mine's.
+        assert_eq!(alice.route.redemption_id(), Some(rid(2)));
+        assert_eq!(bob.route.redemption_id(), Some(rid(1)));
+        let b: &dyn RedemptionBinding = &router;
+        assert_eq!(b.miner_of(alice.conn).as_deref(), Some("alice"));
+        // Her hashrate is hers, not the operator's.
+        warm(&router, alice.conn, 2.0, Instant::now());
+        assert_eq!(router.operator_hashrate(), 0.0);
+        assert!(router.operator_rig_rates().is_empty());
+        let rates = router.shared_miner_rates();
+        assert_eq!(rates.len(), 1);
+        assert_eq!(rates[0].0, "alice");
+        assert!((rates[0].1 / TH - 2.0).abs() < 0.2, "{rates:?}");
+        let s = router.suppliers();
+        assert!(s.iter().any(|v| v.supplier == "alice" && v.verified));
+    }
+
+    #[test]
+    fn a_rigs_miner_is_its_supplier_key() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = supplier_router(ledger.clone());
+        let alice = rig(
+            &router,
+            "alice.rig1",
+            "pw=a-secret,pool=public-pool.io:21496",
+        );
+        let other = rig(&router, "carol.rig2", "x");
+        let b: &dyn RedemptionBinding = &router;
+        assert_eq!(b.miner_of(alice.conn).as_deref(), Some("alice"));
+        assert_eq!(b.miner_of(other.conn).as_deref(), Some("carol"));
+        assert_eq!(b.miner_of(ConnectionId::next()), None);
     }
 
     #[test]

@@ -19,6 +19,11 @@
 //! - **outgoing**: refused. A Hashu mint sells computation and never pays
 //!   out bitcoin (ARCHITECTURE.md §1), so `TiH` can't be melted to a rail.
 //!
+//! A quote filled from shared mine miners' offers ([`TihPricer::price_quote`]
+//! returns fills) is handed out only once a [`SaleRecorder`] has held its
+//! fills, and the recorder is told when it is paid in full, so a miner's
+//! sale is never unrecorded.
+//!
 //! Limitation: the lookup id → TiH book is in memory. A quote created before
 //! a restart and paid after it is not credited automatically.
 
@@ -37,6 +42,7 @@ use cdk::nuts::CurrencyUnit;
 use cdk::Amount;
 use futures::stream::{BoxStream, StreamExt};
 
+use crate::offers::Fill;
 use crate::pricing::TihPricer;
 
 /// Book entries are pruned this long after their quote expires.
@@ -56,10 +62,32 @@ pub fn tih_unit() -> CurrencyUnit {
     CurrencyUnit::Custom(hashu_core::denom::UNIT_TIH.to_lowercase().into())
 }
 
+/// Keeps the miners' sales a quote makes (a shared mine's books).
+#[async_trait]
+pub trait SaleRecorder: Send + Sync + Debug {
+    /// Hold `fills` for quote `quote` (priced `price` in the rail's unit)
+    /// until it is paid or expires at `expiry` (Unix seconds). An error
+    /// refuses the quote.
+    async fn hold(
+        &self,
+        quote: &str,
+        amount_tih: u64,
+        price: u64,
+        fills: &[Fill],
+        expiry: Option<u64>,
+    ) -> Result<(), String>;
+
+    /// Quote `quote` was paid in full: its held fills are sold. Called
+    /// once or more per payment; must be idempotent.
+    async fn paid(&self, quote: &str);
+}
+
 /// What a mint quote sold, kept until its payment arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Sale {
     amount_tih: u64,
+    /// Miners' fills were held for it ([`SaleRecorder::hold`]).
+    held: bool,
     /// Price in the rail's unit.
     price: Amount<CurrencyUnit>,
     /// Unix expiry of the quote, if known.
@@ -82,8 +110,9 @@ impl Book {
     }
 
     /// Re-denominate a rail payment in `TiH`, or `None` if it isn't one of
-    /// ours or is too small to buy a single `TiH`.
-    fn translate(&self, payment: WaitPaymentResponse) -> Option<WaitPaymentResponse> {
+    /// ours or is too small to buy a single `TiH`. The flag: it paid in
+    /// full a quote with held fills.
+    fn translate(&self, payment: WaitPaymentResponse) -> Option<(WaitPaymentResponse, bool)> {
         let Some(sale) = self.get(&payment.payment_identifier) else {
             tracing::warn!(
                 id = ?payment.payment_identifier,
@@ -113,11 +142,15 @@ impl Book {
             );
             return None;
         }
-        Some(WaitPaymentResponse {
-            payment_identifier: payment.payment_identifier,
-            payment_amount: Amount::new(tih, tih_unit()),
-            payment_id: payment.payment_id,
-        })
+        let sold = sale.held && tih == sale.amount_tih;
+        Some((
+            WaitPaymentResponse {
+                payment_identifier: payment.payment_identifier,
+                payment_amount: Amount::new(tih, tih_unit()),
+                payment_id: payment.payment_id,
+            },
+            sold,
+        ))
     }
 }
 
@@ -143,6 +176,7 @@ pub struct TihIssuer {
     rail: DynMintPayment,
     rail_unit: CurrencyUnit,
     book: Arc<Book>,
+    recorder: Option<Arc<dyn SaleRecorder>>,
 }
 
 impl Debug for TihIssuer {
@@ -163,19 +197,42 @@ impl TihIssuer {
             rail,
             rail_unit,
             book: Arc::default(),
+            recorder: None,
         }
     }
 
-    /// Price `amount` (which must be in `TiH`) on the rail.
-    fn price(&self, amount: &Amount<CurrencyUnit>) -> Result<Amount<CurrencyUnit>, Error> {
+    /// Keep miners' sales with `recorder`; without one, quotes the pricer
+    /// fills from miners' offers are refused.
+    pub fn with_recorder(mut self, recorder: Arc<dyn SaleRecorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    /// Price `amount` (which must be in `TiH`) on the rail, with the
+    /// miners' fills it sells.
+    fn price(
+        &self,
+        amount: &Amount<CurrencyUnit>,
+    ) -> Result<(Amount<CurrencyUnit>, Vec<Fill>), Error> {
         if *amount.unit() != tih_unit() {
             return Err(Error::UnsupportedUnit);
         }
-        let price = self
+        let p = self
             .pricer
-            .price(amount.value())
+            .price_quote(amount.value())
             .map_err(|e| Error::Custom(format!("cannot price {} TiH: {e}", amount.value())))?;
-        Ok(Amount::new(price, self.rail_unit.clone()))
+        if !p.fills.is_empty() && self.recorder.is_none() {
+            return Err(Error::Custom(
+                "this rail cannot record miners' sales; try Lightning".into(),
+            ));
+        }
+        Ok((Amount::new(p.price, self.rail_unit.clone()), p.fills))
+    }
+
+    async fn sold(recorder: &Option<Arc<dyn SaleRecorder>>, id: &PaymentIdentifier) {
+        if let Some(r) = recorder {
+            r.paid(&id.to_string()).await;
+        }
     }
 }
 
@@ -214,25 +271,35 @@ impl MintPayment for TihIssuer {
         &self,
         options: IncomingPaymentOptions,
     ) -> Result<CreateIncomingPaymentResponse, Self::Err> {
-        let (rail_options, amount_tih, price, expiry) = match options {
+        let (rail_options, amount_tih, (price, fills), expiry) = match options {
             IncomingPaymentOptions::Bolt11(mut o) => {
                 let amount_tih = o.amount.value();
-                let price = self.price(&o.amount)?;
+                let (price, fills) = self.price(&o.amount)?;
                 o.amount = price.clone();
                 o.description
                     .get_or_insert_with(|| format!("Hashu: {amount_tih} TiH"));
                 let expiry = o.unix_expiry;
-                (IncomingPaymentOptions::Bolt11(o), amount_tih, price, expiry)
+                (
+                    IncomingPaymentOptions::Bolt11(o),
+                    amount_tih,
+                    (price, fills),
+                    expiry,
+                )
             }
             IncomingPaymentOptions::Custom(mut o) => {
                 let Some(amount) = o.amount.as_ref() else {
                     return Err(Error::Custom("a TiH quote must name an amount".into()));
                 };
                 let amount_tih = amount.value();
-                let price = self.price(amount)?;
+                let (price, fills) = self.price(amount)?;
                 o.amount = Some(price.clone());
                 let expiry = o.unix_expiry;
-                (IncomingPaymentOptions::Custom(o), amount_tih, price, expiry)
+                (
+                    IncomingPaymentOptions::Custom(o),
+                    amount_tih,
+                    (price, fills),
+                    expiry,
+                )
             }
             IncomingPaymentOptions::Bolt12(_) | IncomingPaymentOptions::Onchain(_) => {
                 return Err(Error::UnsupportedPaymentOption)
@@ -243,18 +310,33 @@ impl MintPayment for TihIssuer {
             .rail
             .create_incoming_payment_request(rail_options)
             .await?;
+        let expiry = response.expiry.or(expiry);
+        let held = !fills.is_empty();
+        if let (true, Some(r)) = (held, &self.recorder) {
+            r.hold(
+                &response.request_lookup_id.to_string(),
+                amount_tih,
+                price.value(),
+                &fills,
+                expiry,
+            )
+            .await
+            .map_err(|e| Error::Custom(format!("cannot sell from miners' offers now: {e}")))?;
+        }
         tracing::info!(
             amount_tih,
             price = %price.display_with_unit(),
             id = ?response.request_lookup_id,
+            miners = fills.len(),
             "TiH mint quote priced"
         );
         self.book.insert(
             response.request_lookup_id.clone(),
             Sale {
                 amount_tih,
+                held,
                 price,
-                expiry: response.expiry.or(expiry),
+                expiry,
             },
         );
         Ok(response)
@@ -278,18 +360,24 @@ impl MintPayment for TihIssuer {
 
     async fn wait_payment_event(&self) -> Result<BoxStream<'static, Event>, Self::Err> {
         let book = self.book.clone();
+        let recorder = self.recorder.clone();
         let events = self.rail.wait_payment_event().await?;
         Ok(events
             .filter_map(move |event| {
                 // TiH never pays out over a rail, so outgoing payment
                 // events can't belong to a TiH melt: drop them.
                 let translated = match event {
-                    Event::PaymentReceived(payment) => {
-                        book.translate(payment).map(Event::PaymentReceived)
-                    }
+                    Event::PaymentReceived(payment) => book.translate(payment),
                     _ => None,
                 };
-                async move { translated }
+                let recorder = recorder.clone();
+                async move {
+                    let (p, sold) = translated?;
+                    if sold {
+                        Self::sold(&recorder, &p.payment_identifier).await;
+                    }
+                    Some(Event::PaymentReceived(p))
+                }
             })
             .boxed())
     }
@@ -313,10 +401,14 @@ impl MintPayment for TihIssuer {
             .rail
             .check_incoming_payment_status(payment_identifier)
             .await?;
-        Ok(payments
-            .into_iter()
-            .filter_map(|p| self.book.translate(p))
-            .collect())
+        let mut out = Vec::new();
+        for (p, sold) in payments.into_iter().filter_map(|p| self.book.translate(p)) {
+            if sold {
+                Self::sold(&self.recorder, &p.payment_identifier).await;
+            }
+            out.push(p);
+        }
+        Ok(out)
     }
 
     async fn check_outgoing_payment(
@@ -456,6 +548,141 @@ mod tests {
             payment_amount: amount,
             payment_id: "p1".into(),
         }
+    }
+
+    /// Two sats per TiH, all of it sold by miner "alice".
+    #[derive(Debug)]
+    struct MinerPricer;
+
+    impl TihPricer for MinerPricer {
+        fn price(&self, amount_tih: u64) -> Result<u64, PricingError> {
+            Ok(2 * amount_tih)
+        }
+        fn price_quote(&self, amount_tih: u64) -> Result<crate::pricing::Priced, PricingError> {
+            Ok(crate::pricing::Priced {
+                price: 2 * amount_tih,
+                fills: vec![Fill {
+                    miner: "alice".into(),
+                    tih: amount_tih,
+                    ask_sats_per_eih: 600,
+                    msat: 1,
+                }],
+            })
+        }
+    }
+
+    /// Keeps what it is told; refuses holds when `refuse`.
+    #[derive(Debug, Default)]
+    struct Recorder {
+        refuse: bool,
+        held: Mutex<Vec<(String, u64, u64, usize)>>,
+        paid: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SaleRecorder for Recorder {
+        async fn hold(
+            &self,
+            quote: &str,
+            amount_tih: u64,
+            price: u64,
+            fills: &[Fill],
+            _expiry: Option<u64>,
+        ) -> Result<(), String> {
+            if self.refuse {
+                return Err("database down".into());
+            }
+            self.held
+                .lock()
+                .unwrap()
+                .push((quote.into(), amount_tih, price, fills.len()));
+            Ok(())
+        }
+        async fn paid(&self, quote: &str) {
+            self.paid.lock().unwrap().push(quote.into());
+        }
+    }
+
+    fn miner_issuer(recorder: Option<Arc<Recorder>>) -> (TihIssuer, Arc<FakeRail>) {
+        let rail = Arc::new(FakeRail::default());
+        let mut issuer = TihIssuer::new(Arc::new(MinerPricer), rail.clone(), CurrencyUnit::Sat);
+        if let Some(r) = recorder {
+            issuer = issuer.with_recorder(r);
+        }
+        (issuer, rail)
+    }
+
+    #[tokio::test]
+    async fn miners_sales_are_held_then_sold_when_paid_in_full() {
+        let rec = Arc::new(Recorder::default());
+        let (i, rail) = miner_issuer(Some(rec.clone()));
+        i.create_incoming_payment_request(bolt11(tih(10)))
+            .await
+            .unwrap();
+        let id = PaymentIdentifier::PaymentHash(HASH).to_string();
+        assert_eq!(*rec.held.lock().unwrap(), [(id.clone(), 10, 20, 1)]);
+        // Half paid: credited pro rata, not sold.
+        rail.paid
+            .lock()
+            .unwrap()
+            .push(paid(Amount::new(10, CurrencyUnit::Sat)));
+        let got = i
+            .check_incoming_payment_status(&PaymentIdentifier::PaymentHash(HASH))
+            .await
+            .unwrap();
+        assert_eq!(got[0].payment_amount, tih(5));
+        assert!(rec.paid.lock().unwrap().is_empty());
+        // Paid in full, seen by the stream and by a status check.
+        rail.paid.lock().unwrap()[0] = paid(Amount::new(20, CurrencyUnit::Sat));
+        let events: Vec<Event> = i.wait_payment_event().await.unwrap().collect().await;
+        assert_eq!(events.len(), 1);
+        i.check_incoming_payment_status(&PaymentIdentifier::PaymentHash(HASH))
+            .await
+            .unwrap();
+        assert_eq!(*rec.paid.lock().unwrap(), [id.clone(), id]);
+    }
+
+    #[tokio::test]
+    async fn miners_sales_need_a_recorder_that_takes_them() {
+        let (i, rail) = miner_issuer(None);
+        let e = i
+            .create_incoming_payment_request(bolt11(tih(10)))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("Lightning"), "{e}");
+        assert!(rail.asked.lock().unwrap().is_empty());
+
+        let rec = Arc::new(Recorder {
+            refuse: true,
+            ..Default::default()
+        });
+        let (i, _) = miner_issuer(Some(rec));
+        let e = i
+            .create_incoming_payment_request(bolt11(tih(10)))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("database down"), "{e}");
+        // Nothing to credit: the quote was never handed out.
+        assert!(i.book.get(&PaymentIdentifier::PaymentHash(HASH)).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_mines_own_stock_records_nothing() {
+        let rec = Arc::new(Recorder::default());
+        let (i, rail) = issuer(Some(2));
+        let i = i.with_recorder(rec.clone());
+        i.create_incoming_payment_request(bolt11(tih(10)))
+            .await
+            .unwrap();
+        rail.paid
+            .lock()
+            .unwrap()
+            .push(paid(Amount::new(20, CurrencyUnit::Sat)));
+        i.check_incoming_payment_status(&PaymentIdentifier::PaymentHash(HASH))
+            .await
+            .unwrap();
+        assert!(rec.held.lock().unwrap().is_empty());
+        assert!(rec.paid.lock().unwrap().is_empty());
     }
 
     #[test]

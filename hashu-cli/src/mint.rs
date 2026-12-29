@@ -1246,6 +1246,44 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         .rig_efficiency
         .persist_to(&eff_path)
         .with_context(|| format!("open {}", eff_path.display()))?;
+    // Hashes each miner delivered, for paying miners per hash: in the ops
+    // database when there is one (an old journal is imported once),
+    // otherwise journaled in the data dir.
+    let deliveries_path = args.data_dir.join("miner-deliveries.jsonl");
+    let ops_url = Some(args.ops_database_url.trim()).filter(|u| !u.is_empty());
+    let delivery_store = match ops_url {
+        Some(url) => {
+            let store = Arc::new(crate::deliveries_db::DeliveryStore::new(
+                url,
+                controls.miner_deliveries.clone(),
+            ));
+            store
+                .import_journal(&deliveries_path)
+                .with_context(|| format!("read {}", deliveries_path.display()))?;
+            tokio::spawn(store.clone().run());
+            Some(store)
+        }
+        None => {
+            controls
+                .miner_deliveries
+                .persist_to(&deliveries_path)
+                .with_context(|| format!("open {}", deliveries_path.display()))?;
+            None
+        }
+    };
+    // Shared mine offers live in the ops database; without one there is
+    // no shared mine.
+    if let Some(url) = ops_url {
+        let _ = controls
+            .backups
+            .set(Arc::new(crate::backups::BackupLog::new(url)));
+        let _ = controls
+            .offers
+            .set(Arc::new(crate::shared_mine::OfferStore::new(
+                url,
+                controls.miner_deliveries.clone(),
+            )));
+    }
     if controls.price_mode() == operator::PriceMode::Fixed
         && controls.fixed_msat_per_pih().is_none()
     {
@@ -1255,10 +1293,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // follows; the GUI can switch between them while the mint runs.
     let oracle: Arc<dyn HashpriceOracle + Send + Sync> =
         Arc::new(operator::ControlledOracle(controls.clone()));
-    let sats_controlled = Arc::new(ControlledPricer::new(
-        Arc::new(sats_pricer(&oracle, None)),
-        controls.clone(),
-    ));
+    // Lightning also sells from shared mine miners' offers, when there
+    // are any (its issuer records their sales).
+    let sats_controlled = Arc::new(
+        ControlledPricer::new(Arc::new(sats_pricer(&oracle, None)), controls.clone())
+            .selling_offers(),
+    );
     let mut usdt_controlled: Option<Arc<ControlledPricer>> = None;
 
     // ---- mint ---------------------------------------------------------
@@ -1405,7 +1445,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         fake_lightning = kind == "fake";
         phoenixd = kind == "phoenixd";
         sweep_node = Some(node.clone());
-        let issuer = TihIssuer::new(sats_controlled.clone(), node, CurrencyUnit::Sat);
+        let mut issuer = TihIssuer::new(sats_controlled.clone(), node, CurrencyUnit::Sat);
+        if let Some(store) = controls.offers.get() {
+            issuer = issuer.with_recorder(store.clone());
+        }
         builder = add_lightning_issuance(builder, issuer, limits)
             .await
             .context("register Lightning rail")?;
@@ -1739,6 +1782,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     }
     // When waiting redemptions should get a rig, for the wallet.
     let _ = checkout.router.set(router.clone());
+    // Shared mine miners' averages, for their offers' caps.
+    tokio::spawn(crate::shared_mine::observe_forever(checkout.clone()));
     // Whether each mint's rigs are down, for pausing its redemptions.
     {
         let r = router.clone();
@@ -1998,7 +2043,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let reliability_recorder = reliability.recorder();
     let crediter = Arc::new(
         ShareCrediter::with_audit(ledger.clone(), audit.clone())
-            .with_reliability(reliability_recorder.clone()),
+            .with_reliability(reliability_recorder.clone())
+            .with_deliveries(controls.miner_deliveries.clone()),
     );
     tokio::spawn(reliability.clone().run());
     tokio::spawn(reliability.clone().run_inbox());
@@ -2158,6 +2204,15 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 tracing::warn!(error = %format!("{e:#}"), "could not save the dashboard feed")
             }
             Err(_) => tracing::warn!("saving the dashboard feed timed out"),
+        }
+    }
+    if let Some(d) = &delivery_store {
+        match tokio::time::timeout(Duration::from_secs(5), d.flush()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %format!("{e:#}"), "could not save miner deliveries")
+            }
+            Err(_) => tracing::warn!("saving miner deliveries timed out"),
         }
     }
     if let Err(e) = reliability_recorder.save() {
