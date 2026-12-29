@@ -7,7 +7,7 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-- #PRNUM Miner delivery counts kept in the ops database
+- #303 Miner delivery counts kept in the ops database
   - Added every 2 s and on shutdown; queued while it is down
   - Old `miner-deliveries.jsonl` imported once
 - #301 Shared mine miners offer hashes at their own ask
