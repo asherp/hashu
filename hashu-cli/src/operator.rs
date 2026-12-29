@@ -156,13 +156,15 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use cdk::mint::Mint;
-use hashu_core::denom::{msat_per_pih_from_sats_per_ths, sats_per_th_day, TIH_PER_PIH};
+use hashu_core::denom::{
+    msat_per_pih_from_sats_per_ths, sats_per_th_day, TIH_PER_EIH, TIH_PER_PIH,
+};
 use hashu_core::hashprice::{HashpriceOracle, HashpriceSample};
 use hashu_core::redemption::{RedemptionLedger, HASHES_PER_TIH};
 use hashu_mint::capacity::{rental_from_json, CapacityBook};
 use hashu_mint::heat;
 use hashu_mint::payment::tih_unit;
-use hashu_mint::pricing::{PricingError, TihPricer};
+use hashu_mint::pricing::{Priced, PricingError, TihPricer};
 use hashu_proxy::control::{route as control_route, ControlState};
 use hashu_proxy::deliveries::MinerDeliveries;
 use hashu_proxy::efficiency::RigEfficiency;
@@ -1102,6 +1104,8 @@ pub struct ControlledPricer {
     controls: Arc<MintControls>,
     /// False for a rail with its own fixed price (`--usdt-per-pih`).
     follows_hashprice: bool,
+    /// Lightning: fills quotes from shared mine miners' offers too.
+    sells_offers: bool,
 }
 
 impl fmt::Debug for ControlledPricer {
@@ -1119,7 +1123,16 @@ impl ControlledPricer {
             inner,
             controls,
             follows_hashprice: true,
+            sells_offers: false,
         }
+    }
+
+    /// Fill mint quotes from shared mine miners' offers as well as the
+    /// mine's own stock ([`TihPricer::price_quote`]). Only for a rail in
+    /// sats whose issuer records the miners' sales (Lightning).
+    pub fn selling_offers(mut self) -> Self {
+        self.sells_offers = true;
+        self
     }
 
     /// A rail with its own fixed price: the markup always applies.
@@ -1157,6 +1170,68 @@ impl TihPricer for ControlledPricer {
             self.controls.capacity.check(amount_tih, now_ms())?;
         }
         self.quote(amount_tih)
+    }
+
+    /// With shared mine offers to sell from, fill from the cheapest price
+    /// up: the mine's own stock at its price, each miner at its ask plus
+    /// the markup. Otherwise [`Self::price`].
+    fn price_quote(&self, amount_tih: u64) -> Result<Priced, PricingError> {
+        let own = || {
+            Ok(Priced {
+                price: self.price(amount_tih)?,
+                fills: Vec::new(),
+            })
+        };
+        if !self.sells_offers || crate::epochs::FUTURE_EPOCH_QUOTE.try_with(|_| ()).is_ok() {
+            return own();
+        }
+        if self.controls.issuance_paused() {
+            return Err(PricingError::Paused);
+        }
+        let now = now_ms();
+        let Some(miners) = self
+            .controls
+            .offers
+            .get()
+            .and_then(|s| s.fresh_views(now))
+            .map(|v| {
+                v.into_iter()
+                    .filter(|v| v.available_tih > 0)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+        else {
+            return own();
+        };
+        let stock = self.quote(TIH_PER_EIH).ok().map(|per_eih| {
+            let left = self
+                .controls
+                .capacity
+                .snapshot(now)
+                .available_tih
+                .unwrap_or(u64::MAX);
+            (per_eih, left)
+        });
+        let Some(f) = hashu_mint::offers::fill_with_stock(
+            &miners,
+            self.controls.markup_bps(),
+            stock,
+            amount_tih,
+        ) else {
+            let available = miners
+                .iter()
+                .map(|v| v.available_tih)
+                .chain(stock.map(|(_, l)| l))
+                .fold(0u64, u64::saturating_add);
+            return Err(PricingError::SoldOut {
+                requested: amount_tih,
+                available,
+            });
+        };
+        Ok(Priced {
+            price: f.msat.div_ceil(1000).max(1),
+            fills: f.fills,
+        })
     }
 }
 

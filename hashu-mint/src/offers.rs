@@ -33,8 +33,8 @@ pub struct Offer {
     pub miner: String,
     /// Whole sats per EiH (2^60 hashes).
     pub ask_sats_per_eih: u64,
-    /// The most TiH the miner wants to sell; `None`: as much as the cap
-    /// allows.
+    /// The most TiH the miner wants sold and not yet delivered at once;
+    /// `None`: as much as the cap allows.
     pub max_tih: Option<u64>,
     /// When the offer was set, ms since the Unix epoch.
     pub set_ms: u64,
@@ -51,7 +51,7 @@ pub struct OfferView {
     pub cap_tih: u64,
     /// Sold and not yet delivered.
     pub owed_tih: u64,
-    /// What it can sell now: `min(max_tih, cap − owed)`.
+    /// What it can sell now: `min(max_tih, cap) − owed`.
     pub available_tih: u64,
 }
 
@@ -118,8 +118,9 @@ pub fn view(offer: Offer, average_ths: f64, horizon_hours: f64, owed_tih: u64) -
     } else {
         0
     };
-    let room = cap_tih.saturating_sub(owed_tih);
-    let available_tih = offer.max_tih.map_or(room, |m| m.min(room));
+    // The most outstanding at once: cap, or the miner's own max if lower.
+    let limit = offer.max_tih.map_or(cap_tih, |m| m.min(cap_tih));
+    let available_tih = limit.saturating_sub(owed_tih);
     OfferView {
         offer,
         average_ths,
@@ -174,12 +175,140 @@ pub fn walk(views: &[OfferView], amount_tih: u64) -> Option<Walk> {
     })
 }
 
+/// A quote filled from the mine's own stock and its miners' offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedFill {
+    /// What the buyer pays, msat: the stock's part at its price, the
+    /// miners' parts at their asks plus the markup.
+    pub msat: u64,
+    /// The miners' parts at their own asks (what they are paid).
+    pub fills: Vec<Fill>,
+    /// TiH from the mine's own stock.
+    pub stock_tih: u64,
+}
+
+/// Fill `amount_tih` from the cheapest price up, the mine's own stock
+/// (`stock`: its price in sats/EiH, as the buyer pays it, and the TiH it
+/// has left) competing with each miner's ask plus `markup_bps` (the mine's
+/// markup goes on top, so miners get exactly their ask). Ties go to the
+/// stock. `None` when the two together can't cover it.
+pub fn fill_with_stock(
+    miners: &[OfferView],
+    markup_bps: i64,
+    stock: Option<(u64, u64)>,
+    amount_tih: u64,
+) -> Option<SharedFill> {
+    // A discount (negative markup) never takes a price below 1 sat/EiH.
+    let factor = (10_000 + markup_bps.max(-9_999)) as u128;
+    let up = |ask: u64| -> u64 {
+        let v = (ask as u128 * factor).div_ceil(10_000);
+        u64::try_from(v).unwrap_or(u64::MAX).max(1)
+    };
+    let mut book: Vec<OfferView> = miners
+        .iter()
+        .filter(|v| !v.offer.miner.is_empty())
+        .map(|v| {
+            let mut v = v.clone();
+            v.offer.ask_sats_per_eih = up(v.offer.ask_sats_per_eih);
+            v
+        })
+        .collect();
+    if let Some((price, left)) = stock.filter(|(p, l)| *p > 0 && *l > 0) {
+        book.push(OfferView {
+            offer: Offer {
+                // No miner is named "" (see `validate`).
+                miner: String::new(),
+                ask_sats_per_eih: price,
+                max_tih: None,
+                set_ms: 0,
+            },
+            average_ths: 0.0,
+            cap_tih: left,
+            owed_tih: 0,
+            available_tih: left,
+        });
+    }
+    let w = walk(&book, amount_tih)?;
+    let asks: std::collections::HashMap<&str, u64> = miners
+        .iter()
+        .map(|v| (v.offer.miner.as_str(), v.offer.ask_sats_per_eih))
+        .collect();
+    let mut stock_tih = 0;
+    let mut fills = Vec::new();
+    for f in w.fills {
+        if f.miner.is_empty() {
+            stock_tih += f.tih;
+            continue;
+        }
+        let ask = asks[f.miner.as_str()];
+        fills.push(Fill {
+            msat: msat_for_tih_at_sats_per_eih(f.tih, ask)?,
+            miner: f.miner,
+            tih: f.tih,
+            ask_sats_per_eih: ask,
+        });
+    }
+    Some(SharedFill {
+        msat: w.msat,
+        fills,
+        stock_tih,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hashu_core::denom::TIH_PER_EIH;
 
     const HOUR_MS: u64 = 3_600_000;
+
+    fn avail(m: &str, ask: u64, n: u64) -> OfferView {
+        OfferView {
+            offer: offer(m, ask, None, 1),
+            average_ths: 1.0,
+            cap_tih: n,
+            owed_tih: 0,
+            available_tih: n,
+        }
+    }
+
+    #[test]
+    fn stock_and_miners_fill_cheapest_first_with_markup_on_top() {
+        let e = TIH_PER_EIH;
+        // 10% markup: alice's 500 sells at 550, bob's 700 at 770; the
+        // mine's stock at 600 sits between them.
+        let miners = [avail("bob", 700, e), avail("alice", 500, e / 2)];
+        let f = fill_with_stock(&miners, 1_000, Some((600, e / 4)), e).unwrap();
+        assert_eq!(f.stock_tih, e / 4);
+        assert_eq!(f.fills.len(), 2);
+        assert_eq!(
+            (f.fills[0].miner.as_str(), f.fills[0].tih),
+            ("alice", e / 2)
+        );
+        // Miners are paid their own ask.
+        assert_eq!(f.fills[0].ask_sats_per_eih, 500);
+        assert_eq!(f.fills[0].msat, 250_000);
+        assert_eq!((f.fills[1].miner.as_str(), f.fills[1].tih), ("bob", e / 4));
+        assert_eq!(f.fills[1].msat, 175_000);
+        // Buyer: 275 + 150 + 192.5 sats.
+        assert_eq!(f.msat, 275_000 + 150_000 + 192_500);
+
+        // A tie goes to the stock; without stock, miners alone.
+        let tie = fill_with_stock(&[avail("alice", 600, e)], 0, Some((600, e)), 10).unwrap();
+        assert_eq!((tie.stock_tih, tie.fills.len()), (10, 0));
+        let alone = fill_with_stock(&miners, 0, None, 10).unwrap();
+        assert_eq!(alone.fills[0].miner, "alice");
+        // Not enough, or a price of 0 or no stock left: no fill from it.
+        assert!(fill_with_stock(&miners, 0, Some((600, 1)), 2 * e).is_none());
+        assert_eq!(
+            fill_with_stock(&miners, 0, Some((0, e)), 10)
+                .unwrap()
+                .stock_tih,
+            0
+        );
+        // An offer with no name can't pose as the stock.
+        assert!(fill_with_stock(&[avail("", 1, e)], 0, None, 10).is_none());
+    }
 
     fn offer(m: &str, ask: u64, max: Option<u64>, set_ms: u64) -> Offer {
         Offer {

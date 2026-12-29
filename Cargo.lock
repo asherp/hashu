@@ -1905,6 +1905,7 @@ name = "hashu"
 version = "2026.1226.3"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bcrypt",
