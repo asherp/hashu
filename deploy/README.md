@@ -320,6 +320,41 @@ To move an existing phoenixd wallet (e.g. the one overpay uses) instead,
 put its words in `PHOENIXD_SEED` **before the first start**. Running the
 same seed in two phoenixd instances at once is unsafe; stop the other one.
 
+### Off-droplet backups
+
+`deploy.sh` keeps a copy of the data volume before each deploy, but on the
+droplet itself. The `backup` service sends one off it every night: a dump
+of the ops database (what shared mine miners are owed, their delivered
+hashes, offers, the dashboard feed) and the data volume (`mint.sqlite`,
+the share log, journals, the mint seed), each encrypted with your
+passphrase, to a [Backblaze B2](https://www.backblaze.com/cloud-storage)
+bucket. It keeps 30 days.
+
+1. In Backblaze: create a private bucket, then an application key limited
+   to that bucket (read and write).
+2. In `.env`: `HASHU_BACKUP_B2_KEY_ID`, `HASHU_BACKUP_B2_APP_KEY`,
+   `HASHU_BACKUP_B2_BUCKET`, and `HASHU_BACKUP_PASSPHRASE`
+   (`openssl rand -hex 32`). Keep the passphrase somewhere off the droplet
+   too: without it nothing restores.
+3. Start it and take a first backup now:
+
+```bash
+docker compose --profile backup up -d backup
+docker compose --profile backup run --rm backup once
+docker compose logs backup     # "saved 20261229T090000Z (... KB ops, ... KB data)"
+```
+
+To restore one (names are UTC times, as in the bucket):
+
+```bash
+docker compose --profile backup run --rm -v "$PWD/restore:/restore" backup restore 20261229T090000Z /restore
+# restore/ops.dump: pg_restore -d hashu_ops into ops-db
+# restore/data.tar.gz: untar into the hashu_data volume, with hashu stopped
+```
+
+`HASHU_BACKUP_AT` (UTC, default `09:00`) and `HASHU_BACKUP_KEEP_DAYS`
+(default 30) change when and how long.
+
 ## 5. First payments, fee credit and the channel
 
 **The mint absorbs its LSP's fees.** A buyer who pays the advertised
