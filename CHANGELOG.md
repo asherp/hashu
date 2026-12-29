@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #308 Back up now from the dashboard
+  - Backups also hold phoenixd's seed and .env
+
 ## 2026.1229.1
 
 - #306 Dashboard shows the last backup

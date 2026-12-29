@@ -280,7 +280,8 @@ services:
     restart: unless-stopped
 
   # Off-droplet backups (opt-in: `--profile backup`): every night the ops
-  # database and the mine's data volume, encrypted, to Backblaze B2. See
+  # database, the mine's data volume, phoenixd's datadir and .env,
+  # encrypted, to Backblaze B2. See
   # deploy/backup.sh and README "Off-droplet backups".
   backup:
     logging: *logging
@@ -304,6 +305,9 @@ services:
     volumes:
       - ./backup.sh:/etc/hashu/backup.sh:ro
       - hashu_data:/data:ro
+      # phoenixd's seed and channels, and the settings: a new server needs both.
+      - phoenixd_data:/phoenixd:ro
+      - ./.env:/env/.env:ro
     # Reaches ops-db; B2 over the internet.
     networks: [backend]
     restart: unless-stopped
