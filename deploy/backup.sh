@@ -93,11 +93,11 @@ backup_once() { # name
   # everything else as is.
   snapshot "$DATA" "$dir/data" '*.sqlite' "$dir/data.tar.gz"
   files="ops.dump data.tar.gz"
-  # phoenixd's datadir: seed.dat (recovers the node's sats) and its
-  # channel database (*.db, SQLite).
+  # phoenixd's datadir: seed.dat (recovers the node's sats), phoenix.conf
+  # and its database (*.db, SQLite: payment history). Not its logs.
   if [ -d "$PHOENIXD" ]; then
     mkdir -p "$dir/phoenixd"
-    snapshot "$PHOENIXD" "$dir/phoenixd" '*.db' "$dir/phoenixd.tar.gz"
+    snapshot "$PHOENIXD" "$dir/phoenixd" '*.db' "$dir/phoenixd.tar.gz" '*.log'
     files="$files phoenixd.tar.gz"
   fi
   # deploy/.env: every setting and password a new server needs.
@@ -118,16 +118,19 @@ backup_once() { # name
   echo "$bytes" >"$WORK.bytes"
 }
 
-# tar.gz of SRC into OUT, with each file matching GLOB (SQLite) copied by
-# its own backup API (safe while open) through TMP, the rest as is.
-snapshot() { # src tmp glob out
+# tar.gz of SRC into OUT (without files matching SKIP), staged in TMP: each file matching GLOB (SQLite)
+# copied with its own backup API (safe while open), the rest as is. Plain
+# create and extract only: the service's tar is BusyBox (no -r append).
+snapshot() { # src tmp glob out [skip]
+  tar -C "$1" --exclude="$3" --exclude="$3-wal" --exclude="$3-shm" --exclude="$3-journal" \
+    --exclude="${5:-$3}" -cf "$2.tar" .
+  tar -C "$2" -xf "$2.tar"
+  rm -f "$2.tar"
   for db in "$1"/$3; do
     [ -e "$db" ] || continue
     sqlite3 "$db" ".backup '$2/$(basename "$db")'"
   done
-  tar -C "$1" --exclude="$3" --exclude="$3-wal" --exclude="$3-shm" --exclude="$3-journal" -cf "${4%.gz}" .
-  tar -C "$2" -rf "${4%.gz}" .
-  gzip "${4%.gz}"
+  tar -C "$2" -czf "$4" .
 }
 
 now_ms() { echo "$(date -u +%s)000"; }

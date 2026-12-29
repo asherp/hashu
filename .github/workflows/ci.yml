@@ -306,6 +306,8 @@ jobs:
         run: shellcheck deploy/*.sh deploy/tests/*.sh
       - name: Tests
         run: deploy/tests/run.sh
+      - name: Backup in the service's real image (BusyBox tar, real Postgres)
+        run: deploy/tests/backup-alpine.sh
       - name: Compose file renders with the example settings
         run: |
           cp deploy/.env.example /tmp/ci.env
