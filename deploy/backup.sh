@@ -21,6 +21,9 @@
 #   HASHU_BACKUP_KEEP_DAYS    days kept in the bucket (default 30)
 #   PGHOST, PGUSER, PGDATABASE, PGPASSWORD   the ops database
 #   HASHU_BACKUP_DATA         the data volume, mounted read-only (/data)
+#
+# Each run is recorded in the ops database (table `backups`: when, size,
+# error) for the dashboard and the operator app.
 set -eu
 
 DATA=${HASHU_BACKUP_DATA:-/data}
@@ -68,8 +71,10 @@ seconds_until() {
   echo $((at - now))
 }
 
-backup_once() {
-  name=$(date -u +%Y%m%dT%H%M%SZ)
+# Back up as NAME. Run as its own process (`_run`) so any failed step
+# stops it: `set -e` doesn't hold inside a function called from `||`.
+backup_once() { # name
+  name=$1
   dir="$WORK/$name"
   rm -rf "$WORK"
   mkdir -p "$dir/data"
@@ -88,10 +93,54 @@ backup_once() {
   encrypt "$dir/data.tar.gz" "$dir/data.tar.gz.enc"
   rclone copyto "$dir/ops.dump.enc" "$(remote)/$name/ops.dump.enc"
   rclone copyto "$dir/data.tar.gz.enc" "$(remote)/$name/data.tar.gz.enc"
+  bytes=$(($(wc -c <"$dir/ops.dump.enc") + $(wc -c <"$dir/data.tar.gz.enc")))
   log "saved $name ($(du -k "$dir/ops.dump.enc" | cut -f1) KB ops, $(du -k "$dir/data.tar.gz.enc" | cut -f1) KB data)"
   rclone delete --min-age "${KEEP}d" "$(remote)"
   rclone rmdirs --leave-root "$(remote)"
   rm -rf "$WORK"
+  echo "$bytes" >"$WORK.bytes"
+}
+
+now_ms() { echo "$(date -u +%s)000"; }
+
+# Add a run to the ops database's `backups` table (hashu-cli/src/backups.rs
+# reads it; keep the two schemas the same). A failure here is only logged.
+record() { # name started_ms ok bytes error
+  psql -X -q -v ON_ERROR_STOP=1 -v name="$1" -v started="$2" -v finished="$(now_ms)" \
+    -v ok="$3" -v bytes="$4" -v err="$5" >/dev/null <<'SQL' || log "could not record $1 in the ops database"
+SET client_min_messages = warning;
+CREATE TABLE IF NOT EXISTS backups (
+    name TEXT PRIMARY KEY,
+    started_ms BIGINT NOT NULL,
+    finished_ms BIGINT NOT NULL,
+    ok BOOLEAN NOT NULL,
+    bytes BIGINT,
+    error TEXT
+);
+INSERT INTO backups VALUES (:'name', :'started', :'finished', :'ok',
+    NULLIF(:'bytes', '')::BIGINT, NULLIF(:'err', ''))
+ON CONFLICT (name) DO UPDATE SET finished_ms = EXCLUDED.finished_ms,
+    ok = EXCLUDED.ok, bytes = EXCLUDED.bytes, error = EXCLUDED.error;
+SQL
+}
+
+# One backup, recorded either way; fails if the backup did.
+run_once() {
+  name=$(date -u +%Y%m%dT%H%M%SZ)
+  started=$(now_ms)
+  errf="$WORK.err"
+  rm -f "$errf" "$WORK.bytes"
+  if /bin/sh "$0" _run "$name" 2>"$errf"; then
+    cat "$errf" >&2
+    record "$name" "$started" true "$(cat "$WORK.bytes" 2>/dev/null)" ""
+    rm -f "$errf" "$WORK.bytes"
+  else
+    cat "$errf" >&2
+    err=$(grep -v '^[[:space:]]*$' "$errf" | tail -n 1 | cut -c1-300)
+    record "$name" "$started" false "" "${err:-backup failed}"
+    rm -rf "$WORK" "$errf"
+    return 1
+  fi
 }
 
 restore() { # name dir
@@ -110,7 +159,8 @@ restore() { # name dir
 main() {
   require
   case ${1:-loop} in
-    once) backup_once ;;
+    once) run_once ;;
+    _run) backup_once "$2" ;;
     restore) restore "${2:-}" "${3:-}" ;;
     loop)
       while :; do
@@ -118,7 +168,7 @@ main() {
         log "next backup at $AT UTC, in ${wait}s"
         sleep "$wait"
         # A failed night is logged and tried again the next.
-        backup_once || log "backup failed; next try tomorrow"
+        run_once || log "backup failed; next try tomorrow"
       done
       ;;
     *) die "unknown command: $1" ;;

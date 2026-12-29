@@ -1275,6 +1275,9 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // no shared mine.
     if let Some(url) = ops_url {
         let _ = controls
+            .backups
+            .set(Arc::new(crate::backups::BackupLog::new(url)));
+        let _ = controls
             .offers
             .set(Arc::new(crate::shared_mine::OfferStore::new(
                 url,

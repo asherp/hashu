@@ -254,11 +254,21 @@ cat >"$B/bin/rclone" <<'STUB'
 #!/bin/sh
 # b2:bucket/path -> $BUCKET_DIR/bucket/path
 map() { printf '%s' "$1" | sed "s|^b2:|$BUCKET_DIR/|"; }
+[ -z "${RCLONE_FAIL:-}" ] || { echo "rclone: $RCLONE_FAIL" >&2; exit 1; }
 case $1 in
   copyto) mkdir -p "$(dirname "$(map "$3")")"; cp "$(map "$2")" "$(map "$3")" ;;
   delete) echo "delete $*" >>"$BUCKET_DIR/calls" ;;
   rmdirs) ;;
 esac
+STUB
+cat >"$B/bin/psql" <<'STUB'
+#!/bin/sh
+# Keeps each run's -v values, one line per run: name=… ok=… bytes=… err=…
+line=""
+while [ $# -gt 0 ]; do [ "$1" = -v ] && { shift; line="$line $1"; }; shift; done
+cat >/dev/null
+[ -z "${PSQL_FAIL:-}" ] || exit 2
+echo "$line" >>"$BUCKET_DIR/runs"
 STUB
 chmod +x "$B/bin/"*
 echo seed >"$B/data/seed"
@@ -272,7 +282,12 @@ out=$(bk sh "$DEPLOY/backup.sh" once 2>&1); code=$?
 bname=$(find "$B/bucket/bkt/hashu" -mindepth 1 -maxdepth 1 -printf "%f\n" 2>/dev/null | head -1)
 check "backup: once saves the ops dump and the data volume, encrypted" eval '[ $code -eq 0 ] && [ -s "$B/bucket/bkt/hashu/$bname/ops.dump.enc" ] && [ -s "$B/bucket/bkt/hashu/$bname/data.tar.gz.enc" ] && ! grep -q seed "$B/bucket/bkt/hashu/$bname/data.tar.gz.enc"'
 check "backup: old backups are pruned after the kept days" eval 'grep -q "delete --min-age 30d b2:bkt/hashu" "$B/bucket/calls"'
-check "backup: work files are removed" eval '[ ! -e "$B/work" ]'
+check "backup: work files are removed" eval '[ ! -e "$B/work" ] && [ ! -e "$B/work.err" ] && [ ! -e "$B/work.bytes" ]'
+check "backup: a good run is recorded with its size" eval 'grep -q "name=$bname .*ok=true bytes=[1-9][0-9]* err=$" "$B/bucket/runs"'
+out=$(bk env RCLONE_FAIL="401 unauthorized" sh "$DEPLOY/backup.sh" once 2>&1); code=$?
+check "backup: a failed run fails, says why, and is recorded with the error" eval '[ $code -eq 1 ] && [[ "$out" == *"401 unauthorized"* ]] && tail -n 1 "$B/bucket/runs" | grep -q "ok=false bytes= err=rclone: 401 unauthorized" && [ ! -e "$B/work" ]'
+out=$(bk env PSQL_FAIL=1 sh "$DEPLOY/backup.sh" once 2>&1); code=$?
+check "backup: a run the database can't record still backs up" eval '[ $code -eq 0 ] && [[ "$out" == *"could not record"* ]]'
 out=$(bk sh "$DEPLOY/backup.sh" restore "$bname" "$B/restored" 2>&1); code=$?
 check "backup: restore decrypts what was saved" eval '[ $code -eq 0 ] && [ "$(cat "$B/restored/ops.dump")" = "ops rows" ] && tar -xzOf "$B/restored/data.tar.gz" ./seed | grep -qx seed && tar -xzOf "$B/restored/data.tar.gz" ./mint.sqlite | grep -qx db'
 out=$(bk env HASHU_BACKUP_PASSPHRASE=wrong sh "$DEPLOY/backup.sh" restore "$bname" "$B/bad" 2>&1); code=$?
