@@ -308,6 +308,15 @@ td.num, th.num { text-align: right; }
       </div>
       <p class="note" id="rigrec-note">Each rig's connect and disconnect times and the IP address it connected from are kept in the ops database as an audit trail for disputes and operations, then deleted this many days after the session ends. The service terms state 90 days by default; tell your miners if you change it.</p>
     </section>
+
+    <section class="card" aria-labelledby="h-backup" id="backup-card" hidden>
+      <div class="card-head">
+        <h2 id="h-backup">Backups</h2>
+        <span class="pill rail" id="backup-pill">not set up</span>
+      </div>
+      <dl class="kv" id="backup"></dl>
+      <p class="note" id="backup-note"></p>
+    </section>
   </div>
 </div>
 
@@ -1296,6 +1305,7 @@ function render () {
     if (!state.mrrDirty && document.activeElement !== $('mrr-ids')) $('mrr-ids').value = (acct.rental_ids || []).join(', ')
   }
   renderNicehash(op)
+  renderBackups(op)
 
   const h = op.heat
   if (h) {
@@ -1597,6 +1607,25 @@ $('manual-rows').addEventListener('click', (ev) => {
 })
 $('live-hours').addEventListener('input', () => { state.liveDirty = true })
 $('mrr-ids').addEventListener('input', () => { state.mrrDirty = true })
+function renderBackups (op) {
+  const b = op.backups
+  $('backup-card').hidden = !b
+  if (!b) return
+  const ago = (ms) => `${fmtDur(Math.max(0, op.now_ms - ms) / 1000)} ago`
+  const size = (n) => n == null ? '' : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`
+  const last = b.last, ok = b.last_ok, pill = $('backup-pill')
+  pill.className = 'pill ' + (b.error || b.warning ? 'off' : last ? 'on' : 'rail')
+  pill.textContent = b.error ? 'unknown' : b.warning === 'failed' ? 'failed' : b.warning === 'late' ? 'late' : last ? 'ok' : 'not set up'
+  $('backup').innerHTML = b.error ? '' : kv([
+    ['Last backup', ok ? `${ago(ok.finished_ms)} <span class="sub">${esc(size(ok.bytes))}</span>` : 'none yet'],
+    ...(last && !last.ok ? [['Last try', `<span style="color:var(--bad)">failed ${ago(last.finished_ms)}: ${esc(last.error || '')}</span>`]] : [])
+  ])
+  $('backup').style.display = b.error || !last ? 'none' : ''
+  $('backup-note').innerHTML = b.error ? `Can't read backups: ${esc(b.error)}.`
+    : !last ? 'No backup has run. Set the <span class="mono">HASHU_BACKUP_*</span> settings and start the <span class="mono">backup</span> service (deploy/README.md, “Off-droplet backups”).'
+    : b.warning === 'late' ? 'None in 36 hours. Check the <span class="mono">backup</span> service.'
+    : 'Nightly, encrypted, to Backblaze B2.'
+}
 function renderNicehash (op) {
   const nh = op.nicehash || {}, c = nh.last_check
   $('nh-pill').textContent = !nh.connected ? 'not set' : c && c.error ? 'check failed' : 'set'

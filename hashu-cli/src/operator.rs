@@ -42,6 +42,8 @@
 //!   owed and TiH available to sell (see `hashu_mint::capacity`).
 //! - `GET /api/operator` also carries `heat`: the heat the hashrate turned
 //!   into, estimated as work × J/TH (see `hashu_mint::heat`).
+//! - `GET /api/operator` also carries `backups`: the last off-droplet
+//!   backup and a warning if it failed or is late (see [`crate::backups`]).
 //! - `GET /api/mrr`: whether MRR rental sync is connected, from env or the
 //!   GUI, the key's last 4 characters and the rental filter (never the
 //!   secret). `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
@@ -293,6 +295,9 @@ pub struct MintControls {
     /// Shared mine miners' offers in the ops database (see
     /// [`crate::shared_mine`]); unset without one.
     pub offers: std::sync::OnceLock<Arc<crate::shared_mine::OfferStore>>,
+    /// The backup job's runs in the ops database (see
+    /// [`crate::backups`]); unset without one.
+    pub backups: std::sync::OnceLock<Arc<crate::backups::BackupLog>>,
     /// The designated pool for expired epochs as the operator set it (see
     /// [`crate::expired`]). Unset: the environment's, if any.
     expired_pool: Mutex<Option<ExpiredPoolSetting>>,
@@ -492,6 +497,7 @@ impl MintControls {
             rig_efficiency: Arc::new(RigEfficiency::new()),
             miner_deliveries: Arc::new(MinerDeliveries::new()),
             offers: std::sync::OnceLock::new(),
+            backups: std::sync::OnceLock::new(),
             expired_pool: Mutex::new(None),
             expired_pool_env: Mutex::new(None),
             default_pool: Mutex::new(None),
@@ -3283,6 +3289,11 @@ async fn operator_json(s: &OperatorState) -> anyhow::Result<Value> {
         "capacity": capacity,
         "mrr": s.mrr.status(),
         "nicehash": s.nicehash.status(),
+        // The last off-droplet backup; null without an ops database.
+        "backups": match s.controls.backups.get() {
+            Some(b) => b.status(now as i64).await,
+            None => Value::Null,
+        },
         "heat": heat,
         "proxy": {
             "stratum_bind": s.info.stratum_bind,
