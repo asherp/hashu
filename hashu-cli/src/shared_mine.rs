@@ -30,7 +30,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -40,8 +39,9 @@ use axum::Json;
 use hashu_mint::offers::{self, Offer, OfferView};
 use hashu_mint::stock::Ewma;
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
+
+use crate::ops_db::OpsDb;
 
 use crate::checkout::{now_ms, CheckoutState};
 use crate::operator::MintControls;
@@ -88,16 +88,9 @@ fn ewma_from(ths: Option<f64>, at_ms: Option<i64>) -> Ewma {
 }
 
 /// The shared mine's tables in the ops database.
+#[derive(Debug)]
 pub struct OfferStore {
-    url: String,
-    client: Mutex<Option<Client>>,
-}
-
-impl std::fmt::Debug for OfferStore {
-    // The URL carries the database password: left out.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OfferStore").finish_non_exhaustive()
-    }
+    db: OpsDb,
 }
 
 impl OfferStore {
@@ -105,47 +98,15 @@ impl OfferStore {
     /// again after the connection drops.
     pub fn new(url: &str) -> Self {
         Self {
-            url: url.to_string(),
-            client: Mutex::new(None),
+            db: OpsDb::new(url, SCHEMA),
         }
     }
 
-    async fn connect(&self) -> anyhow::Result<Client> {
-        let (client, conn) = tokio_postgres::connect(&self.url, NoTls)
-            .await
-            .context("connect to the ops database")?;
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                tracing::warn!(error = %e, "shared mine: ops database connection closed");
-            }
-        });
-        client
-            .batch_execute(SCHEMA)
-            .await
-            .context("create shared mine tables")?;
-        Ok(client)
-    }
-
-    /// Run `f` on a live connection, connecting first if needed. A failed
-    /// call drops the connection so the next one reconnects.
     async fn with<T>(
         &self,
         f: impl AsyncFnOnce(&mut Client) -> Result<T, tokio_postgres::Error>,
     ) -> anyhow::Result<T> {
-        let mut guard = self.client.lock().await;
-        if guard.as_ref().is_none_or(Client::is_closed) {
-            *guard = Some(self.connect().await?);
-        }
-        let Some(c) = guard.as_mut() else {
-            anyhow::bail!("no ops database connection");
-        };
-        match f(c).await {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                *guard = None;
-                Err(e).context("ops database")
-            }
-        }
+        self.db.with(f).await
     }
 
     /// Set (or replace) `miner`'s offer at `now_ms`. Checked first.
@@ -474,26 +435,11 @@ async fn set_offer(
 mod tests {
     use super::*;
 
-    /// A database of its own for one test, on the server that
-    /// `HASHU_TEST_OPS_DB` names (CI runs one); `None` skips the test.
-    async fn fresh_db(name: &str) -> Option<String> {
-        let url = std::env::var("HASHU_TEST_OPS_DB").ok()?;
-        let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
-        tokio::spawn(conn);
-        let db = format!("hashu_test_shared_{name}");
-        for sql in [
-            format!("DROP DATABASE IF EXISTS {db}"),
-            format!("CREATE DATABASE {db}"),
-        ] {
-            client.batch_execute(&sql).await.unwrap();
-        }
-        let (base, _) = url.rsplit_once('/').unwrap();
-        Some(format!("{base}/{db}"))
-    }
+    use crate::ops_db::fresh_test_db as fresh_db;
 
     #[tokio::test]
     async fn offers_are_set_replaced_listed_and_removed() {
-        let Some(url) = fresh_db("offers").await else {
+        let Some(url) = fresh_db("shared_offers").await else {
             return;
         };
         let s = OfferStore::new(&url);
@@ -523,7 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn averages_follow_the_rigs_and_survive_a_restart() {
-        let Some(url) = fresh_db("averages").await else {
+        let Some(url) = fresh_db("shared_averages").await else {
             return;
         };
         let s = OfferStore::new(&url);

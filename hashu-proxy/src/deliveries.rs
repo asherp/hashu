@@ -12,8 +12,13 @@
 //! what the redeemer was charged for (overshoot on the last share
 //! included, as the ledger counts it).
 //!
-//! Journaled one cumulative line per share, compacted on open, so the
-//! counts survive a restart alongside the ledger.
+//! Kept across restarts one of two ways:
+//!
+//! - in the ops database (the mine's `hashu-cli` flushes what changed
+//!   every few seconds, as additions per miner and redemption; see
+//!   [`MinerDeliveries::take_pending`]), or
+//! - without one, journaled one cumulative line per share, compacted on
+//!   open ([`MinerDeliveries::persist_to`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -51,7 +56,14 @@ pub struct MinerTotal {
 pub struct MinerDeliveries {
     by_miner: Mutex<HashMap<String, HashMap<RedemptionId, u128>>>,
     journal: OnceLock<Journal>,
+    /// Hashes counted since the last [`Self::take_pending`], for a store
+    /// that adds them up (the ops database). Kept only once
+    /// [`Self::track_pending`] is called.
+    pending: Mutex<Option<HashMap<(String, RedemptionId), u128>>>,
 }
+
+/// Hashes to add per (miner, redemption).
+pub type Additions = HashMap<(String, RedemptionId), u128>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -102,6 +114,74 @@ impl MinerDeliveries {
         Ok(())
     }
 
+    /// Keep what is counted from now on for [`Self::take_pending`].
+    pub fn track_pending(&self) {
+        lock(&self.pending).get_or_insert_with(HashMap::new);
+    }
+
+    /// What was counted since the last call, to add to a store. Give it
+    /// back with [`Self::restore_pending`] if the store refused it.
+    pub fn take_pending(&self) -> Additions {
+        lock(&self.pending)
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Put back additions a store could not take, to try again.
+    pub fn restore_pending(&self, back: Additions) {
+        let mut g = lock(&self.pending);
+        let p = g.get_or_insert_with(HashMap::new);
+        for (k, h) in back {
+            let t = p.entry(k).or_default();
+            *t = t.saturating_add(h);
+        }
+    }
+
+    /// Add counts kept elsewhere (a store's totals, or an old journal) to
+    /// the ones in memory. With `pending`, they are also queued for the
+    /// store.
+    pub fn add_loaded(
+        &self,
+        rows: impl IntoIterator<Item = (String, RedemptionId, u128)>,
+        pending: bool,
+    ) {
+        let mut by_miner = lock(&self.by_miner);
+        let mut p = lock(&self.pending);
+        for (miner, id, hashes) in rows {
+            if hashes == 0 || miner.is_empty() {
+                continue;
+            }
+            let miner = key(&miner);
+            let t = by_miner
+                .entry(miner.clone())
+                .or_default()
+                .entry(id)
+                .or_default();
+            *t = t.saturating_add(hashes);
+            if pending {
+                let q = p
+                    .get_or_insert_with(HashMap::new)
+                    .entry((miner, id))
+                    .or_default();
+                *q = q.saturating_add(hashes);
+            }
+        }
+    }
+
+    /// Read a journal written by [`Self::persist_to`] without journaling
+    /// to it: each (miner, redemption) with its total.
+    pub fn read_journal(path: &Path) -> io::Result<Vec<(String, RedemptionId, u128)>> {
+        let (_journal, records, _) = Journal::open::<Record>(path)?;
+        let mut last: HashMap<(String, RedemptionId), u128> = HashMap::new();
+        for r in records {
+            if let Ok(h) = r.hashes.parse::<u128>() {
+                last.insert((r.miner, r.id), h);
+            }
+        }
+        Ok(last.into_iter().map(|((m, id), h)| (m, id, h)).collect())
+    }
+
     /// Count `hashes` that `miner` delivered to redemption `id`.
     pub fn record(&self, miner: &str, id: RedemptionId, hashes: u128) {
         if hashes == 0 || miner.is_empty() {
@@ -115,6 +195,10 @@ impl MinerDeliveries {
             .entry(id)
             .or_default();
         *total = total.saturating_add(hashes);
+        if let Some(p) = lock(&self.pending).as_mut() {
+            let q = p.entry((miner.clone(), id)).or_default();
+            *q = q.saturating_add(hashes);
+        }
         if let Some(journal) = self.journal.get() {
             let rec = Record {
                 miner,
@@ -250,6 +334,67 @@ mod tests {
         let d2 = MinerDeliveries::new();
         d2.persist_to(&path).unwrap();
         assert_eq!(d2.delivered("alice", &rid(1)), 21);
+    }
+
+    #[test]
+    fn additions_are_taken_restored_and_loaded() {
+        let d = MinerDeliveries::new();
+        d.record("alice", rid(1), 5);
+        // Not tracked yet: nothing pending.
+        assert!(d.take_pending().is_empty());
+        d.track_pending();
+        d.record("alice", rid(1), 5);
+        d.record("bob", rid(2), 7);
+        let taken = d.take_pending();
+        assert_eq!(taken[&("alice".to_string(), rid(1))], 5);
+        assert!(d.take_pending().is_empty());
+        // Refused by the store: back, and added to what came since.
+        d.record("bob", rid(2), 1);
+        d.restore_pending(taken);
+        let again = d.take_pending();
+        assert_eq!(again[&("bob".to_string(), rid(2))], 8);
+        assert_eq!(d.delivered("alice", &rid(1)), 10);
+
+        // The store's totals add to memory without queuing; an old
+        // journal's queue too.
+        d.add_loaded(
+            [
+                ("alice".to_string(), rid(1), 100),
+                ("".to_string(), rid(1), 1),
+            ],
+            false,
+        );
+        assert_eq!(d.delivered("alice", &rid(1)), 110);
+        assert!(d.take_pending().is_empty());
+        d.add_loaded(
+            [
+                ("carol".to_string(), rid(3), 4),
+                ("carol".to_string(), rid(4), 0),
+            ],
+            true,
+        );
+        assert_eq!(d.take_pending().len(), 1);
+    }
+
+    #[test]
+    fn an_old_journal_reads_as_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("miner-deliveries.jsonl");
+        {
+            let d = MinerDeliveries::new();
+            d.persist_to(&path).unwrap();
+            d.record("alice", rid(1), 10);
+            d.record("alice", rid(1), 10);
+        }
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!(
+            "{{\"miner\":\"bob\",\"id\":\"{}\",\"hashes\":\"x\"}}\n",
+            rid(2)
+        ));
+        std::fs::write(&path, text).unwrap();
+        let rows = MinerDeliveries::read_journal(&path).unwrap();
+        assert_eq!(rows, [("alice".to_string(), rid(1), 20)]);
+        assert!(MinerDeliveries::read_journal(dir.path()).is_err());
     }
 
     #[test]
