@@ -7,7 +7,7 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-- #STEP3 Lightning quotes sell from miners' offers
+- #304 Lightning quotes sell from miners' offers
   - Cheapest first with the mine's own stock; markup on top
   - Sales held in ops-db; owed caps each offer
 - #303 Miner delivery counts kept in the ops database
