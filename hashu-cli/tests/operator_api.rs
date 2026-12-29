@@ -2655,3 +2655,43 @@ async fn old_rig_secret_is_kept_until_dropped() {
     assert!(v.get("secret").is_none());
     assert_eq!(proxy.home_config().operator_secret_previous_sha256, None);
 }
+
+/// Backups: `/api/operator` shows the backup job's last run, and
+/// "Back up now" asks it for one. Without an ops database: none.
+#[tokio::test]
+async fn backup_now_asks_the_backup_job() {
+    let api = start(false, None).await;
+    let (_, v) = api.get("/api/operator").await;
+    assert_eq!(v["backups"], Value::Null);
+    let (code, _) = api.post("/api/backup-now", json!({})).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Unreachable: says so, and the button can't ask.
+    let down = start(false, None).await;
+    let _ = down
+        .controls
+        .backups
+        .set(Arc::new(hashu_cli::backups::BackupLog::new(
+            "postgres://hashu:x@127.0.0.1:1/ops",
+        )));
+    let (_, v) = down.get("/api/operator").await;
+    assert_eq!(v["backups"]["error"], "ops database unreachable");
+    let (code, _) = down.post("/api/backup-now", json!({})).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+
+    let Some(url) = fresh_ops_db("backup_now").await else {
+        return;
+    };
+    let _ = api
+        .controls
+        .backups
+        .set(Arc::new(hashu_cli::backups::BackupLog::new(&url)));
+    let (_, v) = api.get("/api/operator").await;
+    assert_eq!(v["backups"]["last"], Value::Null);
+    assert_eq!(v["backups"]["request"], Value::Null);
+    let (code, v) = api.post("/api/backup-now", json!({})).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["request"]["state"], "waiting");
+    let (_, v) = api.get("/api/operator").await;
+    assert_eq!(v["backups"]["request"]["state"], "waiting");
+}

@@ -44,6 +44,7 @@
 //!   into, estimated as work × J/TH (see `hashu_mint::heat`).
 //! - `GET /api/operator` also carries `backups`: the last off-droplet
 //!   backup and a warning if it failed or is late (see [`crate::backups`]).
+//! - `POST /api/backup-now`: ask the backup job to back up now.
 //! - `GET /api/mrr`: whether MRR rental sync is connected, from env or the
 //!   GUI, the key's last 4 characters and the rental filter (never the
 //!   secret). `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
@@ -1335,6 +1336,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
             get(rig_efficiency).post(set_rig_efficiency),
         )
         .route("/api/miner-deliveries", get(miner_deliveries))
+        .route("/api/backup-now", post(backup_now))
         .route(
             "/api/offers",
             get(|State(s): State<Arc<OperatorState>>| async move {
@@ -1561,6 +1563,31 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
         "j_per_th_min": hashu_proxy::efficiency::J_PER_TH_RANGE.start(),
         "j_per_th_max": hashu_proxy::efficiency::J_PER_TH_RANGE.end(),
     })
+}
+
+/// `POST /api/backup-now`: ask the backup job to back up now (see
+/// [`crate::backups`]); answers with the backup status. 503 without an
+/// ops database or while it can't be reached.
+async fn backup_now(State(s): State<Arc<OperatorState>>) -> Response {
+    let Some(b) = s.controls.backups.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "backups need the ops database" })),
+        )
+            .into_response();
+    };
+    let now = now_ms() as i64;
+    match b.request(now).await {
+        Ok(()) => Json(b.status(now).await).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "request a backup");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "ops database unreachable" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// `GET /api/miner-deliveries`: hashes each miner delivered, in total

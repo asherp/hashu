@@ -325,10 +325,12 @@ same seed in two phoenixd instances at once is unsafe; stop the other one.
 `deploy.sh` keeps a copy of the data volume before each deploy, but on the
 droplet itself. The `backup` service sends one off it every night: a dump
 of the ops database (what shared mine miners are owed, their delivered
-hashes, offers, the dashboard feed) and the data volume (`mint.sqlite`,
-the share log, journals, the mint seed), each encrypted with your
-passphrase, to a [Backblaze B2](https://www.backblaze.com/cloud-storage)
-bucket. It keeps 30 days.
+hashes, offers, the dashboard feed), the data volume (`mint.sqlite`,
+the share log, journals, the mint seed), phoenixd's datadir (`seed.dat`
+and its channels) and `.env`, each encrypted with your passphrase, to a
+[Backblaze B2](https://www.backblaze.com/cloud-storage)
+bucket. It keeps 30 days. The dashboard and the operator app show the last
+one and can start one now.
 
 1. In Backblaze: create a private bucket, then an application key limited
    to that bucket (read and write).
@@ -350,6 +352,11 @@ To restore one (names are UTC times, as in the bucket):
 docker compose --profile backup run --rm -v "$PWD/restore:/restore" backup restore 20261229T090000Z /restore
 # restore/ops.dump: pg_restore -d hashu_ops into ops-db
 # restore/data.tar.gz: untar into the hashu_data volume, with hashu stopped
+# restore/phoenixd.tar.gz: seed.dat and phoenix.conf into the phoenixd_data
+#   volume, with phoenixd stopped. The seed alone recovers the sats; leave the
+#   old *.db out (payment history only) unless it is from just now: Lightning
+#   punishes a node that runs on stale channel state.
+# restore/env: deploy/.env
 ```
 
 `HASHU_BACKUP_AT` (UTC, default `09:00`) and `HASHU_BACKUP_KEEP_DAYS`

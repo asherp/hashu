@@ -264,6 +264,8 @@ STUB
 cat >"$B/bin/psql" <<'STUB'
 #!/bin/sh
 # Keeps each run's -v values, one line per run: name=… ok=… bytes=… err=…
+# With -t it is take_request: prints PSQL_TAKE (the ids it took).
+case " $* " in *" -t "*) cat >/dev/null; [ -z "${PSQL_FAIL:-}" ] || exit 2; [ -z "${PSQL_TAKE:-}" ] || echo "$PSQL_TAKE"; exit 0 ;; esac
 line=""
 while [ $# -gt 0 ]; do [ "$1" = -v ] && { shift; line="$line $1"; }; shift; done
 cat >/dev/null
@@ -274,8 +276,14 @@ chmod +x "$B/bin/"*
 echo seed >"$B/data/seed"
 echo share >"$B/data/share-audit.jsonl"
 echo db >"$B/data/mint.sqlite"
+mkdir -p "$B/phoenixd"
+echo words >"$B/phoenixd/seed.dat"
+echo chans >"$B/phoenixd/phoenix.mainnet.abc.db"
+echo log >"$B/phoenixd/phoenix.log"
+echo "HASHU_DOMAIN=x" >"$B/env"
 export BUCKET_DIR="$B/bucket"
 bk() { PATH="$B/bin:$PATH" HASHU_BACKUP_DATA="$B/data" HASHU_BACKUP_WORK="$B/work" \
+  HASHU_BACKUP_PHOENIXD="$B/phoenixd" HASHU_BACKUP_ENV="$B/env" \
   HASHU_BACKUP_B2_KEY_ID=k HASHU_BACKUP_B2_APP_KEY=a HASHU_BACKUP_B2_BUCKET=bkt \
   HASHU_BACKUP_PASSPHRASE=pass "$@"; }
 out=$(bk sh "$DEPLOY/backup.sh" once 2>&1); code=$?
@@ -290,6 +298,7 @@ out=$(bk env PSQL_FAIL=1 sh "$DEPLOY/backup.sh" once 2>&1); code=$?
 check "backup: a run the database can't record still backs up" eval '[ $code -eq 0 ] && [[ "$out" == *"could not record"* ]]'
 out=$(bk sh "$DEPLOY/backup.sh" restore "$bname" "$B/restored" 2>&1); code=$?
 check "backup: restore decrypts what was saved" eval '[ $code -eq 0 ] && [ "$(cat "$B/restored/ops.dump")" = "ops rows" ] && tar -xzOf "$B/restored/data.tar.gz" ./seed | grep -qx seed && tar -xzOf "$B/restored/data.tar.gz" ./mint.sqlite | grep -qx db'
+check "backup: phoenixd's seed and database (not its logs) and .env come back too" eval 'tar -xzOf "$B/restored/phoenixd.tar.gz" ./seed.dat | grep -qx words && tar -xzOf "$B/restored/phoenixd.tar.gz" ./phoenix.mainnet.abc.db | grep -qx chans && grep -qx HASHU_DOMAIN=x "$B/restored/env" && ! tar -tzf "$B/restored/phoenixd.tar.gz" | grep -q log && ! grep -rq words "$B/bucket/bkt"'
 out=$(bk env HASHU_BACKUP_PASSPHRASE=wrong sh "$DEPLOY/backup.sh" restore "$bname" "$B/bad" 2>&1); code=$?
 check "backup: a wrong passphrase restores nothing" eval '[ $code -ne 0 ]'
 out=$(bk env HASHU_BACKUP_PASSPHRASE= sh "$DEPLOY/backup.sh" once 2>&1); code=$?
@@ -302,6 +311,15 @@ out=$(bk sh "$DEPLOY/backup.sh" restore 2>&1); code=$?
 check "backup: restore needs a name and a folder" eval '[ $code -eq 1 ] && [[ "$out" == *usage* ]]'
 out=$(bk sh "$DEPLOY/backup.sh" bogus 2>&1); code=$?
 check "backup: unknown command fails" eval '[ $code -eq 1 ] && [[ "$out" == *"unknown command"* ]]'
+take() { PATH="$B/bin:$PATH" HASHU_BACKUP_LIB=1 sh -c '. "$1"; take_request' _ "$DEPLOY/backup.sh"; }
+check "backup: a waiting \"back up now\" is taken" eval 'PSQL_TAKE=7 take'
+check "backup: no request, nothing to take" eval '! take'
+check "backup: an unreachable database takes nothing" eval '! PSQL_FAIL=1 PSQL_TAKE=7 take'
+before=$(wc -l <"$B/bucket/runs")
+bk env PSQL_TAKE=7 HASHU_BACKUP_POLL=1 sh "$DEPLOY/backup.sh" >/dev/null 2>&1 & loop=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$(wc -l <"$B/bucket/runs")" -gt "$before" ] && break; sleep 0.5; done
+kill "$loop" 2>/dev/null; wait "$loop" 2>/dev/null
+check "backup: the nightly loop backs up when asked" eval '[ "$(wc -l <"$B/bucket/runs")" -gt "$before" ]'
 s=$(HASHU_BACKUP_LIB=1 sh -c '. "$1"; seconds_until 00:00' _ "$DEPLOY/backup.sh")
 check "backup: the next run is within a day" eval '[ "$s" -gt 0 ] && [ "$s" -le 86400 ]'
 rm -rf "$B"
