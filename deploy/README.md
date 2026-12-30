@@ -33,7 +33,7 @@ mint and phoenixd state): see [DIGITALOCEAN.md](DIGITALOCEAN.md).
 | Port | Exposed? | What |
 |---|---|---|
 | 80, 443 (tcp+udp) | public | Caddy: landing page at `/`, mint API at `/v1/`, buyer checkout at `/checkout/`, operator GUI at `/operator/`, `GET /control/status` |
-| 3335 (`HASHU_STRATUM_PORT`) | public | Stratum, raw TCP: the `relay` container (host 3335 → relay 3333 → hashu 3333) |
+| 3335 (`HASHU_STRATUM_PORT`) | public | Stratum, plain or TLS (`stratum+ssl`) on the same port: the `relay` container (host 3335 → relay 3333 → hashu 3333) |
 | 8085 | compose network only | Cashu mint API (behind Caddy) |
 | 3334 | compose network only | control API + operator GUI (behind Caddy) |
 | 9740 | compose network only | phoenixd HTTP API |
@@ -176,8 +176,9 @@ again at startup, so running them without compose fails the same way.
 | `HASHU_EPOCHS`, `HASHU_EPOCH_ESPLORA` | no | `true` dates vouchers to Bitcoin difficulty epochs (#126): one TiH keyset per 2,016-block epoch, live sales only for the current epoch (the stock covers what is left of it), and melt method `epoch` converts expired vouchers to the current epoch or the next one with room. State in `epochs.json` in the data volume; see `/v1/hashu/epochs`. Vouchers sold before it was turned on stay perpetual. The chain tip comes from `HASHU_EPOCH_ESPLORA` (default Blockstream mainnet). Default `false`. |
 | `HASHU_EXPIRED_POOL_MINT`, `HASHU_EXPIRED_POOL_STRATUM`, `HASHU_EXPIRED_POOL_WORKER` | no | Designated pool for expired epochs (#228), with `HASHU_EPOCHS=true`: the pool's mint (a Hashpool mint) and its Stratum endpoint, both or neither. When an epoch ends its keyset is sealed (no swaps, conversions or hashrate redemptions), the mine opens its own redemption for the epoch's unspent TiH into that pool as `<key>.<worker>` (key derived from the mint seed; worker default `hashu`), ramps under three times the rate the pool has seen it hold, and keeps the ehash the pool pays per epoch in `expired-ehash.json` (back it up with the seed). Holders claim a pro-rata share with melt method `expired` and fetch it at `/v1/hashu/epochs/claim/{quote}`. Epochs that ended before the pool was set keep 1:1 conversion. Unset: expired vouchers convert 1:1. Only the starting value: the operator can turn the pool on or off and change it in the operator dashboard (Prices & sales > Expired epochs, `POST /api/expired-pool`), saved in `operator-settings.json`, which wins over these from then on. Turning it off seals no new epoch; sealed ones stay sealed and claimable. The dashboard also takes up to 3 backup ehash pools the mine's redemption fails over to (own key at each). |
 | `HASHU_STRATUM_PORT` | no | Host port for miners, default `3335`. |
+| `HASHU_STRATUM_TLS_DOMAIN` | no | Whose certificate the Stratum port serves to miners that connect over TLS (`stratum+ssl://<this name>:$HASHU_STRATUM_PORT`). The relay reads it from Caddy's data volume and reloads it when Caddy renews it; until Caddy has one, TLS handshakes fail and plain Stratum works. Default `$HASHU_DOMAIN`; set it to one of `HASHU_MINE_ALIASES` if miners use that name. |
 | `HASHU_RELAY_HOLD_SECS` | no | How long the Stratum relay holds a miner while `hashu` is down (deploy, crash) before closing its connection, default `300`. |
-| `HASHU_STRATUM_URL` | no | The Stratum address miners are told to use. Kept between the mine and its suppliers: the operator dashboard's Stratum tile, the supplier sign-up response and a supplier's dashboard (with its key). Public pages and `/checkout/api/info` never show it. Default `stratum+tcp://$HASHU_DOMAIN:$HASHU_STRATUM_PORT`; set it only if miners reach the proxy under another host or port (a load balancer, a different DNS name). |
+| `HASHU_STRATUM_URL` | no | The Stratum address miners are told to use. Kept between the mine and its suppliers: the operator dashboard's Stratum tile, the supplier sign-up response and a supplier's dashboard (with its key). Public pages and `/checkout/api/info` never show it. Default `stratum+tcp://$HASHU_DOMAIN:$HASHU_STRATUM_PORT`; set it if miners reach the proxy under another host or port (a load balancer, a different DNS name), or to `stratum+ssl://$HASHU_DOMAIN:$HASHU_STRATUM_PORT` to tell miners to connect over TLS (the same port serves both). |
 | `HASHU_PRICE`, `HASHU_MSAT_PER_PIH`, `HASHU_NETWORK` | no | Pricing: `mrr` (default), `esplora` or `fixed`; fallback 12,500 msat per PiH (≈ 40 sats per TH-hour). |
 | `HASHU_LIGHTNING`, `PHOENIXD_CHAIN` | no | `phoenixd` (default), `fake`, `off`; `mainnet`. |
 | `HASHU_USDT_DEPOSIT`, `HASHU_USDC_DEPOSIT` + `HASHU_USDT_PER_PIH` or `HASHU_USD_PER_BTC` | no | Stablecoin rails, each on when its deposit address is set. Token, RPC, chain id and confirmations default to the canonical USDT (Ethereum) and USDC (Base) contracts and public RPCs. |
@@ -797,7 +798,9 @@ Caveats for the demo:
   #1618), and stock Antminer firmware usually stays on the backup until
   it is restarted. Leave the backup pool empty on rigs that mine through
   Hashu, or point it at this mint's Stratum address too.
-- Stratum on 3335 is plaintext TCP, like most pools.
+- Stratum on 3335 takes plain Stratum and TLS (`stratum+ssl`). Plain
+  Stratum sends a rig's `pw=` secret unencrypted, so point rigs that
+  support TLS at `stratum+ssl://`.
 - The mint API has no rate limiting; fine for a hackathon, not production.
 - The limited-access phoenixd password was not tested end to end before
   merging (phoenixd needs a live Lightning peer). If `hashu` logs a 401
