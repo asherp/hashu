@@ -2716,3 +2716,46 @@ async fn backup_now_asks_the_backup_job() {
     let (_, v) = api.get("/api/operator").await;
     assert_eq!(v["backups"]["request"]["state"], "waiting");
 }
+
+/// Sales list each paid TiH quote with the sats it took in, leave test
+/// mints out, and set the day's take against the rentals' daily cost.
+#[tokio::test(flavor = "multi_thread")]
+async fn sales_list_paid_quotes_and_the_rentals_cost() {
+    let api = start(false, None).await;
+    let (code, v) = api.get("/api/sales").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["count"], 0, "{v}");
+    assert!(v["first_s"].is_null(), "{v}");
+    assert!(v["rentals"]["sats_per_day"].is_null(), "{v}");
+
+    // A buyer pays 10 sats per TiH over Lightning; a test mint isn't sold.
+    proofs_in(&api.mint_url, tih_unit(), 4).await;
+    let (code, _) = api.post("/api/test-mint", json!({ "amount_tih": 5 })).await;
+    assert_eq!(code, StatusCode::OK);
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    api.controls.capacity.set_mrr(
+        Ok(vec![hashu_mint::capacity::Rental {
+            id: "1".into(),
+            label: String::new(),
+            ths: 2.0,
+            end_ms: (now_s + 3600) * 1000,
+            sats_per_th: Some(0.5),
+        }]),
+        now_s * 1000,
+    );
+
+    let (_, v) = api.get("/api/sales").await;
+    assert_eq!(v["count"], 1, "{v}");
+    let sale = &v["sales"][0];
+    assert_eq!(sale["rail"], "bolt11", "{v}");
+    assert_eq!(sale["tih"], 4, "{v}");
+    assert_eq!(sale["msat"], 40_000, "{v}");
+    assert!(sale["time_s"].as_u64().unwrap() + 60 >= now_s, "{v}");
+    assert_eq!(v["day"]["msat"], 40_000, "{v}");
+    assert_eq!(v["all"]["tih"], 4, "{v}");
+    assert_eq!(v["first_s"], sale["time_s"], "{v}");
+    assert_eq!(v["rentals"]["sats_per_day"], 0.5 * 2.0 * 86_400.0, "{v}");
+}
