@@ -144,6 +144,7 @@ details.how p { margin: 6px 0 0; }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; background: transparent; color: var(--ink-2); padding: 4px 10px; cursor: pointer; font: inherit; font-size: 12px; }
 .seg button.on { background: var(--brand); color: var(--brand-ink); }
+@media (max-width: 480px) { #span button { padding: 4px 7px; } }
 .slider { display: flex; flex-direction: column; gap: 2px; }
 .slider[hidden] { display: none; }
 .slider input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 6px; margin: 12px 0 6px; padding: 0; border-radius: 999px; cursor: pointer; background: linear-gradient(to right, var(--brand) var(--fill, 0%), var(--line) var(--fill, 0%)); }
@@ -254,10 +255,11 @@ td.num, th.num { text-align: right; }
   <nav class="tabs" role="tablist" aria-label="Dashboard sections">
     <button type="button" role="tab" id="tabbtn-overview" data-tab="overview">Overview</button>
     <button type="button" role="tab" id="tabbtn-redemptions" data-tab="redemptions">Redemptions <span class="count" id="tab-red-count" hidden></span></button>
+    <button type="button" role="tab" id="tabbtn-sales" data-tab="sales">Sales</button>
     <button type="button" role="tab" id="tabbtn-stock" data-tab="stock">Stock</button>
     <button type="button" role="tab" id="tabbtn-planner" data-tab="planner" data-card="plan-card" hidden>Planner</button>
     <button type="button" role="tab" id="tabbtn-messages" data-tab="messages" data-card="inbox-card" hidden>Messages <span class="count" id="tab-inbox-unread" hidden></span></button>
-    <button type="button" role="tab" id="tabbtn-prices" data-tab="prices">Prices &amp; sales</button>
+    <button type="button" role="tab" id="tabbtn-prices" data-tab="prices">Prices</button>
   </nav>
 
 <div class="panel" id="tab-overview" role="tabpanel" aria-labelledby="tabbtn-overview" hidden>
@@ -268,12 +270,12 @@ td.num, th.num { text-align: right; }
         <span class="ctl"><span class="note">Average</span>
         <div class="seg" id="avg"><button data-v="30">30 s</button><button data-v="60">1 min</button><button data-v="300" class="on">5 min</button></div></span>
         <span class="ctl"><span class="note">Span</span>
-        <div class="seg" id="span"><button data-v="300">5 min</button><button data-v="900" class="on">15 min</button><button data-v="3600">1 h</button></div></span>
+        <div class="seg" id="span"><button data-v="300">5 min</button><button data-v="900" class="on">15 min</button><button data-v="3600">1 h</button><button data-v="21600">6 h</button><button data-v="86400">24 h</button><button data-v="604800">7 d</button><button data-v="2592000">30 d</button></div></span>
       </div>
     </div>
     <div class="chart" id="c-rate"></div>
     <ul class="legend" id="rate-legend" aria-label="Rigs"></ul>
-    <details class="note how"><summary>From accepted shares, in 30 s slots. Grey = offline.</summary><p>Estimated from accepted shares: each share of difficulty D is D × 2<sup>32</sup> hashes, counted in the 30 s slot where the pool accepted it, so each slot's rate is the work of its shares ÷ 30 s. Only finished slots are drawn and nothing is spread backwards, so a point never changes once it is on the chart. A rig does no work while it is disconnected (grey, <i>Offline</i> when no rig is connected) or while the daemon is down (light grey). The 1 and 5 min averages are trailing: each point is the work of the shares in the 1 or 5 min ending there, divided by the time the rig was connected in it. Each rig name (the Stratum user after its first dot; rigs sharing a name add up) is a band; the bands stack to the total line. Includes hashrate sent to the default pool and to redeemers.</p></details>
+    <details class="note how"><summary>From accepted shares, in 30 s slots (longer past 1 h). Grey = offline.</summary><p>Estimated from accepted shares: each share of difficulty D is D × 2<sup>32</sup> hashes, counted in the 30 s slot where the pool accepted it, so each slot's rate is the work of its shares ÷ 30 s. Only finished slots are drawn and nothing is spread backwards, so a point never changes once it is on the chart. A rig does no work while it is disconnected (grey, <i>Offline</i> when no rig is connected) or while the daemon is down (light grey). The 1 and 5 min averages are trailing: each point is the work of the shares in the 1 or 5 min ending there, divided by the time the rig was connected in it. Each rig name (the Stratum user after its first dot) is a band; the bands stack to the total line. Connections live at once under one name (e.g. rentals sharing a worker) are numbered: <i>mrr</i>, <i>mrr #2</i>… A connection that drops and comes back gets the first free number again. Spans past an hour come from the saved history (one sample a minute, kept 30 days) in longer slots: 5 min for 6 h, 10 min for 24 h, 1 h for 7 d, 4 h for 30 d. Includes hashrate sent to the default pool and to redeemers.</p></details>
   </section>
 
   <div class="cols">
@@ -375,6 +377,28 @@ td.num, th.num { text-align: right; }
       <div class="row"><button class="act primary" id="btn-test-redeem">Redeem to this pool</button><span class="note" id="test-note"></span></div>
     </section>
   </div>
+</div>
+
+<div class="panel" id="tab-sales" role="tabpanel" aria-labelledby="tabbtn-sales" hidden>
+  <section class="card" aria-labelledby="h-sales" id="sales-card">
+    <h2 id="h-sales">Sales</h2>
+    <div class="row">
+      <label class="switch"><input type="checkbox" id="sales-on"><span class="knob"></span><span>Sales on</span></label>
+      <span class="note" id="pause-note"></span>
+    </div>
+    <div class="row" id="epoch-pause-row" hidden>
+      <label for="epoch-pause">Stop selling an epoch</label>
+      <input type="number" id="epoch-pause" step="1" min="0" max="336"> <span>h before it ends</span>
+      <button class="act" id="btn-epoch-pause">Apply</button>
+    </div>
+    <p class="note" id="epoch-pause-note" hidden></p>
+    <dl class="kv" id="sales-kv"></dl>
+    <div class="scroll" style="max-height:360px;overflow-y:auto"><table>
+      <thead><tr><th>Paid</th><th>Hashes</th><th>Took in</th><th>Price</th><th>Rail</th></tr></thead>
+      <tbody id="sales-rows"><tr><td colspan="5" class="sub">None yet.</td></tr></tbody>
+    </table></div>
+    <p class="note">From the mine's own quotes. Blank where the mine doesn't know the amount (ehash swaps pay in work). Test mints aren't listed.</p>
+  </section>
 </div>
 
 <div class="panel" id="tab-stock" role="tabpanel" aria-labelledby="tabbtn-stock" hidden>
@@ -564,28 +588,9 @@ td.num, th.num { text-align: right; }
 </div>
 
 <div class="panel" id="tab-prices" role="tabpanel" aria-labelledby="tabbtn-prices" hidden>
-  <section class="card" aria-labelledby="h-sales" id="sales-card">
-    <h2 id="h-sales">Sales</h2>
-    <dl class="kv" id="sales-kv"></dl>
-    <div class="scroll" style="max-height:360px;overflow-y:auto"><table>
-      <thead><tr><th>Paid</th><th>Hashes</th><th>Took in</th><th>Price</th><th>Rail</th></tr></thead>
-      <tbody id="sales-rows"><tr><td colspan="5" class="sub">None yet.</td></tr></tbody>
-    </table></div>
-    <p class="note">From the mine's own quotes. Blank where the mine doesn't know the amount (ehash swaps pay in work). Test mints aren't listed.</p>
-  </section>
   <div class="cols">
     <section class="card" aria-labelledby="h-ctl">
-      <h2 id="h-ctl">Mine controls</h2>
-      <div class="row">
-        <button class="act" id="btn-issuance">…</button>
-        <span class="note" id="pause-note"></span>
-      </div>
-      <div class="row" id="epoch-pause-row" hidden>
-        <label for="epoch-pause">Stop selling an epoch</label>
-        <input type="number" id="epoch-pause" step="1" min="0" max="336"> <span>h before it ends</span>
-        <button class="act" id="btn-epoch-pause">Apply</button>
-      </div>
-      <p class="note" id="epoch-pause-note" hidden></p>
+      <h2 id="h-ctl">Price</h2>
       <div class="row">
         <span class="ctl"><span class="note">Price</span>
         <span class="seg" id="price-src"><button type="button" data-v="market">Market + markup</button><button type="button" data-v="rental">Rental + markup</button><button type="button" data-v="fixed">Fixed</button></span></span>
@@ -767,6 +772,8 @@ const fmtDur = (s) => {
   const h = Math.floor(s / 3600); return `${h}h ${Math.floor((s % 3600) / 60)}m`
 }
 const fmtTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+const fmtHM = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const fmtDate = (ms) => new Date(ms).toLocaleDateString([], { month: 'short', day: 'numeric' })
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 const kv = (rows) => rows.map(([k, v, cls]) => `<dt class="${cls || ''}">${k}</dt><dd class="${cls || ''}">${v}</dd>`).join('')
 const shortId = (id) => (id || '').slice(0, 8)
@@ -893,7 +900,11 @@ function drawChart (el, cfg) {
 // A rig's name without the supplier prefix (`asher.s21` -> `s21`):
 // suppliers get their own dashboards, and rigs sharing a name are meant
 // to be counted together, so they sum into one band.
-const rigName = (user) => user.includes('.') ? user.slice(user.indexOf('.') + 1) : user
+// A second connection under one user is `user#2` (see the router), shown
+// as `name #2`.
+const rigName = (user) => (user.includes('.') ? user.slice(user.indexOf('.') + 1) : user).replace(/#(\d+)$/, ' #$1')
+// Sessions are kept per Stratum user, not per numbered connection.
+const sessionUser = (u) => u.replace(/#\d+$/, '')
 
 // Hashrate from cumulative work at a fixed 30 s cadence, looking back
 // only: once a slot is drawn it never changes. Each rig's work W(t)
@@ -914,8 +925,7 @@ const rigName = (user) => user.includes('.') ? user.slice(user.indexOf('.') + 1)
 // with an open session now).
 const BUCKET_MS = 30000
 const GAP_MS = 5000
-function workSeries (samples, sessions, since, smoothS) {
-  const B = BUCKET_MS
+function workSeries (samples, sessions, since, smoothS, B = BUCKET_MS, gapMs = GAP_MS) {
   const empty = { pts: [], rigs: [], bands: [], live: new Set() }
   if (samples.length < 2) return empty
   sessions = sessions || []
@@ -933,7 +943,7 @@ function workSeries (samples, sessions, since, smoothS) {
   for (let i = 1; i < samples.length; i++) {
     const s = samples[i], p = samples[i - 1]
     if (!(s.t_ms > p.t_ms)) continue
-    if (s.t_ms - p.t_ms > GAP_MS) gaps.push([p.t_ms, s.t_ms])
+    if (s.t_ms - p.t_ms > gapMs) gaps.push([p.t_ms, s.t_ms])
     const cur = s.rigs || {}
     for (const r in cur) {
       const v = cur[r]
@@ -957,7 +967,7 @@ function workSeries (samples, sessions, since, smoothS) {
   for (const x of sessions) (sesBy[x.rig] = sesBy[x.rig] || []).push(x)
   const anchorsOf = (u) => {
     const a = gaps.map((g) => g[1])
-    for (const x of sesBy[u] || []) { a.push(x.start_ms); if (x.end_ms != null) a.push(x.end_ms) }
+    for (const x of sesBy[sessionUser(u)] || []) { a.push(x.start_ms); if (x.end_ms != null) a.push(x.end_ms) }
     return a
   }
   // A new rig's work starts at its latest connect (or restart) before
@@ -990,12 +1000,12 @@ function workSeries (samples, sessions, since, smoothS) {
     return s[lo][1]
   }
   // Seconds of [a, b) a user was connected (and the daemon up).
-  const known = (u) => (sesBy[u] || []).length > 0
+  const known = (u) => (sesBy[sessionUser(u)] || []).length > 0
   const overlap = (a, b, x, y) => Math.max(0, Math.min(b, y) - Math.max(a, x))
   const onlineMs = (u, a, b) => {
     // Connected intervals; before records began a rig counts as connected.
     const iv = known(u)
-      ? [[-Infinity, since], ...sesBy[u].map((x) => [Math.max(x.start_ms, since), x.end_ms == null ? Infinity : x.end_ms])]
+      ? [[-Infinity, since], ...sesBy[sessionUser(u)].map((x) => [Math.max(x.start_ms, since), x.end_ms == null ? Infinity : x.end_ms])]
       : [[-Infinity, Infinity]]
     let on = 0
     for (const [x, y] of iv) {
@@ -1078,14 +1088,38 @@ function rigSlot (name) {
   return -1
 }
 
+// Spans past the hour: saved samples one per `step` s, drawn in `slot` s.
+const LONG_SPANS = { 21600: { step: 60, slot: 300 }, 86400: { step: 120, slot: 600 }, 604800: { step: 600, slot: 3600 }, 2592000: { step: 1800, slot: 14400 } }
 function rateSeries () {
-  return workSeries(state.samples, state.sessions, state.sessionsSince, state.avg)
+  const L = LONG_SPANS[state.span]
+  if (!L) return workSeries(state.samples, state.sessions, state.sessionsSince, state.avg)
+  const h = state.hist && state.hist.span === state.span ? state.hist : null
+  if (!h) return { pts: [], rigs: [], bands: [], live: new Set() }
+  // Gaps of more than a few steps are the daemon being down.
+  return workSeries(h.samples, h.sessions, h.since, Math.max(state.avg, L.slot), L.slot * 1000, Math.max(GAP_MS, 3 * h.step * 1000))
+}
+// Fetch the saved history for a long span: on picking it, then each minute.
+async function pollHist (force) {
+  const L = LONG_SPANS[state.span]
+  if (!L) return
+  if (!force && state.hist && state.hist.span === state.span && Date.now() - state.hist.at < 60000) return
+  const span = state.span
+  try {
+    const h = await api(`api/hashrate/history?from=${Date.now() - span * 1000}&step=${L.step}`)
+    if (span !== state.span) return
+    state.hist = { span, at: Date.now(), samples: h.samples || [], sessions: h.sessions || [], since: h.sessions_since_ms || 0, step: h.step_s || L.step }
+    drawRate()
+  } catch (e) {
+    alertMsg(`Cannot load hashrate history: ${e.message}`)
+  }
 }
 
 function drawRate () {
+  const long = !!LONG_SPANS[state.span]
+  const src = long ? ((state.hist && state.hist.span === state.span && state.hist.samples) || []) : state.samples
   const now = state.samples.length ? state.samples[state.samples.length - 1].t_ms : Date.now()
   // Start the axis at the first sample when there is less data than the span.
-  const first = state.samples.length ? state.samples[0].t_ms : now
+  const first = src.length ? src[0].t_ms : now
   const from = Math.max(now - state.span * 1000, Math.min(first, now - 60000))
   const ew = rateSeries()
   const pts = ew.pts.filter((p) => p[0] >= from)
@@ -1105,10 +1139,10 @@ function drawRate () {
   const bands = ew.bands.filter((b) => b.to > from)
   drawChart($('c-rate'), {
     points: pts, xMin: from, xMax: now, yFloor: 1e12, stack, bands,
-    empty: 'Waiting for samples…',
-    yFmt: fmtRate, xFmt: (t) => fmtTime(t).replace(/:\d\d$/, (x) => state.span <= 900 ? x : ''),
+    empty: long && !(state.hist && state.hist.span === state.span) ? 'Loading history…' : 'Waiting for samples…',
+    yFmt: fmtRate, xFmt: (t) => state.span > 86400 ? fmtDate(t) : state.span <= 900 ? fmtTime(t) : fmtHM(t),
     tip: (p, i) => {
-      let h = `<b>${fmtRate(p[1])}</b> total · ${fmtTime(p[0])}`
+      let h = `<b>${fmtRate(p[1])}</b> total · ${state.span > 86400 ? `${fmtDate(p[0])} ` : ''}${fmtTime(p[0])}`
       if (stack) {
         for (const ser of series.slice().reverse()) {
           const v = ser.vals[i] || 0
@@ -1207,10 +1241,8 @@ function render () {
     perThh != null ? `≈ ${perThh.toFixed(2)} sats/TH-hour · ${fmtTih(p.sats_per_th_day, 1)} sats/TH/day` : '',
     p.usdt_per_pih != null ? `${p.usdt_per_pih.toFixed(6)} USD per PiH (USDT/USDC)` : ''].filter(Boolean).join(' · ')
 
-  const btn = $('btn-issuance')
-  btn.textContent = ctl.issuance_paused ? 'Resume issuance' : 'Pause issuance'
-  btn.className = ctl.issuance_paused ? 'act primary' : 'act danger'
-  $('pause-note').textContent = ctl.issuance_paused ? 'New mint quotes are refused.' : 'Selling TiH on every rail.'
+  $('sales-on').checked = !ctl.issuance_paused
+  $('pause-note').textContent = ctl.issuance_paused ? 'Off: new quotes are refused.' : 'Selling TiH on every rail.'
   if (!state.markupDirty && document.activeElement !== $('markup')) $('markup').value = ctl.markup_bps / 100
   $('epoch-pause-row').hidden = !ctl.epochs_on
   if (!state.epochPauseDirty && document.activeElement !== $('epoch-pause')) $('epoch-pause').value = ctl.epoch_end_pause_hours
@@ -1433,6 +1465,7 @@ async function poll () {
     state.polling = false
   }
   render(); drawRate(); drawRedemption()
+  pollHist(false)
   if (state.pollAgain) { state.pollAgain = false; poll() }
 }
 
@@ -1450,6 +1483,7 @@ for (const [id, key] of [['avg', 'avg'], ['span', 'span']]) {
     state[key] = Number(b.dataset.v)
     for (const x of $(id).querySelectorAll('button')) x.classList.toggle('on', x === b)
     render(); drawRate(); drawRedemption()
+    if (key === 'span') pollHist(true)
   })
 }
 async function setControls (body) {
@@ -1459,9 +1493,8 @@ async function setControls (body) {
   } catch (e) { alertMsg(e.message) }
   poll()
 }
-$('btn-issuance').addEventListener('click', () => {
-  const paused = state.op && state.op.mint.controls.issuance_paused
-  setControls({ issuance_paused: !paused })
+$('sales-on').addEventListener('change', (ev) => {
+  setControls({ issuance_paused: !ev.target.checked })
 })
 $('markup').addEventListener('input', () => { state.markupDirty = true })
 $('epoch-pause').addEventListener('input', () => { state.epochPauseDirty = true })
@@ -2604,8 +2637,8 @@ pollInbox()
 liveInbox()
 setInterval(pollInbox, 120000)
 window.addEventListener('resize', () => { drawRate(); drawRedemption(); drawPlan() })
-// Tabs, laid out like the operator app's (Overview, Redemptions, Stock, Planner,
-// Messages, Prices & sales). The tab lives in the URL hash so a reload or a
+// Tabs, laid out like the operator app's (Overview, Redemptions, Sales, Stock, Planner,
+// Messages, Prices). The tab lives in the URL hash so a reload or a
 // shared link keeps it. Planner and Messages only show while their card does.
 ;(function tabs () {
   const btns = [...document.querySelectorAll('.tabs button[data-tab]')]

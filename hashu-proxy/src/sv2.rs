@@ -88,8 +88,9 @@ pub const MIN_EXTRANONCE_SIZE: u16 = 8;
 const DEFAULT_NOMINAL_HASHRATE: f32 = 1.0e12;
 
 /// Seconds per share the nominal hashrate estimate assumes when it is
-/// derived from a difficulty (`d=` or `mining.suggest_difficulty`).
-const SECONDS_PER_SHARE: f64 = 10.0;
+/// derived from a difficulty (`d=` or `mining.suggest_difficulty`): the
+/// rate the proxy aims its hint at, so the pool hears the real hashrate.
+const SECONDS_PER_SHARE: f64 = crate::stratum::startdiff::SECS_PER_SHARE;
 
 /// How long [`dial`] waits for `SetupConnection.Success`.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -741,7 +742,7 @@ mod tests {
         assert_eq!(difficulty_hint("x"), None);
         assert_eq!(difficulty_hint("d=-1"), None);
         // 1000 difficulty every 10 s is ~429 GH/s.
-        assert!((hashrate_for_difficulty(1000.0) - 4.294_967e11).abs() < 1e6);
+        assert!((hashrate_for_difficulty(1000.0) - 8.589_934e11).abs() < 1e6);
     }
 
     #[test]
