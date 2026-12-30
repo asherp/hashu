@@ -1066,6 +1066,7 @@ mod tests {
                 label: String::new(),
                 ths: 5.0,
                 end_ms: end,
+                sats_per_th: None,
             },
             // Already over: left out.
             hashu_mint::capacity::Rental {
@@ -1073,6 +1074,7 @@ mod tests {
                 label: String::new(),
                 ths: 9.0,
                 end_ms: 1,
+                sats_per_th: None,
             },
         ]);
         let p = inputs();
