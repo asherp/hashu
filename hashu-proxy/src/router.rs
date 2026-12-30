@@ -55,7 +55,8 @@
 //!   no order waits for others to finish. A pool that ignored the
 //!   starting difficulty the proxy asked for ([`Router::start_difficulty`])
 //!   floods each new session with easy shares, so rigs there stay
-//!   [`SLOW_START_TURN`].
+//!   [`SLOW_START_TURN`]; so does a rig that can only move by
+//!   reconnecting, its stay counted from when it is back.
 //! - **Fallback pools.** A redemption lists its pool and up to
 //!   [`hashu_core::redemption::MAX_FALLBACK_POOLS`] fallbacks. A pool that
 //!   can't be dialed, refuses the authorize, drops the session
@@ -514,6 +515,10 @@ struct Binding {
     /// The `params` of the miner's `mining.authorize`, once seen, to sort
     /// it again when the rig secret changes. Memory only.
     authorize: Option<Value>,
+    /// This connection is a rig that reconnected after a move it
+    /// couldn't make in place (see [`Router::reconnecting_to`]): each of
+    /// its moves costs a reconnect, so it gets [`SLOW_START_TURN`].
+    moves_by_reconnect: bool,
 }
 
 /// Which orders a rig may fill.
@@ -628,7 +633,10 @@ struct Inner {
     /// Redemption pools (redemption, pool index) whose last new session
     /// ignored the proxy's starting difficulty: rigs there get
     /// [`SLOW_START_TURN`].
-    slow_start: std::collections::HashSet<(RedemptionId, usize)>,
+    /// The value is the difficulty the pool started at then: only a
+    /// later session that starts near a hint clearly above it shows the
+    /// pool reads hints.
+    slow_start: HashMap<(RedemptionId, usize), f64>,
 }
 
 /// A rig closed so it reconnects onto an order (see
@@ -1108,6 +1116,7 @@ impl Router {
                     Some((redemption_route(&r, &inner, now)?, serves))
                 }),
         };
+        let moves_by_reconnect = redirect.is_some();
         let (route, serves) = match (back, redirect) {
             (Some(r), _) => {
                 tracing::info!(%conn, rig = ?label, "rig back from a dropped pool session: retrying the same redemption");
@@ -1137,8 +1146,14 @@ impl Router {
                 rig: label,
                 resumed: None,
                 authorize: authorize.cloned(),
+                moves_by_reconnect,
             },
         );
+        // A rig back from a move it made by reconnecting: its stay on the
+        // order counts from now.
+        if let Some(id) = route.redemption_id().filter(|_| moves_by_reconnect) {
+            inner.on_since.insert(conn, (id, now));
+        }
         let rig = inner.conns.get(&conn).and_then(|b| b.rig.clone());
         drop(inner);
         if let Some(rig) = rig {
@@ -1801,13 +1816,21 @@ impl Router {
     /// redemption pool that ignored the hint gets longer turns
     /// ([`SLOW_START_TURN`]).
     pub fn start_difficulty(&self, conn: ConnectionId, route: &Route, hint: u64, pool: f64) {
-        let ignored = pool < hint as f64 * HINT_IGNORED_BELOW;
+        let hint_f = hint as f64;
+        let ignored = pool < hint_f * HINT_IGNORED_BELOW;
         tracing::info!(%conn, upstream = route.upstream(), hint, pool, ignored, "pool's starting difficulty");
-        if let Some(key) = route.redemption_pool() {
-            let mut inner = self.lock();
-            if ignored {
-                inner.slow_start.insert(key);
-            } else {
+        let Some(key) = route.redemption_pool() else {
+            return;
+        };
+        let mut inner = self.lock();
+        if ignored {
+            inner.slow_start.insert(key, pool);
+        } else if let Some(&floor) = inner.slow_start.get(&key) {
+            // A small rig's hint can sit at or below the pool's own
+            // fixed start, so starting there proves nothing: only a hint
+            // clearly above where the pool started before, and met,
+            // clears the flag.
+            if hint_f > floor / HINT_IGNORED_BELOW {
                 inner.slow_start.remove(&key);
             }
         }
@@ -1816,7 +1839,7 @@ impl Router {
     /// Whether pool `pool` of redemption `id` ignored the starting
     /// difficulty on its last new session (see [`Router::start_difficulty`]).
     pub fn ignores_start_difficulty(&self, id: RedemptionId, pool: usize) -> bool {
-        self.lock().slow_start.contains(&(id, pool))
+        self.lock().slow_start.contains_key(&(id, pool))
     }
 
     /// Current route of a live connection.
@@ -2160,13 +2183,15 @@ impl Inner {
 
     /// How long a rig stays on its order before taking turns: [`TURN`],
     /// or [`SLOW_START_TURN`] on a pool that ignored the starting
-    /// difficulty.
+    /// difficulty, or for a rig that can only move by reconnecting.
     fn turn_of(&self, conn: ConnectionId) -> Duration {
-        let slow = self
-            .conns
-            .get(&conn)
-            .and_then(|b| b.effective().redemption_pool())
-            .is_some_and(|k| self.slow_start.contains(&k));
+        let Some(b) = self.conns.get(&conn) else {
+            return TURN;
+        };
+        let slow = b.moves_by_reconnect
+            || b.effective()
+                .redemption_pool()
+                .is_some_and(|k| self.slow_start.contains_key(&k));
         if slow {
             SLOW_START_TURN
         } else {
@@ -4069,6 +4094,63 @@ mod tests {
         // normal turns again.
         router.start_difficulty(a.conn, &a.route, 4096, 4000.0);
         assert!(!router.ignores_start_difficulty(rid(1), 0));
+    }
+
+    #[test]
+    fn a_small_rigs_switch_cannot_clear_a_slow_start_pool() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        open_thh(&ledger, 1, 1000);
+        let a = router.assign(ConnectionId::next());
+        // Hashpool: a rental asks for 65,536 and starts at 8,192.
+        router.start_difficulty(a.conn, &a.route, 65_536, 8192.0);
+        assert!(router.ignores_start_difficulty(rid(1), 0));
+        // A 7 TH/s rig asks for 4,096 and starts at the same 8,192: that
+        // looks met but proves nothing.
+        router.start_difficulty(a.conn, &a.route, 4096, 8192.0);
+        assert!(router.ignores_start_difficulty(rid(1), 0));
+        // A hint well above 8,192 that the pool meets does.
+        router.start_difficulty(a.conn, &a.route, 65_536, 65_536.0);
+        assert!(!router.ignores_start_difficulty(rid(1), 0));
+    }
+
+    #[test]
+    fn a_rig_that_moves_by_reconnecting_stays_longer_from_when_it_is_back() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = operator_router(ledger.clone());
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let auth = serde_json::json!(["hashu.mrr1", "pw=op"]);
+        open_thh(&ledger, 1, 1000);
+        let a = router.assign_with(ConnectionId::next(), Some(&auth));
+        router.peer(a.conn, ip, false);
+        assert_eq!(a.route.redemption_id(), Some(rid(1)));
+        // It can't switch in place to order 2: closed, and back later.
+        open_thh(&ledger, 2, 1000);
+        let target = redemption_route(
+            &ledger
+                .active()
+                .into_iter()
+                .find(|r| r.id == rid(2))
+                .unwrap(),
+            &router.lock(),
+            Instant::now(),
+        )
+        .unwrap();
+        router.reconnecting_to(a.conn, &target);
+        router.release(a.conn);
+        let b = ConnectionId::next();
+        router.peer(b, ip, false);
+        let back = router.assign_with(b, Some(&auth));
+        assert_eq!(back.route.redemption_id(), Some(rid(2)));
+        let t0 = Instant::now();
+        warm(&router, b, 10.0, t0);
+        assert_eq!(router.lock().turn_of(b), SLOW_START_TURN);
+        // Its stay counts from its return: no move for the long turn.
+        let mut t = t0;
+        while t < t0 + SLOW_START_TURN - STARVE_AFTER {
+            assert_eq!(router.reconcile_at(t), 0, "{:?}", t - t0);
+            t += STARVE_AFTER;
+        }
     }
 
     #[test]
