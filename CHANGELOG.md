@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #328 Rental dry run: what the mine would rent on MRR
+  - Stock tab card: base lanes, 3-hourly backlog check, caps in sats
+  - Never rents; off by default
+
 - #325 Operator hashrate chart: a band per connection, spans up to 30 days
   - Rentals sharing a worker show as mrr, mrr #2, mrr #3…
   - Spans 6 h / 24 h / 7 d / 30 d from the saved history
