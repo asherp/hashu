@@ -9,6 +9,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 - #316 Parallel redemptions start after 10 s, not 2 min
   - Spare rig moves; the giving redemption keeps its fastest
+- #313 Price hashes from rental cost + markup
+  - MRR price paid plus its 3% fee, averaged by TH/s
+  - No rental cost: market, then fallback price
 - #312 Miners can connect over TLS (stratum+ssl)
   - Same port as plain Stratum
   - Uses Caddy's certificate, reloaded on renewal

@@ -322,6 +322,40 @@ pub struct ActiveRental {
     pub ths: f64,
     /// When the rental ends, unix seconds.
     pub end_unix: f64,
+    /// What it cost per TH of work, sats, MRR's renter fee included
+    /// ([`MRR_RENTER_FEE_BPS`]). `None` when MRR didn't say in BTC.
+    pub sats_per_th: Option<f64>,
+}
+
+/// MRR's fee on top of the rig's price, paid by the renter: 3%. The
+/// rental record's `paid` is the rig's price alone.
+pub const MRR_RENTER_FEE_BPS: f64 = 300.0;
+
+/// Sats per TH (of work) a rental cost, fee included: from the rate in
+/// `price_converted` (BTC per hash unit per day), else from `price.paid`
+/// over the hours bought (`length` + `extended`) at `ths`.
+fn rental_cost(r: &Value, ths: f64) -> Option<f64> {
+    let btc = |p: &Value| {
+        p.get("currency")
+            .and_then(Value::as_str)
+            .is_none_or(|c| c.eq_ignore_ascii_case("BTC"))
+    };
+    let by_rate = r.get("price_converted").filter(|p| btc(p)).and_then(|p| {
+        let per_ph = unit_to_ph(p.get("type")?.as_str()?)?;
+        let btc_per_ph_day = num(p.get("advertised")?)? / per_ph;
+        Some(btc_per_ph_day * 1e8 / 1e3 / 86_400.0)
+    });
+    let by_paid = || {
+        let p = r.get("price").filter(|p| btc(p))?;
+        let paid = num(p.get("paid")?)?;
+        let hours = num(r.get("length")?)? + r.get("extended").and_then(num).unwrap_or(0.0);
+        Some(paid * 1e8 / (ths * hours * 3_600.0))
+    };
+    by_rate
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .or_else(by_paid)
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .map(|c| c * (1.0 + MRR_RENTER_FEE_BPS / 10_000.0))
 }
 
 /// Signed MRR API v2 client for the renter's own account. Every call carries
@@ -473,6 +507,7 @@ fn normalise_rental(r: &Value) -> Option<ActiveRental> {
         rig_name,
         ths,
         end_unix,
+        sats_per_th: rental_cost(r, ths),
     })
 }
 
@@ -741,6 +776,7 @@ mod http_tests {
                 rig_name: "big rig".into(),
                 ths: 200.0,
                 end_unix: 2_000_000_000.0,
+                sats_per_th: None,
             }]
         );
         let r = &srv.requests()[0];
@@ -807,6 +843,41 @@ mod http_tests {
         ] }))
         .unwrap();
         assert_eq!(list[0].ths, 3.0);
+    }
+
+    #[test]
+    fn rental_cost_from_rate_or_paid() {
+        let fee = 1.0 + MRR_RENTER_FEE_BPS / 10_000.0;
+        // 0.0005 BTC per PH per day = 50,000 sats / (1,000 TH × 86,400 s).
+        let want = 50_000.0 / 1e3 / 86_400.0 * fee;
+        let base = |extra: Value| {
+            let mut r = j!({ "id": 1, "end_unix": 9,
+                "hashrate": { "advertised": { "hash": 100, "type": "th" } } });
+            for (k, v) in extra.as_object().unwrap() {
+                r[k] = v.clone();
+            }
+            normalise_rental(&r).unwrap().sats_per_th
+        };
+        let close = |got: Option<f64>| (got.unwrap() - want).abs() < 1e-12;
+        // The rate, in BTC per TH per day.
+        assert!(close(base(j!({ "price_converted":
+            { "type": "th", "advertised": "0.0000005", "currency": "BTC" } }))));
+        // What was paid: 100 TH/s for 2 + 1 hours at that rate.
+        let paid = 0.0005 * 0.1 * 3.0 / 24.0;
+        assert!(close(base(j!({ "length": "2", "extended": "1",
+            "price": { "type": "legacy", "advertised": "1", "paid": paid.to_string(), "currency": "BTC" } }))));
+        // A rate with an unknown unit falls back to what was paid.
+        assert!(close(base(j!({ "length": 3,
+            "price_converted": { "type": "legacy", "advertised": "1" },
+            "price": { "paid": paid } }))));
+        // Not BTC, nothing paid, or no length: unknown.
+        assert_eq!(
+            base(j!({ "length": 3, "price": { "paid": paid, "currency": "LTC" } })),
+            None
+        );
+        assert_eq!(base(j!({ "length": 3, "price": { "paid": "0" } })), None);
+        assert_eq!(base(j!({ "price": { "paid": paid } })), None);
+        assert_eq!(base(j!({})), None);
     }
 
     #[test]
