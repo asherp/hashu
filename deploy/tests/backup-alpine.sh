@@ -88,6 +88,9 @@ echo "ok   restore: ops dump, data volume, phoenixd (no logs) and .env come back
 # table, as in hashu-cli/src/backups.rs), picked up by the loop.
 psql -q -c "CREATE TABLE IF NOT EXISTS backup_requests (id BIGSERIAL PRIMARY KEY, requested_ms BIGINT NOT NULL, started_ms BIGINT)"
 psql -q -c "INSERT INTO backup_requests (requested_ms) VALUES (1)"
+# Backups are named to the second: within the first one's second the
+# loop's run would reuse its name and replace its row, not add one.
+sleep 1
 sh $B >/tmp/loop.log 2>&1 &
 loop=$!
 for _ in $(seq 30); do
