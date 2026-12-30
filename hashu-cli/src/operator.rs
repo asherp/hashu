@@ -3650,6 +3650,7 @@ mod tests {
         for tab in [
             "overview",
             "redemptions",
+            "sales",
             "stock",
             "planner",
             "messages",
@@ -3668,8 +3669,9 @@ mod tests {
         let body = &page
             [page.find("<nav class=\"tabs\"").expect("tab bar")..page.find("</main>").unwrap()];
         for card in [
-            "h-rate", "h-red", "h-list", "h-inbox", "h-plan", "h-supply", "h-ctl", "h-ehash",
-            "h-cap", "h-live", "h-mrr", "h-nh", "h-heat", "h-eff", "h-test", "h-obl", "h-proxy",
+            "h-rate", "h-red", "h-list", "h-sales", "h-inbox", "h-plan", "h-supply", "h-ctl",
+            "h-ehash", "h-cap", "h-live", "h-mrr", "h-nh", "h-heat", "h-eff", "h-test", "h-obl",
+            "h-proxy",
         ] {
             assert_eq!(
                 body.matches(&format!("aria-labelledby=\"{card}\"")).count(),
