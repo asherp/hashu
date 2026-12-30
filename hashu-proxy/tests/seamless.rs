@@ -814,6 +814,48 @@ async fn new_pool_is_asked_for_the_measured_difficulty_after_authorize() {
 }
 
 #[tokio::test]
+async fn a_switch_without_a_hint_never_marks_the_pool() {
+    // A fresh rig with no measured rate sends no hint, so a pool that
+    // starts it low tells us nothing about whether it reads hints.
+    let s = setup(PoolCfg {
+        difficulty: 1.0,
+        ..redeemer_cfg()
+    })
+    .await;
+    let mut m = Miner::connect(&s.proxy, None, false).await;
+    let id = open_redemption(&s, &s.redeemer.clone());
+    m.until_job("rj1").await;
+    assert!(!s.router.ignores_start_difficulty(id, 0));
+}
+
+#[tokio::test]
+async fn a_pool_that_starts_below_the_hint_is_marked_for_longer_turns() {
+    for (pool_diff, ignored) in [(1.0, true), ((1u64 << 19) as f64, false)] {
+        let mut s = setup(PoolCfg {
+            difficulty: pool_diff,
+            ..redeemer_cfg()
+        })
+        .await;
+        let mut m = Miner::connect(&s.proxy, None, false).await;
+        for _ in 0..hashu_proxy::stratum::startdiff::MIN_SHARES {
+            let _ = m.submit_on(None).await;
+            assert_eq!(m.submit_result().await, true);
+        }
+        tokio::time::sleep(hashu_proxy::stratum::startdiff::MIN_ELAPSED).await;
+        let id = open_redemption(&s, &s.redeemer.clone());
+        m.until_job("rj1").await;
+        let _ = redeemer_suggest(&mut s.seen).await;
+        // Like Hashpool, which starts every session at a fixed
+        // difficulty, the first pool ignores the hint.
+        assert_eq!(
+            s.router.ignores_start_difficulty(id, 0),
+            ignored,
+            "{pool_diff}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn miners_own_suggestion_is_replayed_after_authorize() {
     let mut s = setup(redeemer_cfg()).await;
     let mut m = Miner::connect(&s.proxy, None, false).await;
