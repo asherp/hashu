@@ -381,6 +381,16 @@ td.num, th.num { text-align: right; }
 <div class="panel" id="tab-sales" role="tabpanel" aria-labelledby="tabbtn-sales" hidden>
   <section class="card" aria-labelledby="h-sales" id="sales-card">
     <h2 id="h-sales">Sales</h2>
+    <div class="row">
+      <label class="switch"><input type="checkbox" id="sales-on"><span class="knob"></span><span>Sales on</span></label>
+      <span class="note" id="pause-note"></span>
+    </div>
+    <div class="row" id="epoch-pause-row" hidden>
+      <label for="epoch-pause">Stop selling an epoch</label>
+      <input type="number" id="epoch-pause" step="1" min="0" max="336"> <span>h before it ends</span>
+      <button class="act" id="btn-epoch-pause">Apply</button>
+    </div>
+    <p class="note" id="epoch-pause-note" hidden></p>
     <dl class="kv" id="sales-kv"></dl>
     <div class="scroll" style="max-height:360px;overflow-y:auto"><table>
       <thead><tr><th>Paid</th><th>Hashes</th><th>Took in</th><th>Price</th><th>Rail</th></tr></thead>
@@ -579,17 +589,7 @@ td.num, th.num { text-align: right; }
 <div class="panel" id="tab-prices" role="tabpanel" aria-labelledby="tabbtn-prices" hidden>
   <div class="cols">
     <section class="card" aria-labelledby="h-ctl">
-      <h2 id="h-ctl">Mine controls</h2>
-      <div class="row">
-        <button class="act" id="btn-issuance">…</button>
-        <span class="note" id="pause-note"></span>
-      </div>
-      <div class="row" id="epoch-pause-row" hidden>
-        <label for="epoch-pause">Stop selling an epoch</label>
-        <input type="number" id="epoch-pause" step="1" min="0" max="336"> <span>h before it ends</span>
-        <button class="act" id="btn-epoch-pause">Apply</button>
-      </div>
-      <p class="note" id="epoch-pause-note" hidden></p>
+      <h2 id="h-ctl">Price</h2>
       <div class="row">
         <span class="ctl"><span class="note">Price</span>
         <span class="seg" id="price-src"><button type="button" data-v="market">Market + markup</button><button type="button" data-v="rental">Rental + markup</button><button type="button" data-v="fixed">Fixed</button></span></span>
@@ -1211,10 +1211,8 @@ function render () {
     perThh != null ? `≈ ${perThh.toFixed(2)} sats/TH-hour · ${fmtTih(p.sats_per_th_day, 1)} sats/TH/day` : '',
     p.usdt_per_pih != null ? `${p.usdt_per_pih.toFixed(6)} USD per PiH (USDT/USDC)` : ''].filter(Boolean).join(' · ')
 
-  const btn = $('btn-issuance')
-  btn.textContent = ctl.issuance_paused ? 'Resume issuance' : 'Pause issuance'
-  btn.className = ctl.issuance_paused ? 'act primary' : 'act danger'
-  $('pause-note').textContent = ctl.issuance_paused ? 'New mint quotes are refused.' : 'Selling TiH on every rail.'
+  $('sales-on').checked = !ctl.issuance_paused
+  $('pause-note').textContent = ctl.issuance_paused ? 'Off: new quotes are refused.' : 'Selling TiH on every rail.'
   if (!state.markupDirty && document.activeElement !== $('markup')) $('markup').value = ctl.markup_bps / 100
   $('epoch-pause-row').hidden = !ctl.epochs_on
   if (!state.epochPauseDirty && document.activeElement !== $('epoch-pause')) $('epoch-pause').value = ctl.epoch_end_pause_hours
@@ -1463,9 +1461,8 @@ async function setControls (body) {
   } catch (e) { alertMsg(e.message) }
   poll()
 }
-$('btn-issuance').addEventListener('click', () => {
-  const paused = state.op && state.op.mint.controls.issuance_paused
-  setControls({ issuance_paused: !paused })
+$('sales-on').addEventListener('change', (ev) => {
+  setControls({ issuance_paused: !ev.target.checked })
 })
 $('markup').addEventListener('input', () => { state.markupDirty = true })
 $('epoch-pause').addEventListener('input', () => { state.epochPauseDirty = true })
