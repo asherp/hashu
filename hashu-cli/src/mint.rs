@@ -2149,6 +2149,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             planner: planner.clone(),
             reliability: Some(reliability.clone()),
             supply: Some(supply.clone()),
+            telemetry: telemetry.clone(),
         });
         let listener = tokio::net::TcpListener::bind(bind)
             .await

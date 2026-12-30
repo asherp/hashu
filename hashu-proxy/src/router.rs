@@ -508,6 +508,11 @@ struct Binding {
     /// The miner's authorize user (e.g. `alice.rig1`), once seen: the
     /// rig's label on the operator's hashrate chart.
     rig: Option<String>,
+    /// Which of the live connections sharing `rig` this is (1 = the
+    /// first; 0 before `rig` is known), so the hashrate chart can draw
+    /// each one (e.g. several rentals under one worker). See
+    /// [`Binding::chart_label`].
+    slot: u32,
     /// Set when a Stratum relay resumed this miner's session, with the
     /// time the miner connected if the relay said (see
     /// [`crate::sessions`]).
@@ -519,6 +524,30 @@ struct Binding {
     /// couldn't make in place (see [`Router::reconnecting_to`]): each of
     /// its moves costs a reconnect, so it gets [`SLOW_START_TURN`].
     moves_by_reconnect: bool,
+}
+
+impl Binding {
+    /// The rig's label on the per-rig hashrate chart: its authorize user,
+    /// with `#n` when it is the n-th live connection under that user
+    /// (`conn-<n>` before one is seen).
+    fn chart_label(&self, conn: ConnectionId) -> String {
+        match &self.rig {
+            Some(r) if self.slot > 1 => format!("{r}#{}", self.slot),
+            Some(r) => r.clone(),
+            None => conn.to_string(),
+        }
+    }
+}
+
+/// The lowest slot (from 1) no other live connection under `rig` holds,
+/// so a connection that drops and comes back gets its number again.
+fn free_slot(conns: &HashMap<ConnectionId, Binding>, rig: &str, conn: ConnectionId) -> u32 {
+    let used: std::collections::HashSet<u32> = conns
+        .iter()
+        .filter(|(c, b)| **c != conn && b.rig.as_deref() == Some(rig))
+        .map(|(_, b)| b.slot)
+        .collect();
+    (1..).find(|n| !used.contains(n)).expect("a free slot")
 }
 
 /// Which orders a rig may fill.
@@ -1129,6 +1158,9 @@ impl Router {
             (None, None) => (pick_route(&active, &inner, None, now, &idle), serves),
         };
         let (tx, rx) = watch::channel(Signal::Stay);
+        let slot = label
+            .as_deref()
+            .map_or(0, |r| free_slot(&inner.conns, r, conn));
         inner.conns.insert(
             conn,
             Binding {
@@ -1144,6 +1176,7 @@ impl Router {
                 }),
                 serves,
                 rig: label,
+                slot,
                 resumed: None,
                 authorize: authorize.cloned(),
                 moves_by_reconnect,
@@ -1321,12 +1354,14 @@ impl Router {
         let idle = self.idle_route(Some(&id));
         let serves = self.serves(Some(&id));
         let mut inner = self.lock();
+        let slot = rig_label(authorize).map_or(0, |r| free_slot(&inner.conns, &r, conn));
         if let Some(b) = inner.conns.get_mut(&conn) {
             if b.authorize.is_none() {
                 b.authorize = Some(authorize.clone());
             }
             if b.rig.is_none() {
                 b.rig = rig_label(authorize);
+                b.slot = slot;
                 if let Some(rig) = &b.rig {
                     self.sessions().open(conn, rig, unix_ms(), b.resumed);
                 }
@@ -1645,11 +1680,12 @@ impl Router {
         };
         b.rate.observe(hashes, at);
         let rig = b.rig.clone().unwrap_or_else(|| conn.to_string());
+        let label = b.chart_label(conn);
         let supplier = bound_to.and(b.supplier.clone());
         if let Some(k) = supplier {
             *inner.delivered.entry(k).or_default() += hashes;
         }
-        let w = inner.rig_work.entry(rig.clone()).or_insert(RigWork {
+        let w = inner.rig_work.entry(label).or_insert(RigWork {
             hashes: 0.0,
             last: at,
         });
@@ -1682,8 +1718,11 @@ impl Router {
 
     /// Accepted work (hashes) of each rig since the proxy started, keyed
     /// by its authorize user (`conn-<n>` before one is seen), sorted by
-    /// label. Reconnects under the same user add to the same rig. Rigs
-    /// with no share for [`RIG_WORK_IDLE`] are forgotten.
+    /// label. Connections live at once under one user are kept apart as
+    /// `user`, `user#2`, `user#3`… (e.g. rentals sharing a worker name).
+    /// Reconnects under the same user add to the same rig, the first free
+    /// number again. Rigs with no share for [`RIG_WORK_IDLE`] are
+    /// forgotten.
     pub fn rig_work(&self) -> Vec<(String, f64)> {
         let now = Instant::now();
         let mut inner = self.lock();
@@ -1754,8 +1793,9 @@ impl Router {
         let mut out: HashMap<RedemptionId, Vec<(String, Option<f64>)>> = HashMap::new();
         for (conn, b) in &inner.conns {
             if let Some(id) = b.route.redemption_id() {
-                let label = b.rig.clone().unwrap_or_else(|| conn.to_string());
-                out.entry(id).or_default().push((label, b.rate.rate(now)));
+                out.entry(id)
+                    .or_default()
+                    .push((b.chart_label(*conn), b.rate.rate(now)));
             }
         }
         for v in out.values_mut() {
@@ -3341,6 +3381,36 @@ mod tests {
         router.identify(c.conn, &serde_json::json!(["bob.rig2", "x"]));
         router.observe_share(c.conn, 1.0, None);
         assert!(router.rig_work().contains(&("bob.rig2".to_string(), one)));
+    }
+
+    #[test]
+    fn connections_sharing_a_user_are_numbered_on_the_chart() {
+        let router = Router::new("pool:3333", Arc::new(RedemptionLedger::new()));
+        let auth = serde_json::json!(["hashu.mrr", "x"]);
+        let a = router.assign_with(ConnectionId::next(), Some(&auth));
+        let b = router.assign_with(ConnectionId::next(), Some(&auth));
+        // Authorize after the subscribe answer: numbered then.
+        let c = router.assign(ConnectionId::next());
+        router.identify(c.conn, &auth);
+        router.observe_share(a.conn, 1.0, None);
+        router.observe_share(b.conn, 2.0, None);
+        router.observe_share(c.conn, 4.0, None);
+        let one = hashu_core::redemption::hashes_for_difficulty(1.0) as f64;
+        assert_eq!(
+            router.rig_work(),
+            vec![
+                ("hashu.mrr".to_string(), one),
+                ("hashu.mrr#2".to_string(), 2.0 * one),
+                ("hashu.mrr#3".to_string(), 4.0 * one),
+            ]
+        );
+        // The second drops and comes back: it gets #2 again.
+        router.release(b.conn);
+        let d = router.assign_with(ConnectionId::next(), Some(&auth));
+        router.observe_share(d.conn, 1.0, None);
+        assert!(router
+            .rig_work()
+            .contains(&("hashu.mrr#2".to_string(), 3.0 * one)));
     }
 
     #[test]
