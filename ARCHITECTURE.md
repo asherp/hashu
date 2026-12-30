@@ -359,7 +359,9 @@ their dashboard, never on the waitlist).
   a minute there to the waiting order furthest behind, if that one
   is behind by over half a turn of the rig's work. Equal orders swap
   every minute; a small order beside a big one gets turns about as
-  often as its share. The router polls the ledger
+  often as its share. On a pool that ignores the starting difficulty
+  the proxy asks for (and so floods each new session with easy shares
+  until its vardiff climbs), a rig stays five minutes instead. The router polls the ledger
   for new redemptions and wakes on the share crediter's completion
   signal.
 - Maintains a per-redemption allocation. Strategy v0: proportional —

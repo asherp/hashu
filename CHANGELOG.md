@@ -9,7 +9,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 - #324 With more redemptions than rigs, they take turns
   - A lone rig moves after 1 min to the order furthest behind its share
-  - Start estimates count turns
+  - 5 min on pools that ignore our starting difficulty (logged per switch)
+  - SV2 pools hear the rig's real hashrate (was half)
 - #323 Operator dashboard: Sales has its own tab
   - "Sales on" switch and epoch stop-selling moved there
 - #321 Rigs split between redemptions by size, slowest first

@@ -52,7 +52,10 @@
 //!   turn of the rig's work. Equal orders swap every turn; a small order
 //!   beside a big one gets turns about as often as its share. Waiting orders
 //!   take free and spare rigs furthest behind first, oldest on a tie. So
-//!   no order waits for others to finish.
+//!   no order waits for others to finish. A pool that ignored the
+//!   starting difficulty the proxy asked for ([`Router::start_difficulty`])
+//!   floods each new session with easy shares, so rigs there stay
+//!   [`SLOW_START_TURN`].
 //! - **Fallback pools.** A redemption lists its pool and up to
 //!   [`hashu_core::redemption::MAX_FALLBACK_POOLS`] fallbacks. A pool that
 //!   can't be dialed, refuses the authorize, drops the session
@@ -147,6 +150,17 @@ pub const MOVE_GAIN: f64 = 0.25;
 /// [`crate::stratum::connection::DRAIN_FOR`]), so a minute keeps that
 /// small while a waiting order starts within a minute or two.
 pub const TURN: Duration = Duration::from_secs(60);
+
+/// [`TURN`] on a pool that ignored the proxy's starting difficulty (see
+/// [`crate::stratum::startdiff`]): it starts each new session low and
+/// takes a flood of easy shares while its vardiff climbs, so a rig there
+/// stays longer between moves.
+pub const SLOW_START_TURN: Duration = Duration::from_secs(300);
+
+/// A pool that starts a session below this share of the difficulty the
+/// proxy asked for ignored the request (the hint is rounded down to a
+/// power of two, and pools round their own way).
+pub const HINT_IGNORED_BELOW: f64 = 0.5;
 
 /// Time constant of the per-connection hashrate EWMA: the mine's reported
 /// hashrate is a 5 minute average. Long enough to smooth share noise on
@@ -611,6 +625,10 @@ struct Inner {
     deficit_at: Option<Instant>,
     /// The order each rig is on (or heading to), and since when.
     on_since: HashMap<ConnectionId, (RedemptionId, Instant)>,
+    /// Redemption pools (redemption, pool index) whose last new session
+    /// ignored the proxy's starting difficulty: rigs there get
+    /// [`SLOW_START_TURN`].
+    slow_start: std::collections::HashSet<(RedemptionId, usize)>,
 }
 
 /// A rig closed so it reconnects onto an order (see
@@ -1758,6 +1776,7 @@ impl Router {
                     .on_since
                     .get(c)
                     .map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(*t)),
+                turn: inner.turn_of(*c),
             })
             .collect();
         let orders: Vec<QueuedOrder> = active
@@ -1775,6 +1794,29 @@ impl Router {
             .collect();
         drop(inner);
         estimate_starts(&orders, &rigs)
+    }
+
+    /// A connection that just switched to `route` asked the pool for
+    /// starting difficulty `hint`, and the pool set `pool`. Logged, and a
+    /// redemption pool that ignored the hint gets longer turns
+    /// ([`SLOW_START_TURN`]).
+    pub fn start_difficulty(&self, conn: ConnectionId, route: &Route, hint: u64, pool: f64) {
+        let ignored = pool < hint as f64 * HINT_IGNORED_BELOW;
+        tracing::info!(%conn, upstream = route.upstream(), hint, pool, ignored, "pool's starting difficulty");
+        if let Some(key) = route.redemption_pool() {
+            let mut inner = self.lock();
+            if ignored {
+                inner.slow_start.insert(key);
+            } else {
+                inner.slow_start.remove(&key);
+            }
+        }
+    }
+
+    /// Whether pool `pool` of redemption `id` ignored the starting
+    /// difficulty on its last new session (see [`Router::start_difficulty`]).
+    pub fn ignores_start_difficulty(&self, id: RedemptionId, pool: usize) -> bool {
+        self.lock().slow_start.contains(&(id, pool))
     }
 
     /// Current route of a live connection.
@@ -2116,6 +2158,22 @@ impl Inner {
         }
     }
 
+    /// How long a rig stays on its order before taking turns: [`TURN`],
+    /// or [`SLOW_START_TURN`] on a pool that ignored the starting
+    /// difficulty.
+    fn turn_of(&self, conn: ConnectionId) -> Duration {
+        let slow = self
+            .conns
+            .get(&conn)
+            .and_then(|b| b.effective().redemption_pool())
+            .is_some_and(|k| self.slow_start.contains(&k));
+        if slow {
+            SLOW_START_TURN
+        } else {
+            TURN
+        }
+    }
+
     /// How far order `id` is behind its share, in hashes (see
     /// [`Inner::deficit`]).
     fn behind(&self, id: RedemptionId) -> f64 {
@@ -2187,10 +2245,11 @@ fn rebalance(
             .on_since
             .get(&conn)
             .map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(*t));
-        if stint < TURN {
+        let turn = inner.turn_of(conn);
+        if stint < turn {
             return None;
         }
-        let lead = inner.conns.get(&conn)?.rate.rate(now).unwrap_or(0.0) * TURN.as_secs_f64() / 2.0;
+        let lead = inner.conns.get(&conn)?.rate.rate(now).unwrap_or(0.0) * turn.as_secs_f64() / 2.0;
         return waiting()
             .into_iter()
             .next()
@@ -2394,6 +2453,8 @@ struct Rig {
     rate: Option<f64>,
     /// How long it has been on that order.
     stint: Duration,
+    /// How long it stays before taking turns (see [`Inner::turn_of`]).
+    turn: Duration,
 }
 
 /// Hand rigs to waiting orders in line.
@@ -2429,9 +2490,9 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
         .filter(|r| r.on.is_none_or(|id| !on_open(id)))
         .count();
     let mut spare = 0;
-    // (seconds until it frees up, rigs it frees, takes turns).
-    let mut frees: Vec<(f64, usize, bool)> = Vec::new();
-    let turn = TURN.as_secs_f64();
+    // (seconds until it frees up, rigs it frees, its turn if it takes
+    // turns).
+    let mut frees: Vec<(f64, usize, Option<f64>)> = Vec::new();
     for o in orders {
         let mine: Vec<&Rig> = rigs.iter().filter(|r| r.on == Some(o.id)).collect();
         let on: Vec<f64> = mine.iter().map(|r| rate_of(r.rate)).collect();
@@ -2447,10 +2508,11 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
             let done = o.remaining / on.iter().sum::<f64>();
             if mine.len() == 1 {
                 // Its only rig takes turns: it moves once its turn is up.
+                let turn = mine[0].turn.as_secs_f64();
                 let up = (turn - mine[0].stint.as_secs_f64()).max(0.0);
-                frees.push((done.min(up), 1, up < done));
+                frees.push((done.min(up), 1, (up < done).then_some(turn)));
             } else {
-                frees.push((done, on.len(), false));
+                frees.push((done, on.len(), None));
             }
         }
     }
@@ -2469,7 +2531,7 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
             .filter(|f| f.1 > 0)
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         let at = f.0;
-        if f.2 {
+        if let Some(turn) = f.2 {
             // A rig taking turns comes round again a turn later.
             f.0 += turn;
         } else {
@@ -3980,6 +4042,52 @@ mod tests {
         assert_eq!(q.orders[&rid(2)].start_s, Some(turn - half));
         assert_eq!(q.orders[&rid(3)].start_s, Some(2.0 * turn - half));
         assert_eq!(q.new_order_start_s, Some(3.0 * turn - half));
+    }
+
+    #[test]
+    fn a_rig_on_a_pool_that_ignores_the_starting_difficulty_stays_longer() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 1000);
+        let a = router.assign(ConnectionId::next());
+        warm(&router, a.conn, 10.0, t0);
+        router.reconcile_at(t0);
+        open_thh(&ledger, 2, 1000);
+        // Like Hashpool: asked for 4,096, it starts the session at its
+        // own fixed 64.
+        router.start_difficulty(a.conn, &a.route, 4096, 64.0);
+        assert!(router.ignores_start_difficulty(rid(1), 0));
+        let mut t = t0;
+        while t < t0 + SLOW_START_TURN {
+            assert_eq!(router.reconcile_at(t), 0, "{:?}", t - t0);
+            t += STARVE_AFTER;
+        }
+        assert_eq!(router.reconcile_at(t), 1);
+        assert_eq!(switch_target(&a).redemption_id(), Some(rid(2)));
+        // A pool that starts near the hint (rounded its own way) gets
+        // normal turns again.
+        router.start_difficulty(a.conn, &a.route, 4096, 4000.0);
+        assert!(!router.ignores_start_difficulty(rid(1), 0));
+    }
+
+    #[test]
+    fn start_estimates_count_the_longer_turn_on_a_slow_start_pool() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 1000);
+        let a = router.assign(ConnectionId::next());
+        warm(&router, a.conn, 10.0, t0);
+        router.reconcile_at(t0);
+        router.start_difficulty(a.conn, &a.route, 4096, 64.0);
+        open_thh(&ledger, 2, 1000);
+        router.reconcile_at(t0);
+        let q = router.rig_queue_at(None, t0);
+        assert_eq!(
+            q.orders[&rid(2)].start_s,
+            Some(SLOW_START_TURN.as_secs_f64())
+        );
     }
 
     #[test]
