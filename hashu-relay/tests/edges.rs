@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use hashu_relay::{serve, Config, RESUME_METHOD};
+use hashu_relay::{serve, Config, RECONNECT_METHOD, RESUME_METHOD};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -28,6 +28,9 @@ struct Conn {
     drop_at_once: bool,
     /// Close right after sending the first job.
     close_after_job: bool,
+    /// After the first job, ask the relay to let the miner reconnect
+    /// (`hashu.reconnect`), then close.
+    reconnect_after_job: bool,
 }
 
 const SERVE: Conn = Conn {
@@ -36,6 +39,7 @@ const SERVE: Conn = Conn {
     authorize: true,
     drop_at_once: false,
     close_after_job: false,
+    reconnect_after_job: false,
 };
 
 struct Daemon {
@@ -90,7 +94,10 @@ async fn daemon(plan: impl Fn(usize) -> Conn + Send + Sync + 'static) -> Daemon 
                             out.push(json!({"id": id, "result": true, "error": null}));
                             out.push(json!({"id": null, "method": "mining.set_difficulty", "params": [1.0]}));
                             out.push(json!({"id": null, "method": "mining.notify", "params": [format!("job{n}"), H, "01aa", "02bb", [], "20000000", "1d00ffff", "60000000", true]}));
-                            close = c.close_after_job;
+                            if c.reconnect_after_job {
+                                out.push(json!({"id": null, "method": RECONNECT_METHOD, "params": ["extranonce2 too small"]}));
+                            }
+                            close = c.close_after_job || c.reconnect_after_job;
                         }
                         _ if !id.is_null() => out.push(json!({"id": id, "result": true, "error": null})),
                         _ => {}
@@ -250,6 +257,42 @@ async fn extranonce_change_closes_a_miner_without_set_extranonce() {
     .await;
     let relay = relay(&d.addr, Duration::from_secs(5)).await;
     let mut m = Miner::connect(&relay, false).await;
+    d.restart();
+    m.wait_closed().await;
+}
+
+/// The daemon closes the session asking for a fresh connection: the
+/// miner is closed, not resumed, even one that could take
+/// `mining.set_extranonce`, and never sees the request.
+#[tokio::test]
+async fn reconnect_request_closes_the_miner_instead_of_resuming() {
+    let mut d = daemon(|n| Conn {
+        reconnect_after_job: n == 1,
+        ..SERVE
+    })
+    .await;
+    let relay = relay(&d.addr, Duration::from_secs(5)).await;
+    let mut m = Miner::connect(&relay, true).await;
+    while let Some(v) = m.next().await {
+        assert_ne!(v["method"], RECONNECT_METHOD, "passed to the miner");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok((n, v)) = d.seen.try_recv() {
+        assert_eq!(n, 1, "relay dialed the daemon again: {v}");
+    }
+}
+
+/// A reconnect request that arrives while the relay replays a miner's
+/// handshake (the resumed session is moved at once) closes the miner too.
+#[tokio::test]
+async fn reconnect_request_during_resume_closes_the_miner() {
+    let d = daemon(|n| Conn {
+        reconnect_after_job: n == 2,
+        ..SERVE
+    })
+    .await;
+    let relay = relay(&d.addr, Duration::from_secs(5)).await;
+    let mut m = Miner::connect(&relay, true).await;
     d.restart();
     m.wait_closed().await;
 }

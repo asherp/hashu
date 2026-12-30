@@ -560,6 +560,9 @@ struct Inner {
     /// Rigs whose redemption pool closed their session, by rig label: the
     /// redemption they go back to on reconnect (see [`RETURN_WINDOW`]).
     returning: HashMap<String, (RedemptionId, Instant)>,
+    /// Rigs closed because they couldn't move to an order in place: the
+    /// order they go to when they reconnect (see [`Router::reconnecting_to`]).
+    redirects: Vec<Redirect>,
     /// [`Redemption::pools_rev`] last seen per redemption.
     pools_rev: HashMap<RedemptionId, u32>,
     /// Accepted work per rig label since the proxy started, for the
@@ -574,6 +577,28 @@ struct Inner {
     /// [`Router::set_rate_cap`]: the mine's own redemptions of expired
     /// epochs ramp up under one.
     rate_caps: HashMap<RedemptionId, f64>,
+}
+
+/// A rig closed so it reconnects onto an order (see
+/// [`Router::reconnecting_to`]), told apart by its rig label or address.
+#[derive(Debug, Clone)]
+struct Redirect {
+    rig: Option<String>,
+    ip: Option<std::net::IpAddr>,
+    id: RedemptionId,
+    /// Which orders the rig filled: kept until its authorize says again,
+    /// which may come only after its subscribe is answered.
+    serves: Serves,
+    at: Instant,
+}
+
+impl Redirect {
+    fn matches(&self, rig: Option<&String>, ip: Option<std::net::IpAddr>) -> bool {
+        match (&self.rig, rig) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.ip.is_some() && self.ip == ip,
+        }
+    }
 }
 
 /// Hosts of the mints whose orders this proxy fills, so a redeemer's pool
@@ -966,6 +991,24 @@ impl Router {
     /// `mining.authorize` when it has already sent it: a miner with a
     /// home pool idles there instead of on the default pool.
     pub fn assign_with(&self, conn: ConnectionId, authorize: Option<&Value>) -> Assignment {
+        self.assign_resuming(conn, authorize, false)
+    }
+
+    /// Like [`Router::assign_with`]; `resuming` when a Stratum relay is
+    /// resuming the miner on this connection (it sent
+    /// [`crate::stratum::RESUME_METHOD`]). A rig the router just closed
+    /// because it couldn't move in place (see [`Router::reconnecting_to`])
+    /// goes straight to that order, so the extranonce it subscribes with
+    /// is that pool's. A resumed connection goes there too but leaves the
+    /// redirect for the miner's fresh connection: a relay that can't hand
+    /// the miner the new extranonce closes it, and it reconnects.
+    pub fn assign_resuming(
+        &self,
+        conn: ConnectionId,
+        authorize: Option<&Value>,
+        resuming: bool,
+    ) -> Assignment {
+        let ip = self.sessions().ip_of(conn);
         let identity = authorize.and_then(|p| MinerIdentity::from_params(p, &self.home()));
         if let Some(why) = identity.as_ref().and_then(|i| i.refused_pool.as_ref()) {
             tracing::warn!(%conn, reason = %why, "ignoring the miner's pool= option");
@@ -988,12 +1031,42 @@ impl Router {
             let r = active.iter().find(|r| r.id == id)?;
             redemption_route(r, &inner, now)
         });
-        let route = match back {
-            Some(r) => {
+        inner
+            .redirects
+            .retain(|d| now.saturating_duration_since(d.at) < RETURN_WINDOW);
+        let redirect = match back {
+            Some(_) => None,
+            None => inner
+                .redirects
+                .iter()
+                .position(|d| d.matches(label.as_ref(), ip))
+                .and_then(|i| {
+                    let d = if resuming {
+                        inner.redirects[i].clone()
+                    } else {
+                        inner.redirects.remove(i)
+                    };
+                    // Its authorize may not be here yet: what it served
+                    // before stands until then.
+                    let serves = if identity.is_some() {
+                        serves.clone()
+                    } else {
+                        d.serves
+                    };
+                    let r = serves.filter(&all).into_iter().find(|r| r.id == d.id)?;
+                    Some((redemption_route(&r, &inner, now)?, serves))
+                }),
+        };
+        let (route, serves) = match (back, redirect) {
+            (Some(r), _) => {
                 tracing::info!(%conn, rig = ?label, "rig back from a dropped pool session: retrying the same redemption");
-                r
+                (r, serves)
             }
-            None => pick_route(&active, &inner, None, now, &idle),
+            (None, Some((r, serves))) => {
+                tracing::info!(%conn, rig = ?label, ?ip, resuming, "rig reconnected after a move it couldn't make in place: placing it on that redemption");
+                (r, serves)
+            }
+            (None, None) => (pick_route(&active, &inner, None, now, &idle), serves),
         };
         let (tx, rx) = watch::channel(Signal::Stay);
         inner.conns.insert(
@@ -1126,6 +1199,50 @@ impl Router {
         if let Some(rig) = inner.conns.get(&conn).and_then(|b| b.rig.clone()) {
             inner.returning.insert(rig, (id, now));
         }
+    }
+
+    /// `conn` is closing because it couldn't move to `target` in place
+    /// (its extranonce or version-rolling mask doesn't fit there, or it
+    /// wasn't authorized yet). When the miner reconnects within
+    /// [`RETURN_WINDOW`], [`Router::assign_resuming`] places it on
+    /// `target`'s redemption before its subscribe is answered, instead of
+    /// on its idle pool, from where it would be moved and closed again.
+    /// The rig is told apart by its label, else by its address.
+    pub fn reconnecting_to(&self, conn: ConnectionId, target: &Route) {
+        let Some(id) = target.redemption_id() else {
+            return;
+        };
+        let ip = self.sessions().ip_of(conn);
+        let now = Instant::now();
+        let mut inner = self.lock();
+        let Some(b) = inner.conns.get(&conn) else {
+            return;
+        };
+        let (rig, serves) = (b.rig.clone(), b.serves.clone());
+        if rig.is_none() && ip.is_none() {
+            return;
+        }
+        inner
+            .redirects
+            .retain(|d| now.saturating_duration_since(d.at) < RETURN_WINDOW);
+        inner.redirects.push(Redirect {
+            rig,
+            ip,
+            id,
+            serves,
+            at: now,
+        });
+    }
+
+    /// Whether a rig closed by [`Router::reconnecting_to`] may reconnect
+    /// soon: the proxy then reads each new miner's authorize before
+    /// placing it, so the rig can be recognised.
+    pub fn expects_reconnects(&self) -> bool {
+        let now = Instant::now();
+        self.lock()
+            .redirects
+            .iter()
+            .any(|d| now.saturating_duration_since(d.at) < RETURN_WINDOW)
     }
 
     /// The miner's authorize arrived after the connection was placed
@@ -3624,6 +3741,97 @@ mod tests {
             operator_secret_sha256: Some(crate::suppliers::secret_hash("op")),
             ..HomeConfig::default()
         })
+    }
+
+    /// A rig closed because it couldn't move to an order in place comes
+    /// back on that order, even before its authorize says who it is (it
+    /// may wait for the subscribe answer), so it is not put on the default
+    /// pool and closed again.
+    #[test]
+    fn a_rig_closed_for_an_order_reconnects_onto_it() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = operator_router(ledger.clone());
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let auth = serde_json::json!(["hashu.mrr1", "pw=op"]);
+        let a = router.assign_with(ConnectionId::next(), Some(&auth));
+        router.peer(a.conn, ip, false);
+        assert_eq!(a.route.redemption_id(), None);
+        assert!(!router.expects_reconnects());
+        open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
+        assert_eq!(router.reconcile(), 1);
+        let target = switch_target(&a);
+        // A move to the default pool needs no redirect.
+        router.reconnecting_to(a.conn, &router.idle_route(None));
+        assert!(!router.expects_reconnects());
+        router.reconnecting_to(a.conn, &target);
+        router.release(a.conn);
+        assert!(router.expects_reconnects());
+
+        // Another rig from elsewhere, not identified yet: default pool.
+        let other = ConnectionId::next();
+        router.peer(other, "198.51.100.1".parse().unwrap(), false);
+        assert_eq!(router.assign_with(other, None).route.redemption_id(), None);
+
+        // A relay resuming it puts it there but keeps the redirect for the
+        // miner's fresh connection.
+        let r = ConnectionId::next();
+        router.peer(r, ip, false);
+        let resumed = router.assign_resuming(r, Some(&auth), true);
+        assert_eq!(resumed.route, target);
+        router.release(r);
+
+        // The fresh connection, authorize not here yet, recognised by its
+        // address: straight onto the order, still one of Hashu's rigs.
+        let b = ConnectionId::next();
+        router.peer(b, ip, false);
+        let back = router.assign_with(b, None);
+        assert_eq!(back.route, target);
+        assert_eq!(router.lock().conns[&b].serves, Serves::Operator);
+        assert!(!router.expects_reconnects());
+        // Only once.
+        let c = ConnectionId::next();
+        router.peer(c, ip, false);
+        assert_eq!(router.assign_with(c, None).route.redemption_id(), None);
+    }
+
+    #[test]
+    fn a_redirect_goes_by_rig_label_first_and_expires() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = operator_router(ledger.clone());
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
+        let a = router.assign_with(
+            ConnectionId::next(),
+            Some(&serde_json::json!(["hashu.mrr1", "pw=op"])),
+        );
+        router.peer(a.conn, ip, false);
+        let target = a.route.clone();
+        assert_eq!(target.redemption_id(), Some(rid(1)));
+        router.reconnecting_to(a.conn, &target);
+        router.release(a.conn);
+        // Same address, another rig: not this redirect.
+        let b = ConnectionId::next();
+        router.peer(b, ip, false);
+        let unknown = serde_json::json!(["someone.else", "x"]);
+        assert_eq!(
+            router.assign_with(b, Some(&unknown)).route.redemption_id(),
+            None
+        );
+        assert!(router.expects_reconnects());
+        // Too late: ignored and dropped.
+        router.lock().redirects[0].at -= RETURN_WINDOW;
+        assert!(!router.expects_reconnects());
+        let c = ConnectionId::next();
+        router.peer(c, ip, false);
+        assert_eq!(router.assign_with(c, None).route.redemption_id(), None);
+        assert!(router.lock().redirects.is_empty());
+        // A connection the router no longer knows, or one with neither a
+        // label nor an address, leaves none.
+        router.release(c);
+        router.reconnecting_to(c, &target);
+        let d = router.assign_with(ConnectionId::next(), None);
+        router.reconnecting_to(d.conn, &target);
+        assert!(router.lock().redirects.is_empty());
     }
 
     #[test]
