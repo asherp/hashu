@@ -10,6 +10,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #314 Stop selling an epoch before it ends
   - Operator setting, default 24 h; later epochs keep selling
   - Checkout shows when to redeem by
+
 ## 2026.1229.2
 
 - #310 Backups run in the service's own image
