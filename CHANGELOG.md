@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #312 Miners can connect over TLS (stratum+ssl)
+  - Same port as plain Stratum
+  - Uses Caddy's certificate, reloaded on renewal
+
 ## 2026.1229.2
 
 - #310 Backups run in the service's own image
