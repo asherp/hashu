@@ -353,14 +353,15 @@ their dashboard, never on the waitlist).
   placed rig moves to another order only when that brings both clearly
   closer to their shares, and an order keeps its fastest rig. With more
   orders than rigs, orders take turns: each order's deficit (what its
-  share owed it minus what it got, summed over time) says who is
-  furthest behind. A waiting order borrows a spare rig from an order
-  with two or more after ten seconds; an order's only rig moves after
-  a minute there to the waiting order furthest behind, if that one
-  is behind by over half a turn of the rig's work; one such hand-over a
-  minute, from the served order furthest ahead (four rigs on five
-  orders: each rig stays about four minutes, each order waits about
-  one). Equal orders swap
+  share owed it minus what it got, summed over time, at most a turn
+  ahead) divided by its target rate says how far behind schedule it
+  is. A waiting order borrows a spare rig from an order with two or
+  more after ten seconds; an order's only rig moves after a minute
+  there to the waiting order furthest behind schedule, if that one is
+  further behind by over half a turn; per mint, no more such hand-overs
+  a minute than orders waiting, each from the served order furthest
+  ahead (four rigs on five orders: each rig stays about four minutes,
+  each order waits about one). Equal orders swap
   every minute; a small order beside a big one gets turns about as
   often as its share. On a pool that ignores the starting difficulty
   the proxy asks for (and so floods each new session with easy shares
