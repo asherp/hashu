@@ -197,6 +197,11 @@ impl SessionLog {
         }
     }
 
+    /// Where connection `conn` comes from, as far as known.
+    pub fn ip_of(&self, conn: ConnectionId) -> Option<IpAddr> {
+        self.ips.get(&conn).copied()
+    }
+
     /// A relay said connection `conn` resumes a miner that connected at
     /// `since` (if it said). Moves the connection onto that session if it
     /// was opened as a new one.

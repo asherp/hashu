@@ -26,7 +26,8 @@
 //! worker), the daemon stays away longer than [`Config::hold`], the
 //! replayed authorize is refused, the new session's extranonce differs and
 //! the miner can't take `mining.set_extranonce`, the version-rolling mask
-//! changed, or sessions keep ending right after resuming.
+//! changed, sessions keep ending right after resuming, or the daemon
+//! asks for a fresh connection ([`RECONNECT_METHOD`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -55,6 +56,15 @@ pub const RESUME_METHOD: &str = "hashu.resume";
 /// the daemon records where the miner really connected from (it only sees
 /// the relay). Must match `hashu_proxy::stratum::PEER_METHOD`.
 pub const PEER_METHOD: &str = "hashu.peer";
+
+/// Line the daemon sends just before closing a miner's session so it
+/// reconnects onto a pool it can't be moved to in place:
+/// `{"id":null,"method":"hashu.reconnect","params":["<why>"]}`. The relay
+/// closes the miner rather than resuming it: a resumed session would
+/// hand it an extranonce it can't take, and a fresh connection is placed
+/// on the right pool before its subscribe is answered. Never forwarded to
+/// the miner. Must match `hashu_proxy::stratum::RECONNECT_METHOD`.
+pub const RECONNECT_METHOD: &str = "hashu.reconnect";
 
 /// Request ids the relay uses for a replayed handshake. Within 32 bits
 /// (some pools read ids as `u32`) and apart from the daemon's own
@@ -347,6 +357,23 @@ fn parse(line: &str) -> Option<Value> {
 enum Lost {
     Miner(String),
     Daemon(String),
+    /// The daemon asked for the miner to reconnect ([`RECONNECT_METHOD`]).
+    Reconnect(String),
+}
+
+/// The reason in a [`RECONNECT_METHOD`] line, if `line` is one.
+fn reconnect_reason(line: &str) -> Option<String> {
+    let v = parse(line)?;
+    if v.get("method").and_then(Value::as_str) != Some(RECONNECT_METHOD) {
+        return None;
+    }
+    Some(
+        v.get("params")
+            .and_then(|p| p.get(0))
+            .and_then(Value::as_str)
+            .unwrap_or("no reason given")
+            .to_string(),
+    )
 }
 
 /// One miner, for as long as it stays connected. Returns why it closed.
@@ -385,6 +412,9 @@ async fn session(
     loop {
         let why = match forward(&mut miner, &mut mw, &mut daemon, &mut f).await {
             Lost::Miner(why) => return Ok(why),
+            Lost::Reconnect(why) => {
+                return Ok(format!("daemon asked the miner to reconnect ({why})"))
+            }
             Lost::Daemon(why) => why,
         };
         if !f.established() {
@@ -440,6 +470,9 @@ async fn forward(
             },
             l = daemon.lines.next_line() => match l {
                 Ok(Some(l)) => {
+                    if let Some(why) = reconnect_reason(&l) {
+                        return Lost::Reconnect(why);
+                    }
                     if f.on_daemon(&l) {
                         if let Err(e) = write_line(mw, &l).await {
                             return Lost::Miner(format!("miner write: {e}"));
@@ -571,6 +604,9 @@ async fn resume(
         let l = json!({"id": null, "method": "mining.set_extranonce", "params": [en1, en2]});
         write_line(mw, &l.to_string()).await?;
         f.extranonce = r.extranonce.clone();
+    }
+    if let Some(why) = r.held.iter().find_map(|l| reconnect_reason(l)) {
+        return Ok(Err(format!("daemon asked the miner to reconnect ({why})")));
     }
     for l in &r.held {
         f.on_daemon(l);
@@ -716,6 +752,25 @@ mod tests {
         assert_eq!(id, &json!(8));
         let r: Value = serde_json::from_str(&refusal(id, m)).unwrap();
         assert_eq!(r["error"][0], 21);
+    }
+
+    #[test]
+    fn spots_the_daemons_reconnect_request() {
+        assert_eq!(
+            reconnect_reason(
+                r#"{"id":null,"method":"hashu.reconnect","params":["en2 too small"]}"#
+            ),
+            Some("en2 too small".into())
+        );
+        assert_eq!(
+            reconnect_reason(r#"{"id":null,"method":"hashu.reconnect"}"#),
+            Some("no reason given".into())
+        );
+        assert_eq!(
+            reconnect_reason(r#"{"id":null,"method":"mining.notify","params":[]}"#),
+            None
+        );
+        assert_eq!(reconnect_reason("not json"), None);
     }
 
     #[test]
