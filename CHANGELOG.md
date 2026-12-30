@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #326 Operator: name MRR rental workers by rental; chart bands show the rental
+  - Stock tab button; needs the MRR key's rent permission
+  - Legend shows measured of rented TH/s
 - #325 Operator hashrate chart: a band per connection, spans up to 30 days
   - Rentals sharing a worker show as mrr, mrr #2, mrr #3…
   - Spans 6 h / 24 h / 7 d / 30 d from the saved history
