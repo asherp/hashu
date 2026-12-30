@@ -350,8 +350,8 @@ their dashboard, never on the waitlist).
   (extra rigs stay on the default pool). Rigs stay on their order until
   it fills, except: a first-half order with no rig takes the biggest rig
   from an order past half at once (even its only rig), and an order with
-  no rig for two minutes takes one from an order in the same half that
-  has two or more. So one miner serves each new order's first half as it
+  no rig for ten seconds takes one from an order in the same half that
+  has two or more (that order keeps its fastest rig). So one miner serves each new order's first half as it
   arrives, then finishes the order it is on. The router polls the ledger
   for new redemptions and wakes on the share crediter's completion
   signal.

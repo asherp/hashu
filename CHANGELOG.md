@@ -10,6 +10,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #315 Rig list sums connections sharing a worker
   - Rentals on one pool profile show their total hashrate
   - Each row has a sessions count
+- #316 Parallel redemptions start after 10 s, not 2 min
+  - Spare rig moves; the giving redemption keeps its fastest
 - #313 Price hashes from rental cost + markup
   - MRR price paid plus its 3% fee, averaged by TH/s
   - No rental cost: market, then fallback price
