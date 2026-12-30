@@ -564,6 +564,15 @@ td.num, th.num { text-align: right; }
 </div>
 
 <div class="panel" id="tab-prices" role="tabpanel" aria-labelledby="tabbtn-prices" hidden>
+  <section class="card" aria-labelledby="h-sales" id="sales-card">
+    <h2 id="h-sales">Sales</h2>
+    <dl class="kv" id="sales-kv"></dl>
+    <div class="scroll" style="max-height:360px;overflow-y:auto"><table>
+      <thead><tr><th>Paid</th><th>Hashes</th><th>Took in</th><th>Price</th><th>Rail</th></tr></thead>
+      <tbody id="sales-rows"><tr><td colspan="5" class="sub">None yet.</td></tr></tbody>
+    </table></div>
+    <p class="note">From the mine's own quotes. Blank where the mine doesn't know the amount (ehash swaps pay in work). Test mints aren't listed.</p>
+  </section>
   <div class="cols">
     <section class="card" aria-labelledby="h-ctl">
       <h2 id="h-ctl">Mine controls</h2>
@@ -2332,6 +2341,46 @@ $('btn-eff-add').addEventListener('click', (ev) => {
 })
 pollEff()
 setInterval(pollEff, 10000)
+
+// ---- sales ---------------------------------------------------------------
+const salesState = { data: null }
+const fmtSats = (msat) => msat == null ? '—' : `${Math.round(msat / 1000).toLocaleString()} sats`
+const fmtUsd = (micro, coin) => `${(micro / 1e6).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${esc(coin)}`
+const fmtSaleTime = (s) => new Date(s * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+const RAILS = { bolt11: 'Lightning', btc: 'On-chain', usdt: 'USDT', usdc: 'USDC', ehash: 'Ehash', sats: 'Ecash sats' }
+function salesTake (t) {
+  const parts = [fmtSats(t.msat)]
+  for (const [c, m] of Object.entries(t.usd_micro || {})) parts.push(fmtUsd(m, c))
+  return `${parts.join(' + ')} · ${t.count.toLocaleString()} sale${t.count === 1 ? '' : 's'}`
+}
+function renderSales () {
+  const d = salesState.data
+  if (!d) return
+  const r = d.rentals || {}
+  const cost = r.sats_per_day != null ? `${Math.round(r.sats_per_day).toLocaleString()} sats/day` : '—'
+  const unknown = r.ths_unknown_cost > 0 ? ` (+ ${fmtThs(r.ths_unknown_cost)} TH/s cost unknown)` : ''
+  $('sales-kv').innerHTML = kv([
+    ['Last 24 h', salesTake(d.day)],
+    ['Rentals cost', cost + unknown],
+    ['All time', d.first_s != null ? `${salesTake(d.all)} since ${fmtSaleTime(d.first_s)}` : '—'],
+  ])
+  $('sales-rows').innerHTML = (d.sales || []).map((x) => {
+    const paid = x.msat != null ? fmtSats(x.msat) : x.usd_micro != null ? fmtUsd(x.usd_micro, x.coin) : '—'
+    const per = x.msat != null ? `${Math.round(x.msat * 1024 / x.tih / 1000).toLocaleString()} sats/PiH`
+      : x.usd_micro != null ? `${fmtUsd(x.usd_micro * 1024 / x.tih, x.coin)}/PiH` : '—'
+    const epoch = x.epoch != null ? ` <span class="note">epoch ${x.epoch}</span>` : ''
+    return `<tr><td style="white-space:nowrap">${fmtSaleTime(x.time_s)}</td><td>${HashuAmount.fmtHashes(x.tih)}${epoch}</td>` +
+      `<td style="white-space:nowrap">${paid}</td><td style="white-space:nowrap">${per}</td><td>${esc(RAILS[x.rail] || x.rail)}</td></tr>`
+  }).join('') || '<tr><td colspan="5" class="sub">None yet.</td></tr>'
+  if (d.count > (d.sales || []).length) {
+    $('sales-rows').insertAdjacentHTML('beforeend', `<tr><td colspan="5" class="note">Newest ${d.sales.length} of ${d.count.toLocaleString()}.</td></tr>`)
+  }
+}
+async function pollSales () {
+  try { salesState.data = await api('api/sales'); renderSales() } catch (e) { /* the next poll retries */ }
+}
+pollSales()
+setInterval(pollSales, 30000)
 
 // ---- rig records (how long rig sessions with IPs are kept) --------------
 const rigRec = { data: null }
