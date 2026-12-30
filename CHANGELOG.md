@@ -10,6 +10,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #314 Stop selling an epoch before it ends
   - Operator setting, default 24 h; later epochs keep selling
   - Checkout shows when to redeem by
+- #312 Miners can connect over TLS (stratum+ssl)
+  - Same port as plain Stratum
+  - Uses Caddy's certificate, reloaded on renewal
 
 ## 2026.1229.2
 
