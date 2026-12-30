@@ -217,7 +217,7 @@ pub async fn proxy_routed_connection(
     credit: Option<CreditContext>,
 ) -> Result<()> {
     let mut miner = MinerSide::new(miner_socket);
-    let authorize = if !router.wants_authorize() {
+    let authorize = if !router.wants_authorize() && !router.expects_reconnects() {
         None
     } else {
         miner.wait_for_authorize(AUTHORIZE_WAIT).await
@@ -238,7 +238,21 @@ pub async fn proxy_routed_connection(
         let _ = miner.w.flush().await;
         return Ok(());
     }
-    let assignment = router.assign_with(conn, authorize.as_ref());
+    // A relay's lines come first: where the miner is, and whether this
+    // resumes it. Both help recognise a rig that was just closed.
+    let mut resuming = false;
+    for v in miner.prelude.iter().filter_map(|l| parse(l)) {
+        match v.get("method").and_then(Value::as_str) {
+            Some(PEER_METHOD) => {
+                if let Some(ip) = peer_param(v.get("params")) {
+                    router.peer(conn, ip, true);
+                }
+            }
+            Some(RESUME_METHOD) => resuming = true,
+            _ => {}
+        }
+    }
+    let assignment = router.assign_resuming(conn, authorize.as_ref(), resuming);
     let result = async {
         let mut route = assignment.route;
         // A redeemer's pool that can't be dialed: try its fallback pools
@@ -332,6 +346,8 @@ struct MinerFacts {
     downstream: Option<Extranonce>,
     /// Extranonce a Stratum relay asked to keep (see [`RESUME_METHOD`]).
     resume: Option<Extranonce>,
+    /// The miner came through a Stratum relay (it sent [`PEER_METHOD`]).
+    relayed: bool,
 }
 
 /// Sent by a Stratum relay (`hashu-relay`) before it replays a miner's
@@ -351,6 +367,15 @@ pub const RESUME_METHOD: &str = "hashu.resume";
 /// own address is all the TCP connection shows), believing it only on a
 /// connection from a private network. Never forwarded to a pool.
 pub const PEER_METHOD: &str = "hashu.peer";
+
+/// Sent to a Stratum relay (`hashu-relay`) just before the proxy closes
+/// a miner's connection so it reconnects onto another pool it can't be
+/// moved to in place: `{"id":null,"method":"hashu.reconnect","params":
+/// ["<why>"]}`. The relay then closes the miner instead of resuming it
+/// on a new connection, which would hand it an extranonce it can't take.
+/// Sent only on connections that came through a relay ([`PEER_METHOD`]).
+/// Must match `hashu_relay::RECONNECT_METHOD`.
+pub const RECONNECT_METHOD: &str = "hashu.reconnect";
 
 /// The miner address a [`PEER_METHOD`] line gives.
 fn peer_param(params: Option<&Value>) -> Option<std::net::IpAddr> {
@@ -839,9 +864,8 @@ async fn relay(
                         break "router kick".into();
                     }
                     Signal::Switch(target) => {
-                        if let Err(why) = c.begin_switch(target) {
-                            tracing::info!(conn = %c.ctx.conn, reason = %why, "can't switch in place; closing miner connection so it reconnects");
-                            break format!("router kick ({why})");
+                        if let Err(why) = c.begin_switch(target.clone()) {
+                            break c.reconnect_to(&target, &why).await;
                         }
                     }
                 }
@@ -985,6 +1009,7 @@ impl Conn {
         let m = &mut self.miner;
         match method {
             Some(PEER_METHOD) => {
+                m.relayed = true;
                 if let (Some(router), Some(ip)) = (&self.ctx.router, peer_param(params.as_ref())) {
                     router.peer(self.ctx.conn, ip, true);
                 }
@@ -1309,11 +1334,24 @@ impl Conn {
                 }
                 None
             }
-            SwitchFail::Incompatible(why) => {
-                tracing::info!(conn = %self.ctx.conn, reason = %why, "can't switch in place; closing miner connection so it reconnects");
-                Some(format!("router kick ({why})"))
-            }
+            SwitchFail::Incompatible(why) => Some(self.reconnect_to(&sw.target, &why).await),
         }
+    }
+
+    /// The move to `target` can't be made in place: have the router place
+    /// the miner there when it reconnects, tell a relay in front of it to
+    /// let it reconnect rather than resume it ([`RECONNECT_METHOD`]), and
+    /// return the reason the connection closes.
+    async fn reconnect_to(&mut self, target: &Route, why: &str) -> String {
+        tracing::info!(conn = %self.ctx.conn, reason = %why, "can't switch in place; closing miner connection so it reconnects");
+        if let Some(r) = &self.ctx.router {
+            r.reconnecting_to(self.ctx.conn, target);
+        }
+        if self.miner.relayed {
+            let line = json!({"id": null, "method": RECONNECT_METHOD, "params": [why]});
+            let _ = self.write_miner(&[terminated(&line.to_string())]).await;
+        }
+        format!("router kick ({why})")
     }
 
     async fn start_handshake(&mut self, stream: PoolStream) -> Progress {

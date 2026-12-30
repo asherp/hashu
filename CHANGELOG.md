@@ -11,6 +11,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
   - Time, hashes, sats or USDT taken in, price, rail
   - Last 24 h take vs rentals' daily cost
   - Blank where the mine doesn't know the amount
+- #319 Rigs that can't switch pools in place reconnect once, not in a loop
+  - Reconnecting rig placed on its redemption's pool before subscribe
+  - Relay lets such a rig reconnect instead of resuming it
 
 ## 2026.1230.1
 
