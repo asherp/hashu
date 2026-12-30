@@ -91,6 +91,10 @@ pub struct Rental {
     pub ths: f64,
     /// When the rental stops mining, unix ms.
     pub end_ms: u64,
+    /// What it cost per TH of work, sats, fees included: what the
+    /// "rental cost + markup" price follows. `None`: unknown, or no cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sats_per_th: Option<f64>,
 }
 
 impl Rental {
@@ -113,6 +117,21 @@ impl Rental {
     fn running(&self, now_ms: u64) -> bool {
         self.end_ms > now_ms
     }
+}
+
+/// What the rentals running at `now_ms` cost per TH of work, sats,
+/// averaged by their TH/s. Rentals with no known cost (and the operator's
+/// own rigs, which aren't rentals) don't count. `None` without any.
+fn running_cost<'a>(rentals: impl Iterator<Item = &'a Rental>, now_ms: u64) -> Option<f64> {
+    let (ths, cost) = rentals
+        .filter(|r| r.running(now_ms) && r.ths > 0.0)
+        .filter_map(|r| {
+            r.sats_per_th
+                .filter(|c| c.is_finite() && *c > 0.0)
+                .map(|c| (r.ths, c))
+        })
+        .fold((0.0, 0.0), |(t, c), (ths, cost)| (t + ths, c + ths * cost));
+    (ths > 0.0).then_some(cost / ths)
 }
 
 /// TH/s of the rentals still running at `now_ms`.
@@ -412,6 +431,13 @@ impl CapacityBook {
         }
     }
 
+    /// What the running rentals (manual and MRR) cost per TH of work,
+    /// sats, averaged by TH/s; `None` when none has a known cost.
+    pub fn rental_cost_sats_per_th(&self, now_ms: u64) -> Option<f64> {
+        let g = self.inner.lock().unwrap();
+        running_cost(g.p.manual.iter().chain(g.p.mrr.iter()), now_ms)
+    }
+
     /// Where live hashrate comes from (the proxy's operator rigs, TH/s).
     pub fn set_live_source(&self, f: LiveHashrate) {
         *self.live.lock().unwrap() = Some(LiveSource(f));
@@ -702,6 +728,7 @@ pub fn rental_from_json(v: &serde_json::Value, now_ms: u64) -> Result<Rental, St
         label: s("label"),
         ths,
         end_ms,
+        sats_per_th: None,
     })
 }
 
@@ -720,6 +747,7 @@ mod tests {
             label: String::new(),
             ths: 1.0,
             end_ms: 2 * H,
+            sats_per_th: None,
         };
         assert!((r.tih_left(H) - T).abs() < 1e-6);
         let book = CapacityBook::new();
@@ -736,7 +764,42 @@ mod tests {
             label: String::new(),
             ths,
             end_ms,
+            sats_per_th: None,
         }
+    }
+
+    #[test]
+    fn rental_cost_is_averaged_by_ths_over_running_rentals() {
+        let book = CapacityBook::new();
+        assert_eq!(book.rental_cost_sats_per_th(0), None);
+        let cost = |ths, end_ms, c| Rental {
+            sats_per_th: c,
+            ..rental(ths, end_ms)
+        };
+        // 1 TH/s at 4 and 3 TH/s at 8 average to 7; the unknown cost, the
+        // ended rental and the zero-hashrate one don't count.
+        book.set_manual(vec![cost(1.0, 10 * H, Some(4.0)), cost(5.0, 10 * H, None)]);
+        book.set_mrr(
+            Ok(vec![
+                cost(3.0, 10 * H, Some(8.0)),
+                cost(9.0, H, Some(100.0)),
+                cost(0.0, 10 * H, Some(100.0)),
+                cost(2.0, 10 * H, Some(f64::NAN)),
+            ]),
+            2 * H,
+        );
+        assert_eq!(book.rental_cost_sats_per_th(2 * H), Some(7.0));
+        // All ended: none.
+        assert_eq!(book.rental_cost_sats_per_th(11 * H), None);
+        // The cost round-trips through the saved file; none is left out.
+        let v = serde_json::to_value(cost(1.0, 1, Some(2.5))).unwrap();
+        assert_eq!(v["sats_per_th"], 2.5);
+        assert!(serde_json::to_value(rental(1.0, 1))
+            .unwrap()
+            .get("sats_per_th")
+            .is_none());
+        let back: Rental = serde_json::from_value(v).unwrap();
+        assert_eq!(back.sats_per_th, Some(2.5));
     }
 
     #[test]
@@ -1035,6 +1098,7 @@ mod epoch_tests {
             label: String::new(),
             ths,
             end_ms,
+            sats_per_th: None,
         }
     }
 

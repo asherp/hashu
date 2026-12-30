@@ -262,6 +262,7 @@ mod tests {
                 label: label.into(),
                 ths,
                 end_ms: 10_000,
+                sats_per_th: None,
             },
             hours_left: 1.0,
             tih_left: ths,

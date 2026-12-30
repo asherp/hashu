@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #313 Price hashes from rental cost + markup
+  - MRR price paid plus its 3% fee, averaged by TH/s
+  - No rental cost: market, then fallback price
 - #312 Miners can connect over TLS (stratum+ssl)
   - Same port as plain Stratum
   - Uses Caddy's certificate, reloaded on renewal
