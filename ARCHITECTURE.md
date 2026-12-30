@@ -341,18 +341,20 @@ their dashboard, never on the waitlist).
 
 - Receives "redirect" intents from voucher accounting.
 - *Prototype:* dedicated assignment (below) is what ships first: each
-  rig serves one order at a time. **First half first:** orders with less
-  than half their hashes delivered outrank orders past half; within each
-  half, orders with no rig (longest waiting first) come before served
-  ones, then orders the rig fits, then fewest rigs, then oldest. Each
-  connection's hashrate is an EWMA of its accepted share work, and an
-  order whose rigs already finish it within a minute takes no more
-  (extra rigs stay on the default pool). Rigs stay on their order until
-  it fills, except: a first-half order with no rig takes the biggest rig
-  from an order past half at once (even its only rig), and an order with
-  no rig for ten seconds takes one from an order in the same half that
-  has two or more (that order keeps its fastest rig). So one miner serves each new order's first half as it
-  arrives, then finishes the order it is on. The router polls the ledger
+  rig serves one order at a time. **Shares by size:** each open order's
+  share of the rigs' hashrate is in proportion to its size (hashes
+  redeemed in all), so every order moves the same fraction of itself per
+  second and splitting an order gains nothing. No order gets more than
+  finishes it within five minutes, or its redeemer's rate cap; the rest
+  goes to the others. Each connection's hashrate is an EWMA of its
+  accepted share work. Free rigs are placed slowest first: an order with
+  no rig takes one (oldest first), else the order furthest below its
+  share, so small orders run on small rigs with little overshoot. A
+  placed rig moves to another order only when that brings both clearly
+  closer to their shares, and an order keeps its fastest rig. With more
+  orders than rigs, the extras wait in line: after ten seconds the
+  oldest borrows a spare rig from an order with two or more, else it
+  takes the next rig to free up. The router polls the ledger
   for new redemptions and wakes on the share crediter's completion
   signal.
 - Maintains a per-redemption allocation. Strategy v0: proportional —
