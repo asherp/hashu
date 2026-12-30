@@ -40,9 +40,8 @@
 //!   with two exceptions ([`rescue`]): a first-half order with no rig
 //!   takes the biggest rig from an order past half at once, even its only
 //!   rig; and an order with no rig for [`STARVE_AFTER`] takes one from an
-//!   order in the same half that has two or more. A first-half order
-//!   keeps its fastest rig and gives up a smaller one. One rig per order
-//!   per pass.
+//!   order in the same half that has two or more. That order keeps its
+//!   fastest rig and gives up a smaller one. One rig per order per pass.
 //! - **Fallback pools.** A redemption lists its pool and up to
 //!   [`hashu_core::redemption::MAX_FALLBACK_POOLS`] fallbacks. A pool that
 //!   can't be dialed, refuses the authorize, drops the session
@@ -114,9 +113,14 @@ pub const RETURN_WINDOW: Duration = Duration::from_secs(120);
 /// overshoot per rig) small against the run.
 pub const TARGET_RUN: Duration = Duration::from_secs(60);
 
-/// An order with no rig for this long jumps ahead of size matching, so a
-/// small order is not left waiting behind big ones forever.
-pub const STARVE_AFTER: Duration = Duration::from_secs(120);
+/// An order with no rig for this long jumps ahead of size matching, and
+/// takes a spare rig from an order that has two or more (see [`rescue`]).
+/// Short, so a second redemption starts within seconds when the first has
+/// rigs to spare. It can't make rigs bounce: a rig moves only to an order
+/// with no rig, from one that keeps its fastest, so each move leaves one
+/// fewer order without a rig. The few seconds still ride out a rig that
+/// reconnects at once: [`Router::assign`] puts it on an order with no rig.
+pub const STARVE_AFTER: Duration = Duration::from_secs(10);
 
 /// Time constant of the per-connection hashrate EWMA: the mine's reported
 /// hashrate is a 5 minute average. Long enough to smooth share noise on
@@ -1940,8 +1944,8 @@ impl Inner {
 /// anywhere: the oldest first-half order with no rig when `current` is
 /// past half (taking even its only rig), else the oldest order in the same
 /// half that has had no rig for [`STARVE_AFTER`] when `current` keeps
-/// another rig. A first-half `current` keeps its fastest rig: `conn` is
-/// given up only if it isn't that one. Without this a rig never left an
+/// another rig. Then `current` keeps its fastest rig: `conn` is given up
+/// only if it isn't that one. Without this a rig never left an
 /// open order, so a new or starved order waited for the others to finish.
 /// `skip` lists orders already sent a rig this pass.
 fn rescue(
@@ -1974,7 +1978,7 @@ fn rescue(
     if heading_to(current.id) < 2 {
         return None;
     }
-    if in_first_half(current) && fastest_on(inner, current.id, now) == Some(conn) {
+    if fastest_on(inner, current.id, now) == Some(conn) {
         return None;
     }
     active
@@ -2014,7 +2018,7 @@ fn fastest_on(inner: &Inner, id: RedemptionId, now: Instant) -> Option<Connectio
 /// that a first-half order with no rig takes a rig as soon as that rig's
 /// order is past half (even its only rig), and an order waiting
 /// [`STARVE_AFTER`] takes a spare rig from an order in the same half that
-/// has two or more (a first-half order keeps its fastest rig). Waiting
+/// has two or more (that order keeps its fastest rig). Waiting
 /// first-half orders go before waiting orders past half, oldest first
 /// within each. It ignores the slowdown of an order that gives up a rig,
 /// and counts its fastest rig as the one it keeps.
@@ -3354,6 +3358,40 @@ mod tests {
     }
 
     #[test]
+    fn spare_rigs_spread_over_new_orders_within_seconds_and_then_stay() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 1000);
+        // Four rentals on order 1, the first one fastest.
+        let rigs: Vec<_> = (0..4)
+            .map(|_| router.assign(ConnectionId::next()))
+            .collect();
+        for (i, a) in rigs.iter().enumerate() {
+            warm(&router, a.conn, 9.0 - i as f64, t0);
+        }
+        open_thh(&ledger, 2, 1000);
+        open_thh(&ledger, 3, 1000);
+        open_thh(&ledger, 4, 1000);
+        assert_eq!(router.reconcile_at(t0), 0);
+        assert_eq!(router.reconcile_at(t0 + STARVE_AFTER / 2), 0);
+        // Ten seconds on, each new order gets one rig; order 1 keeps its
+        // fastest.
+        let t1 = t0 + STARVE_AFTER;
+        assert_eq!(router.reconcile_at(t1), 3);
+        let got: std::collections::HashSet<_> = rigs[1..]
+            .iter()
+            .map(|a| switch_target(a).redemption_id().unwrap())
+            .collect();
+        assert_eq!(got, [rid(2), rid(3), rid(4)].into_iter().collect());
+        assert_eq!(router.lock().conns[&rigs[0].conn].pending, None);
+        // Every order has a rig: nothing moves again.
+        for k in 2..10 {
+            assert_eq!(router.reconcile_at(t0 + STARVE_AFTER * k), 0);
+        }
+    }
+
+    #[test]
     fn a_first_half_order_keeps_its_fastest_rig_whatever_the_connection_order() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
@@ -3400,7 +3438,7 @@ mod tests {
     }
 
     #[test]
-    fn an_order_past_half_gives_up_its_fastest_rig_to_a_starving_one() {
+    fn an_order_past_half_keeps_its_fastest_rig_for_a_starving_one() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
         let t0 = Instant::now();
@@ -3413,9 +3451,10 @@ mod tests {
         fill(&ledger, 1, 0.8);
         fill(&ledger, 2, 0.6);
         assert_eq!(router.reconcile_at(t0), 0);
-        // Both past half: the old rule, the bigger rig (placed first) moves.
+        // Both past half: the smaller rig moves, the bigger one stays.
         assert_eq!(router.reconcile_at(t0 + STARVE_AFTER), 1);
-        assert_eq!(switch_target(&a).redemption_id(), Some(rid(2)));
+        assert_eq!(switch_target(&b).redemption_id(), Some(rid(2)));
+        assert_eq!(router.lock().conns[&a.conn].pending, None);
     }
 
     #[test]
