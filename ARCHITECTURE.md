@@ -345,9 +345,10 @@ their dashboard, never on the waitlist).
   than half their hashes delivered outrank orders past half; within each
   half, orders with no rig (longest waiting first) come before served
   ones, then orders the rig fits, then fewest rigs, then oldest. Each
-  connection's hashrate is an EWMA of its accepted share work, and an
-  order whose rigs already finish it within a minute takes no more
-  (extra rigs stay on the default pool). Rigs stay on their order until
+  connection's hashrate is an EWMA of its accepted share work. Free rigs
+  are placed slowest first, and an order whose rigs already finish it
+  within five minutes takes no more (extra rigs stay on the default
+  pool), so small orders run on small rigs with little overshoot. Rigs stay on their order until
   it fills, except: a first-half order with no rig takes the biggest rig
   from an order past half at once (even its only rig), and an order with
   no rig for ten seconds takes one from an order in the same half that

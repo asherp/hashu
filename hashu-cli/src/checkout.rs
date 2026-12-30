@@ -3309,9 +3309,13 @@ mod tests {
 
         #[test]
         fn tiers_are_sent_in_tih() {
-            let t = hashu_proxy::router::rate_tiers(&[2.0 * HASHES_PER_TIH as f64, 1.0]);
+            // Slowest first: the 2 TiH/s rig alone fills 600 TiH in 5 min.
+            let t = hashu_proxy::router::rate_tiers(&[
+                2.0 * HASHES_PER_TIH as f64,
+                1e3 * HASHES_PER_TIH as f64,
+            ]);
             let v = json!(tiers_json(&t));
-            assert_eq!(v[0]["up_to_tih"], 120.0);
+            assert_eq!(v[0]["up_to_tih"], 600.0);
             assert_eq!(v[0]["hashrate_hs"], 2.0 * HASHES_PER_TIH as f64);
             assert_eq!(v[0]["rigs"], 1);
             assert!(v[1]["up_to_tih"].is_null());

@@ -7,7 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-- #321 Mine advertises the hashrate a redemption gets by size
+- #321 Slowest rigs first; mine advertises the hashrate each size gets
+  - Free rigs placed slowest first; a rig joins past 5 min (was 1)
   - `delivery.tiers`: size → hashrate, from the router's rules
   - Checkout ETA uses it
 

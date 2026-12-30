@@ -34,8 +34,10 @@
 //! - **Cap.** Each connection's hashrate is an EWMA of its accepted share
 //!   work ([`RIG_RATE_TAU`]). An order whose assigned rigs already finish
 //!   it within [`TARGET_RUN`] takes no more (more would only overshoot by
-//!   about a share per rig plus the switch drain). If every order is
-//!   capped, extra rigs stay on (or go back to) the default pool.
+//!   about a share per rig plus the switch drain). Free rigs are placed
+//!   slowest first, so a small order runs on small rigs and big ones stay
+//!   free for big orders. If every order is capped, extra rigs stay on
+//!   (or go back to) the default pool.
 //! - **Moving placed rigs.** A rig stays on its order until it fills,
 //!   with two exceptions ([`rescue`]): a first-half order with no rig
 //!   takes the biggest rig from an order past half at once, even its only
@@ -109,9 +111,12 @@ pub const RETURN_WINDOW: Duration = Duration::from_secs(120);
 /// How long the rigs on an order should take to finish it. Orders whose
 /// assigned hashrate would finish sooner are capped, and a rig fits an
 /// order only if it would not finish it sooner on its own share of the
-/// order. A minute keeps per-switch costs (a 5 s drain, about one share of
-/// overshoot per rig) small against the run.
-pub const TARGET_RUN: Duration = Duration::from_secs(60);
+/// order. Rigs join slowest first (see [`Router::reconcile`]), so a small
+/// order runs on small rigs: five minutes keeps the overshoot (about a
+/// share per rig, and a big rig's share can outweigh a small order) and
+/// per-switch costs (a 5 s drain) small against the run, and keeps big
+/// rigs free for big orders.
+pub const TARGET_RUN: Duration = Duration::from_secs(300);
 
 /// An order with no rig for this long jumps ahead of size matching, and
 /// takes a spare rig from an order that has two or more (see [`rescue`]).
@@ -1807,15 +1812,16 @@ impl Router {
             }
         }
         inner.track_unserved(&active, now);
-        // Place the biggest rigs first so they claim the big orders; rigs
-        // without an estimate go last, oldest connection first.
+        // Place the slowest rigs first, so a small order runs on small
+        // rigs (less overshoot) and big rigs stay free for big orders;
+        // rigs without an estimate go last, oldest connection first.
         let mut ids: Vec<(ConnectionId, Option<f64>)> = inner
             .conns
             .iter()
             .map(|(c, b)| (*c, b.rate.rate(now)))
             .collect();
         ids.sort_by(|a, b| match (a.1, b.1) {
-            (Some(x), Some(y)) => y.total_cmp(&x).then(a.0.cmp(&b.0)),
+            (Some(x), Some(y)) => x.total_cmp(&y).then(a.0.cmp(&b.0)),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => a.0.cmp(&b.0),
@@ -2165,14 +2171,14 @@ pub struct RateTier {
 }
 
 /// The [`RateTier`]s for rigs of these rates, all free when a new order
-/// starts. Rigs are placed biggest first (see [`Router::reconcile`]) and an
-/// order takes another only while those on it would take longer than
+/// starts. Rigs are placed slowest first (see [`Router::reconcile`]) and
+/// an order takes another only while those on it would take longer than
 /// [`TARGET_RUN`] to fill it, so an order of `h` hashes gets the `k`
-/// biggest rigs, where `k` is the fewest whose sum is at least
+/// slowest rigs, where `k` is the fewest whose sum is at least
 /// `h / TARGET_RUN`.
 pub fn rate_tiers(rates: &[f64]) -> Vec<RateTier> {
     let mut rates: Vec<f64> = rates.iter().copied().filter(|r| *r > 0.0).collect();
-    rates.sort_by(|a, b| b.total_cmp(a));
+    rates.sort_by(|a, b| a.total_cmp(b));
     let run = TARGET_RUN.as_secs_f64();
     let mut sum = 0.0;
     let n = rates.len();
@@ -2349,7 +2355,7 @@ fn estimate_starts(
     // first-half orders, ahead of those past half.
     if let Some((i, start)) = first_slot(&slots, 1.0, 1.0, 0.0) {
         out.new_order_start_s = Some(start);
-        // Every rig free by then joins (biggest first, up to the cap);
+        // Every rig free by then joins (slowest first, up to the cap);
         // with none free it gets the one rig it takes from another order.
         let free: Vec<f64> = slots
             .iter()
@@ -3272,14 +3278,14 @@ mod tests {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
         let now = Instant::now();
-        // Four 50 TH/s rigs; 1 TiH needs 60 TH/s to finish in a minute.
+        // Four 50 TH/s rigs; 5 THh needs 60 TH/s to finish in 5 minutes.
         let rigs: Vec<_> = (0..4)
             .map(|_| router.assign(ConnectionId::next()))
             .collect();
         for a in &rigs {
             warm(&router, a.conn, 50.0, now);
         }
-        open_thh(&ledger, 1, 1);
+        open_thh(&ledger, 1, 5);
         // Two rigs cover it (50 + 50 ≥ 60); the other two stay put.
         assert_eq!(router.reconcile_at(now), 2);
         let on_order = rigs
@@ -3298,12 +3304,12 @@ mod tests {
         let now = Instant::now();
         // A big order: room for every rig without a cap.
         open_thh(&ledger, 1, 1_000);
-        router.set_rate_cap(rid(1), Some(70.0 * TH));
-        assert_eq!(router.rate_cap(&rid(1)), Some(70.0 * TH));
+        router.set_rate_cap(rid(1), Some(75.0 * TH));
+        assert_eq!(router.rate_cap(&rid(1)), Some(75.0 * TH));
         let rigs: Vec<_> = (0..3)
             .map(|_| router.assign(ConnectionId::next()))
             .collect();
-        // Rates 100, 60, 10 TH/s: placed biggest first.
+        // Rates 100, 60, 10 TH/s: placed slowest first.
         for (a, th) in rigs.iter().zip([100.0, 60.0, 10.0]) {
             warm(&router, a.conn, th, now);
             router.switched(
@@ -3316,21 +3322,22 @@ mod tests {
         }
         router.reconcile_at(now);
         let on = |i: usize| matches!(&*rigs[i].signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(1)));
-        // The 100 TH/s rig is over the cap but the order had none: it goes.
-        // Then nothing fits under 70 TH/s.
-        assert!(on(0));
-        assert!(!on(1));
-        assert!(!on(2));
-        // Raise the cap: the 60 fits under 170 − 100 = 70.
-        router.set_rate_cap(rid(1), Some(170.0 * TH));
-        let to = match &*rigs[0].signal.borrow() {
-            Signal::Switch(r) => r.clone(),
-            _ => unreachable!("switched above"),
-        };
-        router.switched(rigs[0].conn, to);
-        router.reconcile_at(now);
+        // The 10 goes, then the 60 fits under 75 − 10; the 100 doesn't.
+        assert!(on(2));
         assert!(on(1));
-        assert!(router.hashrate_to(&rid(1)) >= 100.0 * TH * 0.9);
+        assert!(!on(0));
+        // Raise the cap: the 100 fits under 180 − 70.
+        router.set_rate_cap(rid(1), Some(180.0 * TH));
+        for i in [1, 2] {
+            let to = match &*rigs[i].signal.borrow() {
+                Signal::Switch(r) => r.clone(),
+                _ => unreachable!("switched above"),
+            };
+            router.switched(rigs[i].conn, to);
+        }
+        router.reconcile_at(now);
+        assert!(on(0));
+        assert!(router.hashrate_to(&rid(1)) >= 70.0 * TH * 0.9);
         router.set_rate_cap(rid(1), None);
         assert_eq!(router.rate_cap(&rid(1)), None);
     }
@@ -3582,10 +3589,11 @@ mod tests {
         open_thh(&ledger, 2, 1000);
         assert_eq!(router.reconcile_at(t0), 0);
         assert_eq!(router.reconcile_at(t0 + STARVE_AFTER), 1);
-        // The next fastest goes; the fastest stays.
-        assert_eq!(switch_target(&c).redemption_id(), Some(rid(2)));
+        // The slowest goes (rigs are placed slowest first); the fastest
+        // stays.
+        assert_eq!(switch_target(&a).redemption_id(), Some(rid(2)));
         let inner = router.lock();
-        assert_eq!(inner.conns[&a.conn].pending, None);
+        assert_eq!(inner.conns[&c.conn].pending, None);
         assert_eq!(inner.conns[&b.conn].pending, None);
         assert_eq!(fastest_on(&inner, rid(1), t0 + STARVE_AFTER), Some(b.conn));
     }
@@ -3713,7 +3721,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_tiers_add_rigs_biggest_first_one_target_run_apart() {
+    fn rate_tiers_add_rigs_slowest_first_one_target_run_apart() {
         assert!(rate_tiers(&[]).is_empty());
         assert!(rate_tiers(&[0.0]).is_empty());
         let t = rate_tiers(&[5.0, 100.0, 10.0]);
@@ -3722,13 +3730,13 @@ mod tests {
             t,
             vec![
                 RateTier {
-                    up_to_hashes: Some(100.0 * run),
-                    hashrate_hs: 100.0,
+                    up_to_hashes: Some(5.0 * run),
+                    hashrate_hs: 5.0,
                     rigs: 1
                 },
                 RateTier {
-                    up_to_hashes: Some(110.0 * run),
-                    hashrate_hs: 110.0,
+                    up_to_hashes: Some(15.0 * run),
+                    hashrate_hs: 15.0,
                     rigs: 2
                 },
                 RateTier {
@@ -3745,10 +3753,10 @@ mod tests {
     fn new_order_tiers_match_the_rigs_an_order_then_gets() {
         let run = TARGET_RUN.as_secs_f64();
         for (hashes, want_rigs) in [
-            (50.0 * TH * run, 1usize),
-            (100.0 * TH * run, 1),
-            (105.0 * TH * run, 2),
-            (112.0 * TH * run, 3),
+            (2.5 * TH * run, 1usize),
+            (5.0 * TH * run, 1),
+            (7.0 * TH * run, 2),
+            (50.0 * TH * run, 3),
             (1e6 * TH * run, 3),
         ] {
             let ledger = Arc::new(RedemptionLedger::new());
@@ -3785,6 +3793,65 @@ mod tests {
                 .filter(|a| matches!(&*a.signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(1))))
                 .count();
             assert_eq!(on, want_rigs, "{hashes}");
+        }
+    }
+
+    /// Today's fleet: a Bitaxe, magicbg02 and three rentals. A small
+    /// order runs on the small rigs; the rentals join only as it grows.
+    #[test]
+    fn small_orders_run_on_small_rigs_and_rentals_join_as_orders_grow() {
+        const PIH: f64 = (1u64 << 50) as f64;
+        let fleet = [
+            ("bitaxe", 0.689),
+            ("magicbg02", 6.33),
+            ("mmr", 67.6),
+            ("mrr-1", 193.5),
+            ("mrr-2", 193.5),
+        ];
+        for (pih, want) in [
+            // 1 PiH in 5 min needs 3.75 TH/s: Bitaxe, then magicbg02.
+            (1.0, vec!["bitaxe", "magicbg02"]),
+            // 6.3 PiH needs 23.7 TH/s: mmr joins.
+            (6.3, vec!["bitaxe", "magicbg02", "mmr"]),
+            // 60 PiH needs 225 TH/s: one big rental too.
+            (60.0, vec!["bitaxe", "magicbg02", "mmr", "mrr-1"]),
+            (500.0, vec!["bitaxe", "magicbg02", "mmr", "mrr-1", "mrr-2"]),
+        ] {
+            let ledger = Arc::new(RedemptionLedger::new());
+            let router = Router::new("default:3333", ledger.clone());
+            let now = Instant::now();
+            let rigs: Vec<_> = fleet
+                .iter()
+                .map(|(name, th)| {
+                    let a = router.assign(ConnectionId::next());
+                    warm(&router, a.conn, *th, now);
+                    (*name, a)
+                })
+                .collect();
+            let q = router.rig_queue_at(None, now);
+            let h = pih * PIH;
+            let tier = q
+                .new_order_tiers
+                .iter()
+                .find(|t| t.up_to_hashes.is_none_or(|u| h <= u))
+                .unwrap();
+            assert_eq!(tier.rigs, want.len(), "{pih} PiH");
+            let tih = (h / hashu_core::denom::HASHES_PER_TIH as f64).round() as u64;
+            ledger
+                .open(Redemption::new(
+                    rid(1),
+                    tih,
+                    "stratum+tcp://pool1:3333".into(),
+                    "w1".into(),
+                ))
+                .unwrap();
+            router.reconcile_at(now);
+            let on: Vec<&str> = rigs
+                .iter()
+                .filter(|(_, a)| matches!(&*a.signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(1))))
+                .map(|(n, _)| *n)
+                .collect();
+            assert_eq!(on, want, "{pih} PiH");
         }
     }
 
