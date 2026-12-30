@@ -2148,6 +2148,46 @@ pub struct RigQueue {
     /// 0 when a rig would take it right away; `None` when there is no
     /// estimate (no rigs, or none with a measured rate).
     pub new_order_start_s: Option<f64>,
+    /// The hashrate a redemption opened now would get, by size: ascending
+    /// [`RateTier`]s, the last with no upper bound. Empty when there is no
+    /// estimate. See [`rate_tiers`].
+    pub new_order_tiers: Vec<RateTier>,
+}
+
+/// One step of [`RigQueue::new_order_tiers`]: a redemption of up to
+/// `up_to_hashes` (no bound when `None`) gets `rigs` rigs summing to
+/// `hashrate_hs`, from when it starts until it is filled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateTier {
+    pub up_to_hashes: Option<f64>,
+    pub hashrate_hs: f64,
+    pub rigs: usize,
+}
+
+/// The [`RateTier`]s for rigs of these rates, all free when a new order
+/// starts. Rigs are placed biggest first (see [`Router::reconcile`]) and an
+/// order takes another only while those on it would take longer than
+/// [`TARGET_RUN`] to fill it, so an order of `h` hashes gets the `k`
+/// biggest rigs, where `k` is the fewest whose sum is at least
+/// `h / TARGET_RUN`.
+pub fn rate_tiers(rates: &[f64]) -> Vec<RateTier> {
+    let mut rates: Vec<f64> = rates.iter().copied().filter(|r| *r > 0.0).collect();
+    rates.sort_by(|a, b| b.total_cmp(a));
+    let run = TARGET_RUN.as_secs_f64();
+    let mut sum = 0.0;
+    let n = rates.len();
+    rates
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            sum += r;
+            RateTier {
+                up_to_hashes: (i + 1 < n).then_some(sum * run),
+                hashrate_hs: sum,
+                rigs: i + 1,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -2252,26 +2292,31 @@ fn estimate_starts(
     }
     // A waiting order takes the slot it can have first.
     let starve = STARVE_AFTER.as_secs_f64();
-    let take = |slots: &mut Vec<Slot>, remaining: f64, target: f64, waited: f64| -> Option<f64> {
+    // When a waiting order could have each slot.
+    let at = |s: &Slot, remaining: f64, target: f64, waited: f64| {
         let first_half = remaining * 2.0 > target;
         let rescue_at = (starve - waited).max(0.0);
-        let at = |s: &Slot| {
-            let mut t = s.free_at;
-            if first_half {
-                // Its order past half: a first-half order takes the rig.
-                t = t.min(s.half_at);
-                // A spare from an order also in its first half.
-                if s.spare && rescue_at < s.half_at {
-                    t = t.min(rescue_at);
-                }
-            } else if s.spare {
-                // A spare once both are past half and it has starved.
-                t = t.min(rescue_at.max(s.half_at));
+        let mut t = s.free_at;
+        if first_half {
+            // Its order past half: a first-half order takes the rig.
+            t = t.min(s.half_at);
+            // A spare from an order also in its first half.
+            if s.spare && rescue_at < s.half_at {
+                t = t.min(rescue_at);
             }
-            t
-        };
-        let i = (0..slots.len()).min_by(|a, b| at(&slots[*a]).total_cmp(&at(&slots[*b])))?;
-        let start = at(&slots[i]);
+        } else if s.spare {
+            // A spare once both are past half and it has starved.
+            t = t.min(rescue_at.max(s.half_at));
+        }
+        t
+    };
+    let first_slot = |slots: &[Slot], remaining: f64, target: f64, waited: f64| {
+        (0..slots.len())
+            .map(|i| (i, at(&slots[i], remaining, target, waited)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    };
+    let take = |slots: &mut Vec<Slot>, remaining: f64, target: f64, waited: f64| -> Option<f64> {
+        let (i, start) = first_slot(slots, remaining, target, waited)?;
         let s = &mut slots[i];
         s.free_at = start + remaining / s.rate;
         s.half_at = start + half_in(remaining, target, s.rate);
@@ -2302,7 +2347,21 @@ fn estimate_starts(
     run(&mut slots, &first);
     // A new order is in its first half and newest: after the waiting
     // first-half orders, ahead of those past half.
-    out.new_order_start_s = take(&mut slots.clone(), 1.0, 1.0, 0.0);
+    if let Some((i, start)) = first_slot(&slots, 1.0, 1.0, 0.0) {
+        out.new_order_start_s = Some(start);
+        // Every rig free by then joins (biggest first, up to the cap);
+        // with none free it gets the one rig it takes from another order.
+        let free: Vec<f64> = slots
+            .iter()
+            .filter(|s| s.free_at <= start + 1e-9)
+            .map(|s| s.rate)
+            .collect();
+        out.new_order_tiers = if free.is_empty() {
+            rate_tiers(&[slots[i].rate])
+        } else {
+            rate_tiers(&free)
+        };
+    }
     run(&mut slots, &second);
     for (id, start) in starts {
         if let Some(e) = out.orders.get_mut(&id) {
@@ -3651,6 +3710,103 @@ mod tests {
         let q = router.rig_queue_at(None, t0);
         assert_eq!(q.rigs, 1);
         assert_eq!(q.new_order_start_s, Some(0.0));
+    }
+
+    #[test]
+    fn rate_tiers_add_rigs_biggest_first_one_target_run_apart() {
+        assert!(rate_tiers(&[]).is_empty());
+        assert!(rate_tiers(&[0.0]).is_empty());
+        let t = rate_tiers(&[5.0, 100.0, 10.0]);
+        let run = TARGET_RUN.as_secs_f64();
+        assert_eq!(
+            t,
+            vec![
+                RateTier {
+                    up_to_hashes: Some(100.0 * run),
+                    hashrate_hs: 100.0,
+                    rigs: 1
+                },
+                RateTier {
+                    up_to_hashes: Some(110.0 * run),
+                    hashrate_hs: 110.0,
+                    rigs: 2
+                },
+                RateTier {
+                    up_to_hashes: None,
+                    hashrate_hs: 115.0,
+                    rigs: 3
+                },
+            ]
+        );
+    }
+
+    /// The advertised tiers match what [`Router::reconcile`] then does.
+    #[test]
+    fn new_order_tiers_match_the_rigs_an_order_then_gets() {
+        let run = TARGET_RUN.as_secs_f64();
+        for (hashes, want_rigs) in [
+            (50.0 * TH * run, 1usize),
+            (100.0 * TH * run, 1),
+            (105.0 * TH * run, 2),
+            (112.0 * TH * run, 3),
+            (1e6 * TH * run, 3),
+        ] {
+            let ledger = Arc::new(RedemptionLedger::new());
+            let router = Router::new("default:3333", ledger.clone());
+            let now = Instant::now();
+            let rigs: Vec<_> = [100.0, 10.0, 5.0]
+                .iter()
+                .map(|th| {
+                    let a = router.assign(ConnectionId::next());
+                    warm(&router, a.conn, *th, now);
+                    a
+                })
+                .collect();
+            let q = router.rig_queue_at(None, now);
+            assert_eq!(q.new_order_start_s, Some(0.0));
+            let tier = q
+                .new_order_tiers
+                .iter()
+                .find(|t| t.up_to_hashes.is_none_or(|u| hashes <= u * 1.0001))
+                .unwrap();
+            assert_eq!(tier.rigs, want_rigs, "{hashes}");
+            let tih = (hashes / hashu_core::denom::HASHES_PER_TIH as f64).round() as u64;
+            ledger
+                .open(Redemption::new(
+                    rid(1),
+                    tih,
+                    "stratum+tcp://pool1:3333".into(),
+                    "w1".into(),
+                ))
+                .unwrap();
+            router.reconcile_at(now);
+            let on = rigs
+                .iter()
+                .filter(|a| matches!(&*a.signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(1))))
+                .count();
+            assert_eq!(on, want_rigs, "{hashes}");
+        }
+    }
+
+    #[test]
+    fn with_every_rig_busy_a_new_order_gets_the_one_rig_it_takes() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 1000);
+        let a = router.assign(ConnectionId::next());
+        let b = router.assign(ConnectionId::next());
+        warm(&router, a.conn, 8.0, t0);
+        warm(&router, b.conn, 6.0, t0);
+        router.reconcile_at(t0);
+        let q = router.rig_queue_at(None, t0);
+        // Both on order 1 (first half): the new one starves, then takes
+        // the smaller rig.
+        assert_eq!(q.new_order_start_s, Some(STARVE_AFTER.as_secs_f64()));
+        assert_eq!(q.new_order_tiers.len(), 1);
+        assert_eq!(q.new_order_tiers[0].rigs, 1);
+        assert_eq!(q.new_order_tiers[0].up_to_hashes, None);
+        assert!((q.new_order_tiers[0].hashrate_hs - 6.0 * TH).abs() < 0.5 * TH);
     }
 
     const ADDR: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";

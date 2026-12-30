@@ -452,11 +452,16 @@ function etaText (n) {
   if (!d) return ''
   const hs = d.hashrate_hs || 0
   if (!(hs > 0)) return 'No hashrate on the mine right now; delivery starts when its miners are back.'
-  const total = (d.queue_tih + n) * HASHES_PER_TIH / hs
+  // The hashrate the mine says this size gets, after the wait for a rig.
+  const tier = (d.tiers || []).find((x) => x.up_to_tih == null || n <= x.up_to_tih)
+  const rate = tier ? tier.hashrate_hs : hs
+  const total = tier
+    ? (d.start_in_s || 0) + n * HASHES_PER_TIH / rate
+    : (d.queue_tih + n) * HASHES_PER_TIH / hs
   const ahead = d.queue_tih > 0.0005 ? `, after ${d.open_redemptions} earlier redemption${d.open_redemptions === 1 ? '' : 's'}` : ''
   const done = new Date(Date.now() + Math.round(total / 60) * 60000)
   const clock = done.toLocaleTimeString([], total > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
-  let t = `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${fmtRate(hs)}${ahead}.`
+  let t = `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${fmtRate(rate)}${ahead}.`
   const i = st.info
   if (i.capacity_ends_ms && Date.now() + total * 1000 > i.capacity_ends_ms) t += ' Runs past the current rental.'
   return t
