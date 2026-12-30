@@ -10,6 +10,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #324 With more redemptions than rigs, they take turns
   - A lone rig moves after 1 min to the order furthest behind its share
   - Start estimates count turns
+- #323 Operator dashboard: Sales has its own tab
+  - "Sales on" switch and epoch stop-selling moved there
 - #321 Rigs split between redemptions by size, slowest first
   - Each order's share of hashrate ∝ its size, at most 5 min to finish
   - Free rigs placed slowest first; replaces the half-done rule
