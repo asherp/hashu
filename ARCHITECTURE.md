@@ -357,7 +357,10 @@ their dashboard, never on the waitlist).
   furthest behind. A waiting order borrows a spare rig from an order
   with two or more after ten seconds; an order's only rig moves after
   a minute there to the waiting order furthest behind, if that one
-  is behind by over half a turn of the rig's work. Equal orders swap
+  is behind by over half a turn of the rig's work; one such hand-over a
+  minute, from the served order furthest ahead (four rigs on five
+  orders: each rig stays about four minutes, each order waits about
+  one). Equal orders swap
   every minute; a small order beside a big one gets turns about as
   often as its share. On a pool that ignores the starting difficulty
   the proxy asks for (and so floods each new session with easy shares

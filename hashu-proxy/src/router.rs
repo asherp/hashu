@@ -49,7 +49,8 @@
 //!   ([`Inner::deficit`]). With more orders than rigs, an order's only rig
 //!   moves, once it has been there [`TURN`], to the waiting order furthest
 //!   behind, if that one is further behind than its own by over half a
-//!   turn of the rig's work. Equal orders swap every turn; a small order
+//!   turn of the rig's work, and its order is the served one furthest
+//!   ahead; one such hand-over per turn per mint. Equal orders swap every turn; a small order
 //!   beside a big one gets turns about as often as its share. Waiting orders
 //!   take free and spare rigs furthest behind first, oldest on a tie. So
 //!   no order waits for others to finish. A pool that ignored the
@@ -666,6 +667,9 @@ struct Inner {
     /// later session that starts near a hint clearly above it shows the
     /// pool reads hints.
     slow_start: HashMap<(RedemptionId, usize), f64>,
+    /// When an order's only rig last moved to a waiting order, per mint
+    /// (`None` = the operator's): one such hand-over per turn.
+    last_turn: HashMap<Option<String>, Instant>,
 }
 
 /// A rig closed so it reconnects onto an order (see
@@ -1972,6 +1976,8 @@ impl Router {
         // [`rescue`]), so one pass sends each just one rig.
         let mut rescued: std::collections::HashSet<RedemptionId> = Default::default();
         for (conn, _) in ids {
+            // Set when this rig is an order's only one, handed on.
+            let mut turned: Option<Option<String>> = None;
             let target = {
                 let b = &inner.conns[&conn];
                 if b.pending.is_some() || *b.signal.borrow() == Signal::Kick {
@@ -1986,6 +1992,15 @@ impl Router {
                             if let Some(to) = rebalance(&mine, &inner, conn, r, now, &rescued) {
                                 if let Some(sid) = to.redemption_id() {
                                     rescued.insert(sid);
+                                }
+                                let lone = inner
+                                    .conns
+                                    .values()
+                                    .filter(|b| b.effective().redemption_id() == Some(r.id))
+                                    .count()
+                                    == 1;
+                                if lone {
+                                    turned = Some(r.supplier.clone());
                                 }
                                 to
                             } else {
@@ -2041,6 +2056,9 @@ impl Router {
                     }
                 }
             };
+            if let Some(m) = turned {
+                inner.last_turn.insert(m, now);
+            }
             let b = inner.conns.get_mut(&conn).expect("listed above");
             let from = b.route.redemption_id().map(|i| i.to_string());
             match self.mode {
@@ -2312,6 +2330,24 @@ fn rebalance(
             .map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(*t));
         let turn = inner.turn_of(conn);
         if stint < turn {
+            return None;
+        }
+        // One hand-over per turn per mint, and only from the served order
+        // furthest ahead of its share: with more orders than rigs they go
+        // round in order, one move a turn, rather than several at once.
+        if inner
+            .last_turn
+            .get(&current.supplier)
+            .is_some_and(|t| now.saturating_duration_since(*t) < turn)
+        {
+            return None;
+        }
+        let ahead = active
+            .iter()
+            .filter(|r| heading_to(r.id) > 0)
+            .map(|r| inner.behind(r.id))
+            .fold(f64::INFINITY, f64::min);
+        if inner.behind(current.id) > ahead {
             return None;
         }
         let lead = inner.conns.get(&conn)?.rate.rate(now).unwrap_or(0.0) * turn.as_secs_f64() / 2.0;
@@ -3985,6 +4021,8 @@ mod tests {
         first: HashMap<RedemptionId, u64>,
         moves: usize,
         longest_wait: u64,
+        /// Seconds each rig stayed on an order, per finished stay.
+        stays: Vec<u64>,
     }
 
     /// Run `rigs` (connection, TH/s) for `secs` in 10 s steps from `t0`:
@@ -4002,7 +4040,9 @@ mod tests {
             first: HashMap::new(),
             moves: 0,
             longest_wait: 0,
+            stays: Vec::new(),
         };
+        let mut on_at: HashMap<ConnectionId, (Option<RedemptionId>, u64)> = HashMap::new();
         let mut waiting: HashMap<RedemptionId, u64> = HashMap::new();
         for k in (0..=secs).step_by(10) {
             let t = t0 + Duration::from_secs(k);
@@ -4019,6 +4059,21 @@ mod tests {
                 let pending = router.lock().conns[&c].pending.clone();
                 if let Some(p) = pending {
                     router.switched(c, p);
+                }
+            }
+            for &(c, _) in rigs {
+                let now_on = router.current(c);
+                match on_at.get(&c).copied() {
+                    Some((prev, since)) if prev != now_on => {
+                        if prev.is_some() {
+                            sim.stays.push(k - since);
+                        }
+                        on_at.insert(c, (now_on, k));
+                    }
+                    None => {
+                        on_at.insert(c, (now_on, k));
+                    }
+                    _ => {}
                 }
             }
             let on: Vec<_> = rigs
@@ -4071,6 +4126,46 @@ mod tests {
             let share = sim.got[&rid(n)] / total;
             assert!((share - 1.0 / 3.0).abs() < 0.1, "order {n}: {share}");
         }
+    }
+
+    #[test]
+    fn four_rigs_and_five_orders_take_turns() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        let rigs: Vec<_> = (0..4)
+            .map(|_| {
+                let a = router.assign(ConnectionId::next());
+                warm(&router, a.conn, 10.0, t0);
+                (a.conn, 10.0)
+            })
+            .collect();
+        for n in 1..=5 {
+            open_thh(&ledger, n, 1000);
+        }
+        let sim = simulate(&router, &ledger, &rigs, t0, 3600);
+        let total: f64 = sim.got.values().sum();
+        let shares: Vec<f64> = (1..=5).map(|n| sim.got[&rid(n)] / total).collect();
+        let mean_stay = sim.stays.iter().sum::<u64>() as f64 / sim.stays.len() as f64;
+        let turn = TURN.as_secs();
+        // Four first placements, then one hand-over a turn.
+        assert!(
+            sim.moves as u64 <= 4 + 3600 / turn + 1,
+            "{} moves",
+            sim.moves
+        );
+        // Each order a fifth of the hashes.
+        for (n, share) in shares.iter().enumerate() {
+            assert!((share - 0.2).abs() < 0.02, "order {}: {share}", n + 1);
+        }
+        // A rig stays about four turns (four rigs, five orders), and an
+        // order waits about one.
+        assert!(
+            (3.0 * turn as f64..5.0 * turn as f64).contains(&mean_stay),
+            "mean stay {mean_stay} s"
+        );
+        assert!(sim.stays.iter().all(|s| *s >= turn), "{:?}", sim.stays);
+        assert!(sim.longest_wait <= 2 * turn, "{}", sim.longest_wait);
     }
 
     #[test]
