@@ -624,6 +624,9 @@ pub(crate) async fn sat_purchase(s: &CheckoutState, amount_tih: u64) -> Result<S
             "the operator has paused sales; try again later",
         ));
     }
+    if let Some(why) = s.controls.current_epoch_closed() {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, why));
+    }
     if let Err(e) = s
         .controls
         .capacity

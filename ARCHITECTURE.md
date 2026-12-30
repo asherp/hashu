@@ -166,6 +166,9 @@ The proxy measures work, never power. The operator may state each rig's
 efficiency (J/TH, TH = 10^12 hashes) per worker name in the operator GUI
 (`/api/rig-efficiency`, saved in `operator-settings.json`); a rig left out
 has none and nothing is assumed for it (`hashu_proxy::efficiency`).
+The GUI lists one row per worker name: connections authorizing with the
+same name (e.g. rentals sharing one pool profile) are summed, with a
+`sessions` count.
 
 - **Now** (`GET /v1/hashu/efficiency`, also `efficiency` in
   `/checkout/api/info`): hashrate-weighted J/TH of the rigs filling the
@@ -347,8 +350,8 @@ their dashboard, never on the waitlist).
   (extra rigs stay on the default pool). Rigs stay on their order until
   it fills, except: a first-half order with no rig takes the biggest rig
   from an order past half at once (even its only rig), and an order with
-  no rig for two minutes takes one from an order in the same half that
-  has two or more. So one miner serves each new order's first half as it
+  no rig for ten seconds takes one from an order in the same half that
+  has two or more (that order keeps its fastest rig). So one miner serves each new order's first half as it
   arrives, then finishes the order it is on. The router polls the ledger
   for new redemptions and wakes on the share crediter's completion
   signal.

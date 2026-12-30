@@ -442,10 +442,14 @@ async fn controls_change_price_and_pause_and_are_saved() {
     let (code, v) = api
         .post(
             "/api/controls",
-            json!({ "issuance_paused": true, "markup_bps": 500, "heat_j_per_th": 20.0 }),
+            json!({ "issuance_paused": true, "markup_bps": 500, "heat_j_per_th": 20.0,
+                    "epoch_end_pause_hours": 12.0 }),
         )
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["epoch_end_pause_hours"], 12.0);
+    // No epochs on this mine: nothing closes.
+    assert_eq!(v["current_epoch_closed"], Value::Null);
     assert_eq!(v["issuance_paused"], true);
     assert_eq!(v["markup_bps"], 500);
     assert_eq!(v["heat_j_per_th"], 20.0);
@@ -474,6 +478,17 @@ async fn controls_change_price_and_pause_and_are_saved() {
         .as_str()
         .unwrap()
         .contains("no market price source"));
+    // Rental cost + markup: no rental here, so no rental price yet.
+    let (code, v) = api
+        .post("/api/controls", json!({ "price_source": "rental" }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["price_source"], "rental");
+    assert!(v["rental_msat_per_pih"].is_null());
+    let (code, _) = api
+        .post("/api/controls", json!({ "price_source": "fixed" }))
+        .await;
+    assert_eq!(code, StatusCode::OK);
 
     // Saved for the next start, and a restart reads them back.
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -486,6 +501,7 @@ async fn controls_change_price_and_pause_and_are_saved() {
     assert!(restarted.issuance_paused());
     assert_eq!(restarted.markup_bps(), 500);
     assert_eq!(restarted.fixed_msat_per_pih(), Some(600.0));
+    assert_eq!(restarted.epoch_end_pause_hours(), 12.0);
 
     let (code, v) = api
         .post("/api/controls", json!({ "issuance_paused": false }))
@@ -506,6 +522,9 @@ async fn controls_refuse_bad_input_and_change_nothing() {
         json!({ "fixed_msat_per_pih": 0.0 }),
         json!({ "fixed_msat_per_pih": "600" }),
         json!({ "issuance_paused": "yes" }),
+        json!({ "epoch_end_pause_hours": -1.0 }),
+        json!({ "epoch_end_pause_hours": 400.0 }),
+        json!({ "epoch_end_pause_hours": "a day" }),
     ];
     for body in refused {
         let (code, v) = api.post("/api/controls", body.clone()).await;
@@ -522,6 +541,7 @@ async fn controls_refuse_bad_input_and_change_nothing() {
     assert_eq!(api.controls.markup_bps(), 0);
     assert!(!api.controls.issuance_paused());
     assert_eq!(api.controls.fixed_msat_per_pih(), None);
+    assert_eq!(api.controls.epoch_end_pause_hours(), 24.0);
 }
 
 #[tokio::test]
@@ -1209,6 +1229,7 @@ async fn rig_efficiency_is_stated_per_worker_and_saved() {
     assert_eq!(v["rigs"][0]["worker"], "hashu.bitaxe");
     assert_eq!(v["rigs"][0]["j_per_th"], 17.5);
     assert!(v["rigs"][0]["hashrate_hs"].is_null());
+    assert_eq!(v["rigs"][0]["sessions"], 0);
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["rig_j_per_th"]["hashu.s19"], 29.5);
 

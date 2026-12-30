@@ -8,7 +8,8 @@
 //! - [`router`] serves:
 //!   - `GET /v1/hashu/epochs`: the current epoch, the next
 //!     epochs the seller's horizon reaches, with their capacity and keysets, and which keysets
-//!     are dated or perpetual.
+//!     are dated or perpetual. `sales_close_at`: when the current epoch
+//!     stops selling, the operator's pause before it ends (null: none).
 //!   - `GET /v1/hashu/epochs/{epoch}/keys`: an epoch's public keys, also
 //!     for epochs that have not started (to build outputs and check DLEQ).
 //!   - `GET /v1/hashu/epochs/convert/{quote}`: a conversion melt's epoch,
@@ -316,6 +317,10 @@ async fn index(State(c): State<Ctx>) -> Response {
         "blocks_left": clock.blocks_left(),
         "ends_at": now_s + clock.blocks_left() * TARGET_BLOCK_SECS,
         "horizon_hours": c.epochs.horizon_hours(),
+        // When the current epoch stops selling (estimated), so buyers have
+        // time to redeem; null: it sells to the end. Later epochs sell on.
+        "sales_close_at": c.epochs.current_sales_close_at(now_s),
+        "sales_closed": c.epochs.current_sales_closed().is_some(),
         "epochs": epochs,
         "keysets": keysets,
         "expired_pool": crate::expired::operator().map(|p| p.summary()),
@@ -1061,6 +1066,7 @@ mod tests {
                 label: String::new(),
                 ths: 5.0,
                 end_ms: end,
+                sats_per_th: None,
             },
             // Already over: left out.
             hashu_mint::capacity::Rental {
@@ -1068,6 +1074,7 @@ mod tests {
                 label: String::new(),
                 ths: 9.0,
                 end_ms: 1,
+                sats_per_th: None,
             },
         ]);
         let p = inputs();

@@ -137,6 +137,7 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
     <div class="price"><b id="price">—</b><span class="note" id="price-label"></span></div>
     <p class="note" id="onchain-note" hidden></p>
     <p class="note seller" id="seller-buy" hidden></p>
+    <p class="note" id="redeem-by" hidden></p>
     <button class="act primary" id="btn-buy">Get invoice</button>
     <p class="note" id="paused" hidden>Sales are paused by the mine operator.</p>
     <div id="cap-bar" hidden></div>
@@ -417,8 +418,9 @@ function updateBuy () {
   const soldOut = av === 0
   const over = av != null && av > 0 && n > av
   const small = onchainTooSmall(n)
-  $('btn-buy').disabled = !!st.buying || i.issuance_paused || !i.methods.length || soldOut || over || small || n < 1
-  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused ? 'Sales paused' : st.method === 'btc' ? 'Get address' : 'Get invoice'
+  const closed = !!(i.epoch && i.epoch.closed)
+  $('btn-buy').disabled = !!st.buying || i.issuance_paused || closed || !i.methods.length || soldOut || over || small || n < 1
+  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused || closed ? 'Sales paused' : st.method === 'btc' ? 'Get address' : 'Get invoice'
   $('onchain-note').hidden = st.method !== 'btc' || !i.onchain
   if (i.onchain) {
     const k = i.onchain.confirmations
@@ -482,6 +484,17 @@ function agreed (id) {
   return false
 }
 
+// With epochs on, hashes bought here are the current epoch's: say before
+// paying when they must be redeemed by, or, in the epoch's last hours,
+// when sales reopen.
+function showRedeemBy (e) {
+  const el = $('redeem-by')
+  el.hidden = !e
+  if (!e) return
+  const when = new Date(e.ends_at * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  el.textContent = e.closed ? `Sales reopen about ${when}, when epoch ${e.epoch + 1} starts.` : `Redeem by about ${when}.`
+}
+
 async function loadInfo () {
   try {
     st.info = await api('api/info')
@@ -492,6 +505,7 @@ async function loadInfo () {
     $('methods').innerHTML = ms.map((m) => `<button data-m="${esc(m)}" class="${m === st.method ? 'on' : ''}">${esc(methodName(m))}</button>`).join('')
     $('methods-row').hidden = !ms.length
     $('paused').hidden = !st.info.issuance_paused
+    showRedeemBy(st.info.epoch)
     const av = st.info.available_tih
     $('avail').hidden = av == null || (av > 0 && st.info.capacity_tih != null)
     if (av != null) {

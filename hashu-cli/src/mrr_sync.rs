@@ -262,6 +262,7 @@ impl MrrSync {
                                 label: r.rig_name,
                                 ths: r.ths,
                                 end_ms: (r.end_unix * 1000.0).max(0.0) as u64,
+                                sats_per_th: r.sats_per_th,
                             })
                             .collect::<Vec<_>>()
                     })
@@ -308,7 +309,8 @@ mod tests {
                 "success": true,
                 "data": { "rentals": [
                     { "id": "12", "end_unix": end, "rig": { "name": "big rig" },
-                      "hashrate": { "advertised": { "hash": 3.0, "type": "th" } } },
+                      "hashrate": { "advertised": { "hash": 3.0, "type": "th" } },
+                      "price_converted": { "type": "ph", "advertised": "0.0005", "currency": "BTC" } },
                     { "id": "13", "end_unix": end,
                       "hashrate": { "advertised": { "hash": 9.0, "type": "th" } } },
                 ] }
@@ -338,6 +340,12 @@ mod tests {
         assert_eq!(mrr.len(), 1, "{:?}", snap.rentals);
         assert_eq!(mrr[0].rental.label, "big rig");
         assert_eq!(mrr[0].rental.ths, 3.0);
+        // What it cost comes along, MRR's fee included.
+        let cost = mrr[0].rental.sats_per_th.unwrap();
+        assert!(
+            (cost - 50_000.0 / 1e3 / 86_400.0 * 1.03).abs() < 1e-12,
+            "{cost}"
+        );
 
         // A refusal is kept as the error, with the last good list.
         server.reset().await;

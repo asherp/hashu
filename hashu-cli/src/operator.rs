@@ -18,9 +18,15 @@
 //!   every rail refuse new mint quotes; redemptions and the proxy keep
 //!   running. `price_source: "fixed"` sells at `fixed_msat_per_pih` as is
 //!   (no markup); `"market"` follows MRR/Esplora plus the markup, with the
-//!   fixed price covering while the source is stale. Quotes already issued
+//!   fixed price covering while the source is stale; `"rental"` follows
+//!   what the running MRR rentals cost (price paid plus MRR's fee, averaged
+//!   by TH/s) plus the markup, falling back to the market, then the fixed
+//!   price, while no rental cost is known. Quotes already issued
 //!   keep their price.
 //!   `heat_j_per_th` is the J/TH assumed for rigs not named after a model.
+//!   `epoch_end_pause_hours` (with epochs on; default 24, 0 to 336): the
+//!   current epoch stops selling that long before it ends, so every buyer
+//!   has at least that long to redeem; later epochs keep selling.
 //! - `POST /api/test-mint` `{ "amount_tih": n }`: mint test TiH without a
 //!   payment and return the token, to rehearse a redemption on a live mint.
 //!   It counts as issued ecash (an obligation) like any other TiH.
@@ -148,7 +154,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -165,6 +171,7 @@ use hashu_core::denom::{
 use hashu_core::hashprice::{HashpriceOracle, HashpriceSample};
 use hashu_core::redemption::{RedemptionLedger, HASHES_PER_TIH};
 use hashu_mint::capacity::{rental_from_json, CapacityBook};
+use hashu_mint::epoch::Epochs;
 use hashu_mint::heat;
 use hashu_mint::payment::tih_unit;
 use hashu_mint::pricing::{Priced, PricingError, TihPricer};
@@ -212,6 +219,9 @@ pub const MIN_MARKUP_BPS: i64 = -9_000;
 /// Highest markup the GUI accepts: +1000%.
 pub const MAX_MARKUP_BPS: i64 = 100_000;
 /// Range of miner efficiencies the heat estimate accepts, J/TH.
+/// Default hours before an epoch ends when its own vouchers stop selling:
+/// every buyer gets at least a day to redeem.
+pub const DEFAULT_EPOCH_END_PAUSE_HOURS: f64 = 24.0;
 pub const HEAT_J_PER_TH_RANGE: std::ops::RangeInclusive<f64> = 1.0..=500.0;
 /// Fixed prices the GUI accepts, msat per PiH (≈ 600 today).
 pub const FIXED_MSAT_PER_PIH_RANGE: std::ops::RangeInclusive<f64> = 1.0..=1e12;
@@ -224,6 +234,10 @@ pub enum PriceMode {
     Market,
     /// The operator's fixed msat per PiH, as is: no markup.
     Fixed,
+    /// What the running rentals cost (MRR's price paid plus its fee,
+    /// averaged by TH/s) plus the markup. With no rental cost known it
+    /// falls back to the market, then the fixed price.
+    Rental,
 }
 
 impl PriceMode {
@@ -231,12 +245,14 @@ impl PriceMode {
         match self {
             PriceMode::Market => "market",
             PriceMode::Fixed => "fixed",
+            PriceMode::Rental => "rental",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "market" => Some(PriceMode::Market),
             "fixed" => Some(PriceMode::Fixed),
+            "rental" => Some(PriceMode::Rental),
             _ => None,
         }
     }
@@ -262,8 +278,8 @@ impl fmt::Debug for MarketSource {
 pub struct MintControls {
     issuance_paused: AtomicBool,
     markup_bps: AtomicI64,
-    /// True when the operator sells at the fixed price (see [`PriceMode`]).
-    price_fixed: AtomicBool,
+    /// Where the price comes from: [`PriceMode`] as a u8.
+    price_mode: AtomicU8,
     /// Fixed price in msat per PiH, as f64 bits; 0 means none set.
     fixed_msat_per_pih: AtomicU64,
     /// The live price source, if the mint has one (`--price mrr|esplora`).
@@ -325,6 +341,11 @@ pub struct MintControls {
     /// The seller and terms values (see [`crate::terms::Terms`]): the
     /// environment's, with the operator's saved ones over them.
     pub terms: Arc<crate::terms::Terms>,
+    /// Hours before an epoch ends when its own vouchers stop selling, as
+    /// f64 bits (see [`Epochs::set_close_hours`]). With epochs on.
+    epoch_end_pause_hours: AtomicU64,
+    /// The operator mint's epochs, when on: where the pause applies.
+    epochs: std::sync::OnceLock<Arc<Epochs>>,
     /// Where the settings above are saved (see [`MintControls::persist_to`]).
     /// The lock also serialises writes of the file.
     settings_path: Mutex<Option<PathBuf>>,
@@ -476,6 +497,9 @@ struct SavedSettings {
     /// Seller and terms values the operator set, by placeholder name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     terms: BTreeMap<String, String>,
+    /// Hours before an epoch ends when its vouchers stop selling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch_end_pause_hours: Option<f64>,
 }
 
 impl MintControls {
@@ -486,7 +510,7 @@ impl MintControls {
         Self {
             issuance_paused: AtomicBool::new(false),
             markup_bps: AtomicI64::new(markup_bps.clamp(MIN_MARKUP_BPS, MAX_MARKUP_BPS)),
-            price_fixed: AtomicBool::new(false),
+            price_mode: AtomicU8::new(PriceMode::Market as u8),
             fixed_msat_per_pih: AtomicU64::new(0),
             market: std::sync::OnceLock::new(),
             heat_j_per_th: AtomicU64::new(heat::DEFAULT_J_PER_TH.to_bits()),
@@ -508,6 +532,8 @@ impl MintControls {
             ehash_reserve: AtomicBool::new(false),
             reserve_public: AtomicBool::new(false),
             terms: Arc::new(crate::terms::Terms::default()),
+            epoch_end_pause_hours: AtomicU64::new(DEFAULT_EPOCH_END_PAUSE_HOURS.to_bits()),
+            epochs: std::sync::OnceLock::new(),
             settings_path: Mutex::new(None),
         }
     }
@@ -593,6 +619,11 @@ impl MintControls {
         if let Some(on) = saved.ehash_reserve {
             self.ehash_reserve.store(on, Ordering::Relaxed);
         }
+        if let Some(h) = saved.epoch_end_pause_hours {
+            if let Err(e) = self.store_epoch_end_pause_hours(h) {
+                tracing::warn!(path = %path.display(), "ignoring saved epoch end pause: {e}");
+            }
+        }
         if let Some(on) = saved.reserve_public {
             self.reserve_public.store(on, Ordering::Relaxed);
         }
@@ -654,6 +685,7 @@ impl MintControls {
             reserve_public: Some(self.reserve_public()),
             rig_session_keep_days: Some(crate::telemetry::session_keep_days()),
             terms: self.terms.saved(),
+            epoch_end_pause_hours: Some(self.epoch_end_pause_hours()),
         };
         let tmp = path.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(&s)
@@ -769,6 +801,38 @@ impl MintControls {
     pub fn issuance_paused(&self) -> bool {
         self.issuance_paused.load(Ordering::Relaxed)
     }
+    /// Apply the epoch end pause to the operator mint's `epochs`. Once, at
+    /// start-up.
+    pub fn attach_epochs(&self, epochs: Arc<Epochs>) {
+        let _ = epochs.set_close_hours(self.epoch_end_pause_hours());
+        let _ = self.epochs.set(epochs);
+    }
+    /// Hours before an epoch ends when its own vouchers stop selling.
+    pub fn epoch_end_pause_hours(&self) -> f64 {
+        f64::from_bits(self.epoch_end_pause_hours.load(Ordering::Relaxed))
+    }
+    pub fn set_epoch_end_pause_hours(&self, hours: f64) -> Result<(), String> {
+        self.store_epoch_end_pause_hours(hours)?;
+        self.save();
+        Ok(())
+    }
+    fn store_epoch_end_pause_hours(&self, hours: f64) -> Result<(), String> {
+        hashu_mint::epoch::check_close_hours(hours)?;
+        if let Some(e) = self.epochs.get() {
+            e.set_close_hours(hours)?;
+        }
+        self.epoch_end_pause_hours
+            .store(hours.to_bits(), Ordering::Relaxed);
+        Ok(())
+    }
+    pub fn epochs_on(&self) -> bool {
+        self.epochs.get().is_some()
+    }
+    /// Why the current epoch's vouchers don't sell now, if they don't (see
+    /// [`Epochs::current_sales_closed`]).
+    pub fn current_epoch_closed(&self) -> Option<String> {
+        self.epochs.get()?.current_sales_closed()
+    }
     pub fn set_issuance_paused(&self, paused: bool) {
         self.issuance_paused.store(paused, Ordering::Relaxed);
         self.save();
@@ -808,11 +872,18 @@ impl MintControls {
     /// Where the price comes from now. The daemon starts a mine without a
     /// market source (`--price fixed`) in fixed mode, and it stays there.
     pub fn price_mode(&self) -> PriceMode {
-        if self.price_fixed.load(Ordering::Relaxed) {
-            PriceMode::Fixed
-        } else {
-            PriceMode::Market
+        match self.price_mode.load(Ordering::Relaxed) {
+            x if x == PriceMode::Fixed as u8 => PriceMode::Fixed,
+            x if x == PriceMode::Rental as u8 => PriceMode::Rental,
+            _ => PriceMode::Market,
         }
+    }
+    /// What the running rentals cost now, before markup, in msat per PiH
+    /// (see [`CapacityBook::rental_cost_sats_per_th`]).
+    pub fn rental_msat_per_pih(&self) -> Option<f64> {
+        self.capacity
+            .rental_cost_sats_per_th(now_ms())
+            .map(msat_per_pih_from_sats_per_ths)
     }
     /// The fixed price in msat per PiH, if one is set.
     pub fn fixed_msat_per_pih(&self) -> Option<f64> {
@@ -848,7 +919,12 @@ impl MintControls {
         if let Some(m) = msat_per_pih {
             self.store_fixed_msat_per_pih(m)?;
         }
-        self.price_fixed.store(fixed, Ordering::Relaxed);
+        let mode = if fixed {
+            PriceMode::Fixed
+        } else {
+            PriceMode::Market
+        };
+        self.price_mode.store(mode as u8, Ordering::Relaxed);
         Ok(())
     }
     fn store_fixed_msat_per_pih(&self, m: f64) -> Result<(), String> {
@@ -864,8 +940,7 @@ impl MintControls {
         if mode == PriceMode::Market && self.market.get().is_none() {
             return Err("no market price source".into());
         }
-        self.price_fixed
-            .store(mode == PriceMode::Fixed, Ordering::Relaxed);
+        self.price_mode.store(mode as u8, Ordering::Relaxed);
         Ok(())
     }
     /// Held sats per trusted mint that start a batch melt to the mine's
@@ -1074,10 +1149,22 @@ impl ControlledOracle {
     }
 }
 
+impl ControlledOracle {
+    /// In rental mode, what the running rentals cost, in sats per TH.
+    fn rental(&self) -> Option<f64> {
+        (self.0.price_mode() == PriceMode::Rental)
+            .then(|| self.0.capacity.rental_cost_sats_per_th(now_ms()))
+            .flatten()
+    }
+}
+
 impl HashpriceOracle for ControlledOracle {
     fn sample_at(&self, t: SystemTime) -> Option<f64> {
         if self.0.price_mode() == PriceMode::Fixed {
             return self.fixed();
+        }
+        if let Some(c) = self.rental() {
+            return Some(c);
         }
         self.0
             .market
@@ -1092,6 +1179,9 @@ impl HashpriceOracle for ControlledOracle {
         };
         if self.0.price_mode() == PriceMode::Fixed {
             return fixed();
+        }
+        if let Some(c) = self.rental() {
+            return Some(HashpriceSample::from_sats_per_ths(SystemTime::now(), c));
         }
         self.0
             .market
@@ -1174,6 +1264,9 @@ impl TihPricer for ControlledPricer {
         // A future-epoch purchase sells against that epoch's capacity,
         // checked by the epoch endpoint (#126), not the live stock.
         if crate::epochs::FUTURE_EPOCH_QUOTE.try_with(|_| ()).is_err() {
+            if let Some(why) = self.controls.current_epoch_closed() {
+                return Err(PricingError::EpochEnding(why));
+            }
             self.controls.capacity.check(amount_tih, now_ms())?;
         }
         self.quote(amount_tih)
@@ -1194,6 +1287,9 @@ impl TihPricer for ControlledPricer {
         }
         if self.controls.issuance_paused() {
             return Err(PricingError::Paused);
+        }
+        if let Some(why) = self.controls.current_epoch_closed() {
+            return Err(PricingError::EpochEnding(why));
         }
         let now = now_ms();
         let Some(miners) = self
@@ -1492,7 +1588,7 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         None => None,
         Some(m) => match m.as_str().and_then(PriceMode::parse) {
             Some(m) => Some(m),
-            None => return bad("price_source must be \"market\" or \"fixed\"".into()),
+            None => return bad("price_source must be \"market\", \"rental\" or \"fixed\"".into()),
         },
     };
     let fixed = match v.get("fixed_msat_per_pih").filter(|x| !x.is_null()) {
@@ -1511,6 +1607,15 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
             fixed_msat_per_pih = ?s.controls.fixed_msat_per_pih(),
             "operator changed price"
         );
+    }
+    if let Some(h) = v.get("epoch_end_pause_hours").filter(|x| !x.is_null()) {
+        let Some(h) = h.as_f64() else {
+            return bad("epoch_end_pause_hours must be a number".into());
+        };
+        if let Err(e) = s.controls.set_epoch_end_pause_hours(h) {
+            return bad(e);
+        }
+        tracing::info!(hours = h, "operator changed the epoch end pause");
     }
     if let Some(p) = v.get("issuance_paused").filter(|x| !x.is_null()) {
         let Some(p) = p.as_bool() else {
@@ -1538,9 +1643,7 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
     let eff = &s.controls.rig_efficiency;
     let stated = eff.stated();
     let router = s.checkout.router.get();
-    let rates: BTreeMap<String, f64> = router
-        .map(|r| r.operator_rig_rates().into_iter().collect())
-        .unwrap_or_default();
+    let rates = rates_by_worker(router.map(|r| r.operator_rig_rates()).unwrap_or_default());
     // Every rig worth a row: stated, measured now, or seen lately.
     let mut names: std::collections::BTreeSet<String> = stated.keys().cloned().collect();
     names.extend(rates.keys().cloned());
@@ -1550,9 +1653,13 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
     let rigs: Vec<Value> = names
         .into_iter()
         .map(|w| {
+            let rate = rates.get(&w);
             json!({
                 "j_per_th": stated.get(&w),
-                "hashrate_hs": rates.get(&w),
+                "hashrate_hs": rate.map(|r| r.0),
+                // Connections measured under this worker now (rentals
+                // sharing one pool profile authorize with the same name).
+                "sessions": rate.map_or(0, |r| r.1),
                 "worker": w,
             })
         })
@@ -1563,6 +1670,18 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
         "j_per_th_min": hashu_proxy::efficiency::J_PER_TH_RANGE.start(),
         "j_per_th_max": hashu_proxy::efficiency::J_PER_TH_RANGE.end(),
     })
+}
+
+/// Measured rates per connection folded by worker: summed hashrate and
+/// how many connections carry it.
+fn rates_by_worker(rates: Vec<(String, f64)>) -> BTreeMap<String, (f64, usize)> {
+    let mut m: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for (w, hs) in rates {
+        let e = m.entry(w).or_default();
+        e.0 += hs;
+        e.1 += 1;
+    }
+    m
 }
 
 /// `POST /api/backup-now`: ask the backup job to back up now (see
@@ -2911,8 +3030,12 @@ fn controls_json(s: &OperatorState) -> Value {
         "fixed_msat_per_pih": s.controls.fixed_msat_per_pih(),
         "market": s.controls.market_name(),
         "market_msat_per_pih": s.controls.market_msat_per_pih(),
+        "rental_msat_per_pih": s.controls.rental_msat_per_pih(),
         "trusted_sat_mints": s.controls.trusted_sat_mints(),
         "trusted_ehash_mints": s.controls.trusted_ehash_mints(),
+        "epoch_end_pause_hours": s.controls.epoch_end_pause_hours(),
+        "current_epoch_closed": s.controls.current_epoch_closed(),
+        "epochs_on": s.controls.epochs_on(),
     })
 }
 
@@ -3400,6 +3523,19 @@ fn heat_json(
 mod tests {
     use super::*;
 
+    #[test]
+    fn rig_rates_sum_per_worker() {
+        let m = rates_by_worker(vec![
+            ("hashu.mrr".into(), 1e12),
+            ("hashu.bitaxe".into(), 5e11),
+            ("hashu.mrr".into(), 2e12),
+            ("hashu.mrr".into(), 3e12),
+        ]);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["hashu.mrr"], (6e12, 3));
+        assert_eq!(m["hashu.bitaxe"], (5e11, 1));
+    }
+
     /// The dashboard carries the operator app's icon as data URLs.
     #[test]
     fn page_has_operator_icon() {
@@ -3630,6 +3766,39 @@ mod tests {
     }
 
     #[test]
+    fn the_current_epoch_stops_selling_before_it_ends() {
+        let c = Arc::new(MintControls::new(0));
+        c.capacity.set_limit(Some(false));
+        let p = ControlledPricer::new(Arc::new(Flat(40)), c.clone());
+        assert_eq!(c.epoch_end_pause_hours(), DEFAULT_EPOCH_END_PAUSE_HOURS);
+        // Epochs off: nothing closes.
+        assert_eq!(c.current_epoch_closed(), None);
+        let e = Arc::new(Epochs::open(&[3u8; 32], vec![1, 2, 4], None).unwrap());
+        // 30 blocks (5 h) left in epoch 10.
+        e.set_clock(hashu_core::epoch::EpochClock::new(11 * 2016 - 31));
+        c.attach_epochs(e.clone());
+        assert_eq!(e.close_hours(), DEFAULT_EPOCH_END_PAUSE_HOURS);
+        let why = c.current_epoch_closed().unwrap();
+        assert_eq!(p.price(2), Err(PricingError::EpochEnding(why.clone())));
+        assert_eq!(
+            p.price_quote(2).map(|q| q.price),
+            Err(PricingError::EpochEnding(why))
+        );
+        // The next epoch still sells.
+        let future = crate::epochs::FUTURE_EPOCH_QUOTE.sync_scope((), || p.price(2));
+        assert_eq!(future.unwrap(), 80);
+        // A shorter pause than what is left: on sale again.
+        c.set_epoch_end_pause_hours(4.0).unwrap();
+        assert_eq!(e.close_hours(), 4.0);
+        assert_eq!(p.price(2).unwrap(), 80);
+        assert!(c.set_epoch_end_pause_hours(-1.0).is_err());
+        assert!(c.set_epoch_end_pause_hours(337.0).is_err());
+        assert_eq!(c.epoch_end_pause_hours(), 4.0);
+        c.set_epoch_end_pause_hours(0.0).unwrap();
+        assert_eq!(c.current_epoch_closed(), None);
+    }
+
+    #[test]
     fn fixed_price_skips_markup_and_needs_a_price() {
         let c = Arc::new(MintControls::new(2_500));
         c.capacity.set_limit(Some(false));
@@ -3670,6 +3839,88 @@ mod tests {
     }
 
     #[test]
+    fn rental_price_follows_rental_cost_then_market_then_fixed() {
+        let c = Arc::new(MintControls::new(1_000));
+        let market = Arc::new(hashu_mint::oracle::mrr::MrrOracle::new(
+            4,
+            std::time::Duration::from_secs(3600),
+        ));
+        c.set_market(MarketSource {
+            name: "mrr",
+            oracle: market.clone(),
+        });
+        // No fallback either: the oracle has nothing.
+        c.set_price(Some(PriceMode::Rental), None).unwrap();
+        assert_eq!(c.price_mode(), PriceMode::Rental);
+        assert_eq!(PriceMode::parse("rental"), Some(PriceMode::Rental));
+        assert_eq!(PriceMode::Rental.as_str(), "rental");
+        let o = ControlledOracle(c.clone());
+        let at = |o: &ControlledOracle| {
+            o.sample_at(SystemTime::now())
+                .map(msat_per_pih_from_sats_per_ths)
+        };
+        assert_eq!(at(&o), None);
+        assert!(o.latest().is_none());
+        // The fixed price covers, then the market.
+        c.set_price(None, Some(500.0)).unwrap();
+        assert!((at(&o).unwrap() - 500.0).abs() < 1e-9);
+        let per_msat = 1.0 / msat_per_pih_from_sats_per_ths(1.0);
+        market.push(hashu_core::hashprice::HashpriceSample::from_sats_per_ths(
+            SystemTime::now(),
+            650.0 * per_msat,
+        ));
+        assert!((at(&o).unwrap() - 650.0).abs() < 1e-6);
+        assert_eq!(c.rental_msat_per_pih(), None);
+        // A rental with a known cost wins over both; one without is ignored.
+        let end_ms = now_ms() + 3_600_000;
+        c.capacity.set_mrr(
+            Ok(vec![
+                hashu_mint::capacity::Rental {
+                    id: "1".into(),
+                    label: String::new(),
+                    ths: 10.0,
+                    end_ms,
+                    sats_per_th: Some(800.0 * per_msat),
+                },
+                hashu_mint::capacity::Rental {
+                    id: "2".into(),
+                    label: String::new(),
+                    ths: 10.0,
+                    end_ms,
+                    sats_per_th: None,
+                },
+            ]),
+            now_ms(),
+        );
+        assert!((c.rental_msat_per_pih().unwrap() - 800.0).abs() < 1e-6);
+        assert!((at(&o).unwrap() - 800.0).abs() < 1e-6);
+        let latest = o.latest().unwrap();
+        assert!((msat_per_pih_from_sats_per_ths(latest.sats_per_ths) - 800.0).abs() < 1e-6);
+        // The markup applies on top, as in market mode.
+        let p = ControlledPricer::new(Arc::new(Flat(40)), c.clone());
+        assert_eq!(p.quote(2).unwrap(), 88);
+        // Market mode ignores the rentals' cost; fixed ignores everything.
+        c.set_price(Some(PriceMode::Market), None).unwrap();
+        assert!((at(&o).unwrap() - 650.0).abs() < 1e-6);
+        c.set_price(Some(PriceMode::Fixed), None).unwrap();
+        assert!((at(&o).unwrap() - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rental_price_mode_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operator-settings.json");
+        let c = MintControls::new(0);
+        c.persist_to(path.clone()).unwrap();
+        c.set_price(Some(PriceMode::Rental), None).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["price_source"], "rental");
+        let c2 = MintControls::new(0);
+        c2.persist_to(path).unwrap();
+        assert_eq!(c2.price_mode(), PriceMode::Rental);
+    }
+
+    #[test]
     fn capacity_caps_quotes() {
         let book = Arc::new(CapacityBook::new());
         let c = Arc::new(MintControls::with_capacity(0, book.clone()));
@@ -3687,6 +3938,7 @@ mod tests {
             label: String::new(),
             ths: 10.0,
             end_ms: now_ms() + 3 * 3_600_000 + 60_000,
+            sats_per_th: None,
         }]);
         // 10 TH/s for ~3 h ≈ 30.2 THH, 5 THH owed: ≈ 25.2 THH ≈ 82,400 TiH.
         // The rental burns ≈ 9 TiH per ms, so leave some slack.
@@ -3744,6 +3996,7 @@ mod tests {
         c.set_markup_bps(1_500).unwrap();
         c.set_issuance_paused(true);
         c.set_heat_j_per_th(21.0).unwrap();
+        c.set_epoch_end_pause_hours(6.0).unwrap();
 
         // A restart with different flags keeps what the operator chose.
         let c2 = MintControls::new(300);
@@ -3752,6 +4005,7 @@ mod tests {
         assert_eq!(c2.markup_bps(), 1_500);
         assert!(c2.issuance_paused());
         assert_eq!(c2.heat_j_per_th(), 21.0);
+        assert_eq!(c2.epoch_end_pause_hours(), 6.0);
 
         // The price source and fixed price survive too, over the flags.
         c2.set_market(MarketSource {
@@ -3776,11 +4030,16 @@ mod tests {
         assert_eq!(c4.fixed_msat_per_pih(), Some(612.5));
 
         // Out-of-range saved values are ignored, the flag stays.
-        std::fs::write(&path, r#"{"markup_bps": 999999999}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"markup_bps": 999999999, "epoch_end_pause_hours": -3}"#,
+        )
+        .unwrap();
         let c3 = MintControls::new(300);
         c3.persist_to(path.clone()).unwrap();
         assert_eq!(c3.markup_bps(), 300);
         assert!(!c3.issuance_paused());
+        assert_eq!(c3.epoch_end_pause_hours(), DEFAULT_EPOCH_END_PAUSE_HOURS);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
