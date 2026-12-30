@@ -59,12 +59,18 @@ async fn daemon() -> String {
 }
 
 async fn relay(tls: Option<Tls>) -> String {
+    logs();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
     let mut cfg = Config::new(daemon().await);
     cfg.tls = tls;
     tokio::spawn(serve(l, cfg));
     addr
+}
+
+/// Log to the test output, so log lines (and their arguments) run.
+fn logs() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
 }
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) {
@@ -163,6 +169,7 @@ async fn without_a_certificate_tls_fails_and_plain_works() {
         key: dir.path().join("missing-key.pem"),
     }));
     assert!(certs.reload().is_err());
+    logs();
     check(&certs);
     assert!(!certs.loaded());
     let addr = relay(Some(Tls::new(certs))).await;
@@ -265,6 +272,7 @@ fn bad_files_keep_the_loaded_certificate() {
     files(dir.path(), CERT, RENEWED_KEY);
     let e = certs.reload().unwrap_err();
     assert!(format!("{e:#}").contains("don't match"), "{e:#}");
+    logs();
     check(&certs);
     assert!(certs.loaded());
 

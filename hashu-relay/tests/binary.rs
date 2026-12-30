@@ -121,8 +121,7 @@ fn serves_tls_with_cert_files() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(done);
-    child.kill().unwrap();
-    child.wait().unwrap();
+    stop(&mut child);
 }
 
 #[test]
@@ -167,6 +166,16 @@ fn starts_before_caddy_has_a_certificate() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(child.try_wait().unwrap().is_none());
-    child.kill().unwrap();
-    child.wait().unwrap();
+    stop(&mut child);
+}
+
+/// SIGTERM and wait, so the relay exits cleanly (and writes its coverage
+/// profile under `cargo llvm-cov`, which a kill would lose).
+fn stop(child: &mut std::process::Child) {
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(child.wait().unwrap().success());
 }
