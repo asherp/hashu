@@ -254,10 +254,11 @@ td.num, th.num { text-align: right; }
   <nav class="tabs" role="tablist" aria-label="Dashboard sections">
     <button type="button" role="tab" id="tabbtn-overview" data-tab="overview">Overview</button>
     <button type="button" role="tab" id="tabbtn-redemptions" data-tab="redemptions">Redemptions <span class="count" id="tab-red-count" hidden></span></button>
+    <button type="button" role="tab" id="tabbtn-sales" data-tab="sales">Sales</button>
     <button type="button" role="tab" id="tabbtn-stock" data-tab="stock">Stock</button>
     <button type="button" role="tab" id="tabbtn-planner" data-tab="planner" data-card="plan-card" hidden>Planner</button>
     <button type="button" role="tab" id="tabbtn-messages" data-tab="messages" data-card="inbox-card" hidden>Messages <span class="count" id="tab-inbox-unread" hidden></span></button>
-    <button type="button" role="tab" id="tabbtn-prices" data-tab="prices">Prices &amp; sales</button>
+    <button type="button" role="tab" id="tabbtn-prices" data-tab="prices">Prices</button>
   </nav>
 
 <div class="panel" id="tab-overview" role="tabpanel" aria-labelledby="tabbtn-overview" hidden>
@@ -375,6 +376,18 @@ td.num, th.num { text-align: right; }
       <div class="row"><button class="act primary" id="btn-test-redeem">Redeem to this pool</button><span class="note" id="test-note"></span></div>
     </section>
   </div>
+</div>
+
+<div class="panel" id="tab-sales" role="tabpanel" aria-labelledby="tabbtn-sales" hidden>
+  <section class="card" aria-labelledby="h-sales" id="sales-card">
+    <h2 id="h-sales">Sales</h2>
+    <dl class="kv" id="sales-kv"></dl>
+    <div class="scroll" style="max-height:360px;overflow-y:auto"><table>
+      <thead><tr><th>Paid</th><th>Hashes</th><th>Took in</th><th>Price</th><th>Rail</th></tr></thead>
+      <tbody id="sales-rows"><tr><td colspan="5" class="sub">None yet.</td></tr></tbody>
+    </table></div>
+    <p class="note">From the mine's own quotes. Blank where the mine doesn't know the amount (ehash swaps pay in work). Test mints aren't listed.</p>
+  </section>
 </div>
 
 <div class="panel" id="tab-stock" role="tabpanel" aria-labelledby="tabbtn-stock" hidden>
@@ -564,15 +577,6 @@ td.num, th.num { text-align: right; }
 </div>
 
 <div class="panel" id="tab-prices" role="tabpanel" aria-labelledby="tabbtn-prices" hidden>
-  <section class="card" aria-labelledby="h-sales" id="sales-card">
-    <h2 id="h-sales">Sales</h2>
-    <dl class="kv" id="sales-kv"></dl>
-    <div class="scroll" style="max-height:360px;overflow-y:auto"><table>
-      <thead><tr><th>Paid</th><th>Hashes</th><th>Took in</th><th>Price</th><th>Rail</th></tr></thead>
-      <tbody id="sales-rows"><tr><td colspan="5" class="sub">None yet.</td></tr></tbody>
-    </table></div>
-    <p class="note">From the mine's own quotes. Blank where the mine doesn't know the amount (ehash swaps pay in work). Test mints aren't listed.</p>
-  </section>
   <div class="cols">
     <section class="card" aria-labelledby="h-ctl">
       <h2 id="h-ctl">Mine controls</h2>
@@ -2604,8 +2608,8 @@ pollInbox()
 liveInbox()
 setInterval(pollInbox, 120000)
 window.addEventListener('resize', () => { drawRate(); drawRedemption(); drawPlan() })
-// Tabs, laid out like the operator app's (Overview, Redemptions, Stock, Planner,
-// Messages, Prices & sales). The tab lives in the URL hash so a reload or a
+// Tabs, laid out like the operator app's (Overview, Redemptions, Sales, Stock, Planner,
+// Messages, Prices). The tab lives in the URL hash so a reload or a
 // shared link keeps it. Planner and Messages only show while their card does.
 ;(function tabs () {
   const btns = [...document.querySelectorAll('.tabs button[data-tab]')]
