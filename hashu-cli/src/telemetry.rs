@@ -139,6 +139,16 @@ fn p_last_sample(samples: &[Sample]) -> Option<u64> {
     samples.last().map(|s| s.t_ms)
 }
 
+/// Saved hashrate history over a span (see [`Telemetry::history`]).
+#[derive(Debug, Default)]
+pub struct History {
+    pub samples: Vec<Sample>,
+    /// Rig sessions in the span, without their IP addresses.
+    pub sessions: Vec<Session>,
+    /// Since when rig sessions are recorded (Unix ms).
+    pub sessions_since: u64,
+}
+
 /// The dashboard feed's link to the ops database.
 pub struct Telemetry {
     url: String,
@@ -438,6 +448,59 @@ impl Telemetry {
         Ok(())
     }
 
+    /// Saved samples from `from_ms` on, at most one per `step_ms` (the
+    /// first of each step), and the rig sessions overlapping that span,
+    /// with since when sessions are recorded: the operator chart's longer
+    /// spans (up to [`KEEP_DAYS`]). Older than the last hour the database
+    /// holds one sample a minute, so a step under a minute adds nothing.
+    pub async fn history(&self, from_ms: u64, step_ms: u64) -> anyhow::Result<History> {
+        let step = step_ms.max(1) as i64;
+        let mut guard = self.client.lock().await;
+        if guard.as_ref().map(|c| c.is_closed()).unwrap_or(true) {
+            *guard = Some(connect(&self.url).await?);
+        }
+        let c = guard.as_ref().expect("connected above");
+        let rows = c
+            .query(
+                "SELECT DISTINCT ON (t_ms / $2) t_ms, total_hashes, hashrate_hs, rigs \
+                 FROM hashu_samples WHERE t_ms >= $1 ORDER BY t_ms / $2, t_ms",
+                &[&(from_ms as i64), &step],
+            )
+            .await?;
+        let samples = rows
+            .iter()
+            .map(|r| Sample {
+                t_ms: r.get::<_, i64>(0) as u64,
+                total_hashes: r.get(1),
+                hashrate_hs: r.get(2),
+                rigs: serde_json::from_str(r.get::<_, &str>(3)).unwrap_or_default(),
+            })
+            .collect();
+        let rows = c
+            .query(
+                "SELECT rig, start_ms, end_ms FROM hashu_rig_sessions \
+                 WHERE end_ms IS NULL OR end_ms >= $1 ORDER BY start_ms",
+                &[&(from_ms as i64)],
+            )
+            .await?;
+        let sessions = rows
+            .iter()
+            .map(|r| Session {
+                rig: r.get(0),
+                start_ms: r.get::<_, i64>(1) as u64,
+                end_ms: r.get::<_, Option<i64>>(2).map(|v| v as u64),
+                ip: None,
+            })
+            .collect();
+        drop(guard);
+        let sessions_since = self.progress.lock().await.sessions_since;
+        Ok(History {
+            samples,
+            sessions,
+            sessions_since,
+        })
+    }
+
     /// Flush every [`FLUSH_EVERY`] until the task is dropped.
     pub async fn run(self: Arc<Self>) {
         let mut t = tokio::time::interval(FLUSH_EVERY);
@@ -578,6 +641,18 @@ mod tests {
         // completed track is not written again.
         t.flush().await.unwrap();
         assert!(t.progress.lock().await.done.contains("done"));
+        // Longer chart spans read the saved samples back, past the hour.
+        let h = t.history(0, 1).await.unwrap();
+        let mut all = vec![old.clone()];
+        all.extend(recent.clone());
+        assert_eq!(h.samples, all);
+        let h = t.history(now - 10_000, 1).await.unwrap();
+        assert_eq!(h.samples, recent);
+        // One per step: the two recent ones fall in one 10 min step at most
+        // once, so 2 or 3 samples come back over everything.
+        let h = t.history(0, 600_000).await.unwrap();
+        assert!((2..=3).contains(&h.samples.len()), "{:?}", h.samples);
+        assert_eq!(h.samples[0], old);
 
         let (meter2, metrics2, router2) = parts();
         let _t2 = Telemetry::open(

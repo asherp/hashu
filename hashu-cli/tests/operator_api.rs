@@ -70,6 +70,7 @@ struct Api {
     wallets: Arc<hashu_cli::sat_mints::SatInbox>,
     /// The checkout's state, to give it a proxy router.
     checkout: Arc<CheckoutState>,
+    meter: Arc<HashrateMeter>,
 }
 
 impl Api {
@@ -215,6 +216,7 @@ async fn start_core(
         ledger.clone(),
         Duration::from_secs(60),
     ));
+    let meter_out = meter.clone();
     let wallets = Arc::new(
         hashu_cli::sat_mints::SatInbox::in_memory(&[1u8; 64])
             .await
@@ -307,6 +309,7 @@ async fn start_core(
         planner: None,
         reliability,
         supply,
+        telemetry: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -325,6 +328,7 @@ async fn start_core(
         ehash,
         wallets,
         checkout,
+        meter: meter_out,
     }
 }
 
@@ -391,6 +395,7 @@ async fn operator_api_needs_a_login() {
         "/api/mrr",
         "/api/nicehash",
         "/api/hashrate",
+        "/api/hashrate/history",
     ] {
         assert_eq!(api.get(path).await.0, StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -641,6 +646,34 @@ async fn mrr_plan_track_and_hashrate_answer_without_their_services() {
     assert_eq!(code, StatusCode::OK);
     assert_eq!(v["window_s"], 60.0);
     assert!(v["samples"].is_array());
+
+    // Longer spans: without an ops database, the meter's hour, one
+    // sample per step.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let base = now / 60_000 * 60_000 - 180_000;
+    for k in 0..6 {
+        api.meter.sample_at(base + k * 30_000);
+    }
+    let (code, v) = api
+        .get(&format!("/api/hashrate/history?from={base}&step=60"))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["step_s"], 60.0);
+    let ts: Vec<u64> = v["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["t_ms"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ts, vec![base, base + 60_000, base + 120_000]);
+    assert!(v["sessions"].is_array());
+    // A span past what is kept is cut to it, and the step raised to fit.
+    let (_, v) = api.get("/api/hashrate/history?from=0&step=0.001").await;
+    assert!(v["from_ms"].as_u64().unwrap() >= now - 30 * 86_400_000);
+    assert!(v["step_s"].as_f64().unwrap() >= 30.0 * 86_400.0 / 3_000.0 - 1.0);
 
     // The rest of the control API answers through the fallback.
     let (code, v) = api.get("/status").await;
