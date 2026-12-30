@@ -1538,9 +1538,7 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
     let eff = &s.controls.rig_efficiency;
     let stated = eff.stated();
     let router = s.checkout.router.get();
-    let rates: BTreeMap<String, f64> = router
-        .map(|r| r.operator_rig_rates().into_iter().collect())
-        .unwrap_or_default();
+    let rates = rates_by_worker(router.map(|r| r.operator_rig_rates()).unwrap_or_default());
     // Every rig worth a row: stated, measured now, or seen lately.
     let mut names: std::collections::BTreeSet<String> = stated.keys().cloned().collect();
     names.extend(rates.keys().cloned());
@@ -1550,9 +1548,13 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
     let rigs: Vec<Value> = names
         .into_iter()
         .map(|w| {
+            let rate = rates.get(&w);
             json!({
                 "j_per_th": stated.get(&w),
-                "hashrate_hs": rates.get(&w),
+                "hashrate_hs": rate.map(|r| r.0),
+                // Connections measured under this worker now (rentals
+                // sharing one pool profile authorize with the same name).
+                "sessions": rate.map_or(0, |r| r.1),
                 "worker": w,
             })
         })
@@ -1563,6 +1565,18 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
         "j_per_th_min": hashu_proxy::efficiency::J_PER_TH_RANGE.start(),
         "j_per_th_max": hashu_proxy::efficiency::J_PER_TH_RANGE.end(),
     })
+}
+
+/// Measured rates per connection folded by worker: summed hashrate and
+/// how many connections carry it.
+fn rates_by_worker(rates: Vec<(String, f64)>) -> BTreeMap<String, (f64, usize)> {
+    let mut m: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for (w, hs) in rates {
+        let e = m.entry(w).or_default();
+        e.0 += hs;
+        e.1 += 1;
+    }
+    m
 }
 
 /// `POST /api/backup-now`: ask the backup job to back up now (see
@@ -3399,6 +3413,19 @@ fn heat_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_rates_sum_per_worker() {
+        let m = rates_by_worker(vec![
+            ("hashu.mrr".into(), 1e12),
+            ("hashu.bitaxe".into(), 5e11),
+            ("hashu.mrr".into(), 2e12),
+            ("hashu.mrr".into(), 3e12),
+        ]);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["hashu.mrr"], (6e12, 3));
+        assert_eq!(m["hashu.bitaxe"], (5e11, 1));
+    }
 
     /// The dashboard carries the operator app's icon as data URLs.
     #[test]
