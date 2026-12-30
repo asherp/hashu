@@ -55,7 +55,8 @@
 //! - `POST /api/backup-now`: ask the backup job to back up now.
 //! - `GET /api/mrr`: whether MRR rental sync is connected, from env or the
 //!   GUI, the key's last 4 characters and the rental filter (never the
-//!   secret). `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
+//!   secret). `POST /api/mrr/name-workers` puts each rental's id in its
+//!   worker name on this mine. `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
 //!   connects after one test call to MRR, `{ "rental_ids" }` changes the
 //!   filter, `{ "disconnect": true }` stops. Saved to `mrr.json` (0600) and
 //!   preferred over `MRR_API_KEY` on restart (see `crate::mrr_sync`).
@@ -1429,6 +1430,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/api/test-redeem", post(test_redeem))
         .route("/api/capacity", get(capacity).post(set_capacity))
         .route("/api/mrr", get(mrr_status).post(set_mrr))
+        .route("/api/mrr/name-workers", post(name_mrr_workers))
         .route("/api/nicehash", get(nicehash_status).post(set_nicehash))
         .route("/api/plan", get(plan_status).post(set_plan))
         .route("/api/supply", get(supply_status))
@@ -3026,6 +3028,34 @@ async fn set_mrr(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     let st = s.mrr.status();
     tracing::info!(key = ?st.key_hint, rental_ids = ?st.rental_ids, "operator set MRR credentials");
     Json(json!(st)).into_response()
+}
+
+/// `POST /api/mrr/name-workers`: put each followed rental's id in its
+/// worker name on this mine (see [`crate::mrr_sync::MrrSync::name_workers`]),
+/// so the hashrate chart can tell the rentals apart. Changes the rentals on
+/// MRR; the operator presses it.
+async fn name_mrr_workers(State(s): State<Arc<OperatorState>>) -> Response {
+    let host = s.info.stratum.as_ref().map(|a| a.host.clone());
+    // Stratum users seen here in the last hour: a pool with one of these
+    // workers is this mine's, whatever host the rental names.
+    let users: std::collections::HashSet<String> = match &s.control.router {
+        Some(r) => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default();
+            r.rig_sessions(now.saturating_sub(3_600_000))
+                .0
+                .into_iter()
+                .map(|x| x.rig)
+                .collect()
+        }
+        None => Default::default(),
+    };
+    match s.mrr.name_workers(host.as_deref(), &users).await {
+        Ok(named) => Json(json!({ "rentals": named, "mrr": s.mrr.status() })).into_response(),
+        Err(e) => bad(e),
+    }
 }
 
 async fn nicehash_status(State(s): State<Arc<OperatorState>>) -> Json<Value> {
