@@ -7,6 +7,7 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #323 Operator dashboard: Sales has its own tab
 - #321 Rigs split between redemptions by size, slowest first
   - Each order's share of hashrate ∝ its size, at most 5 min to finish
   - Free rigs placed slowest first; replaces the half-done rule
