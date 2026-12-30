@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+## 2026.1230.1
+
 - #315 Rig list sums connections sharing a worker
   - Rentals on one pool profile show their total hashrate
   - Each row has a sessions count
