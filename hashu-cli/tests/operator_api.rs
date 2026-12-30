@@ -304,6 +304,13 @@ async fn start_core(
         checkout: checkout.clone(),
         waitlist: None,
         mrr,
+        autorent: Some(Arc::new(
+            hashu_cli::autorent::AutoRent::load(
+                None,
+                hashu_mint::oracle::mrr::MrrClient::with_base(mrr_base.into(), "sha256ab".into()),
+            )
+            .unwrap(),
+        )),
         nicehash: Arc::new(NiceHashSettings::load(mrr_base.into(), None, None).unwrap()),
         auth: Arc::new(auth),
         planner: None,
@@ -2791,4 +2798,28 @@ async fn sales_list_paid_quotes_and_the_rentals_cost() {
     assert_eq!(v["all"]["tih"], 4, "{v}");
     assert_eq!(v["first_s"], sale["time_s"], "{v}");
     assert_eq!(v["rentals"]["sats_per_day"], 0.5 * 2.0 * 86_400.0, "{v}");
+}
+
+/// The rental dry run is off by default, takes its settings with checks,
+/// and is behind the operator login like everything else.
+#[tokio::test]
+async fn rental_dry_run_settings() {
+    let mut api = start(true, None).await;
+    assert_eq!(api.get("/api/autorent").await.0, StatusCode::UNAUTHORIZED);
+    sign_in(&mut api).await;
+    let (code, v) = api.get("/api/autorent").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["settings"]["on"], false);
+    assert_eq!(v["settings"]["max_sats_per_day"], 15_000);
+    assert_eq!(v["settings"]["max_sats_per_rental"], 3_000);
+    let (code, v) = api.post("/api/autorent", json!({ "lanes": 0 })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    let (code, _) = answer(api.req(reqwest::Method::POST, "/api/autorent").body("{")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, v) = api
+        .post("/api/autorent", json!({ "on": true, "base_ths": 64.0 }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["settings"]["on"], true);
+    assert_eq!(v["settings"]["base_ths"], 64.0);
 }

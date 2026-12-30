@@ -10,6 +10,7 @@
 //!   hashu mint run       — run mint + proxy in one process (done)
 //!   hashu redemptions    — list active redemptions
 
+pub mod autorent;
 pub mod backups;
 pub mod checkout;
 pub mod config;

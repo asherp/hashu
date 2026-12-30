@@ -155,6 +155,71 @@ impl MrrClient {
     }
 }
 
+impl MrrClient {
+    /// Rigs for the dry-run renter ([`crate::autorent`]): online, available,
+    /// with a BTC price and a minimum length of at most `max_min_hours`,
+    /// cheapest first, up to `pages` pages of 100. Unauthenticated.
+    pub async fn fetch_listing(
+        &self,
+        max_min_hours: u32,
+        pages: usize,
+    ) -> Result<Vec<crate::autorent::ListedRig>, MrrError> {
+        let url = format!("{}/rig", self.base);
+        let mut offset = 0usize;
+        let mut out = Vec::new();
+        for _ in 0..pages.max(1) {
+            let resp = self
+                .http
+                .get(&url)
+                .header("Accept", "application/json")
+                .query(&[
+                    ("type", self.algo.as_str()),
+                    ("count", &PAGE_SIZE.to_string()),
+                    ("offset", &offset.to_string()),
+                    ("orderby", "price"),
+                    ("orderdir", "asc"),
+                    ("hash.type", "ph"),
+                    ("minhours.max", &max_min_hours.to_string()),
+                ])
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(MrrError::Status { status, body });
+            }
+            let body: Value = resp.json().await?;
+            let (records, total) = parse_page(&body)?;
+            offset += records.len();
+            out.extend(records.iter().filter_map(listed_rig));
+            if records.is_empty() || offset >= total {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A listing for the renter: [`normalise_rig`]'s filter plus max length and
+/// RPI ("new" or missing = no score yet). Prices are BTC per PH per day
+/// because the query asks for `hash.type=ph`.
+fn listed_rig(r: &Value) -> Option<crate::autorent::ListedRig> {
+    let rig = normalise_rig(r)?;
+    let max_hours = r
+        .get("maxhours")
+        .and_then(num)
+        .unwrap_or(24.0)
+        .max(rig.min_hours as f64);
+    Some(crate::autorent::ListedRig {
+        id: rig.id,
+        ths: rig.ph * 1_000.0,
+        sats_per_th_day: rig.btc_per_ph_day * 1e8 / 1_000.0,
+        min_hours: rig.min_hours as f64,
+        max_hours,
+        rpi: r.get("rpi").and_then(num).filter(|x| x.is_finite()),
+    })
+}
+
 fn parse_page(body: &Value) -> Result<(Vec<Value>, usize), MrrError> {
     if body.get("success").and_then(Value::as_bool) != Some(true) {
         let msg = body
@@ -670,6 +735,52 @@ mod http_tests {
         assert_eq!(q["hash.type"], "ph");
         assert_eq!(q["count"], PAGE_SIZE.to_string());
         assert_eq!(reqs[1].query["offset"], "2");
+    }
+
+    #[tokio::test]
+    async fn listing_reads_rpi_lengths_and_converts_to_th() {
+        let mut a = rig(1, 0.00005, true);
+        a["rpi"] = j!("97.5");
+        a["maxhours"] = j!("96");
+        a["hashrate"]["advertised"] = j!({ "hash": "0.19", "type": "ph" });
+        let mut b = rig(2, 0.0001, true);
+        b["rpi"] = j!("new");
+        b["minhours"] = j!("6");
+        let srv = serve(move |r| match r.query.get("offset").map(String::as_str) {
+            Some("0") => json(page(vec![a.clone(), rig(3, 0.00001, false)], 3)),
+            Some("2") => json(page(vec![b.clone()], 3)),
+            _ => (404, "text/plain", "no".into()),
+        })
+        .await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256ab".into());
+        let l = c.fetch_listing(6, 5).await.unwrap();
+        assert_eq!(l.len(), 2);
+        assert!((l[0].ths - 190.0).abs() < 1e-9);
+        assert!((l[0].sats_per_th_day - 5.0).abs() < 1e-9);
+        assert_eq!(l[0].rpi, Some(97.5));
+        assert_eq!(l[0].max_hours, 96.0);
+        assert_eq!(l[1].rpi, None);
+        assert_eq!(l[1].min_hours, 6.0);
+        // No maxhours: 24 h.
+        assert_eq!(l[1].max_hours, 24.0);
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].query["minhours.max"], "6");
+        assert_eq!(reqs[0].query["hash.type"], "ph");
+    }
+
+    #[tokio::test]
+    async fn listing_stops_at_pages_and_reports_errors() {
+        let srv = serve(|_| json(page(vec![rig(1, 0.00001, true)], 10_000))).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256ab".into());
+        assert_eq!(c.fetch_listing(6, 2).await.unwrap().len(), 2);
+        assert_eq!(srv.requests().len(), 2);
+        let srv = serve(|_| (503, "text/plain", "down".into())).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256ab".into());
+        assert!(matches!(
+            c.fetch_listing(6, 2).await,
+            Err(MrrError::Status { .. })
+        ));
     }
 
     #[tokio::test]
