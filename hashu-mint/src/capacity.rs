@@ -134,6 +134,28 @@ fn running_cost<'a>(rentals: impl Iterator<Item = &'a Rental>, now_ms: u64) -> O
     (ths > 0.0).then_some(cost / ths)
 }
 
+/// What the rentals running now cost per day.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct RentalSpend {
+    /// Sats per day of the running rentals with a known cost; `None`
+    /// without any.
+    pub sats_per_day: Option<f64>,
+    /// TH/s of running rentals whose cost isn't known (not counted).
+    pub ths_unknown_cost: f64,
+}
+
+fn rental_spend<'a>(rentals: impl Iterator<Item = &'a Rental>, now_ms: u64) -> RentalSpend {
+    let mut out = RentalSpend::default();
+    for r in rentals.filter(|r| r.running(now_ms) && r.ths > 0.0) {
+        match r.sats_per_th.filter(|c| c.is_finite() && *c > 0.0) {
+            // sats per TH of work × TH/s × seconds in a day.
+            Some(c) => *out.sats_per_day.get_or_insert(0.0) += c * r.ths * 86_400.0,
+            None => out.ths_unknown_cost += r.ths,
+        }
+    }
+    out
+}
+
 /// TH/s of the rentals still running at `now_ms`.
 fn running_ths<'a>(rentals: impl Iterator<Item = &'a Rental>, now_ms: u64) -> f64 {
     rentals
@@ -436,6 +458,13 @@ impl CapacityBook {
     pub fn rental_cost_sats_per_th(&self, now_ms: u64) -> Option<f64> {
         let g = self.inner.lock().unwrap();
         running_cost(g.p.manual.iter().chain(g.p.mrr.iter()), now_ms)
+    }
+
+    /// What the running rentals cost per day, sats, over those with a
+    /// known cost, and the TH/s of running rentals whose cost is unknown.
+    pub fn rental_spend(&self, now_ms: u64) -> RentalSpend {
+        let g = self.inner.lock().unwrap();
+        rental_spend(g.p.manual.iter().chain(g.p.mrr.iter()), now_ms)
     }
 
     /// Where live hashrate comes from (the proxy's operator rigs, TH/s).
@@ -789,6 +818,15 @@ mod tests {
             2 * H,
         );
         assert_eq!(book.rental_cost_sats_per_th(2 * H), Some(7.0));
+        // Per day: (1×4 + 3×8) sats/TH × 86,400 s; 5 + 2 TH/s unknown.
+        assert_eq!(
+            book.rental_spend(2 * H),
+            RentalSpend {
+                sats_per_day: Some(28.0 * 86_400.0),
+                ths_unknown_cost: 7.0,
+            }
+        );
+        assert_eq!(book.rental_spend(11 * H), RentalSpend::default());
         // All ended: none.
         assert_eq!(book.rental_cost_sats_per_th(11 * H), None);
         // The cost round-trips through the saved file; none is left out.

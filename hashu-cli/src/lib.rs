@@ -41,6 +41,7 @@ pub mod redemption_restore;
 pub mod refusals;
 pub mod reliability;
 pub mod reserve;
+pub mod sales;
 pub mod sat_buy;
 pub mod sat_mints;
 pub mod share_stream;

@@ -1425,6 +1425,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/api/nicehash", get(nicehash_status).post(set_nicehash))
         .route("/api/plan", get(plan_status).post(set_plan))
         .route("/api/supply", get(supply_status))
+        .route("/api/sales", get(sales_status))
         .route("/api/sat-mints", get(sat_mints).post(set_sat_mints))
         .route("/api/ehash-mints", get(ehash_mints).post(set_ehash_mints))
         .route(
@@ -3250,6 +3251,38 @@ pub fn supply_counts(o: &Obligations, ledger: &RedemptionLedger) -> crate::suppl
 /// (redeeming split out at any count, delivered every hour) and a live
 /// row for right now is added; future epochs on sale come from the epoch
 /// plan, mined work from the reliability record.
+/// Most sales `/api/sales` lists.
+pub const SALES_LISTED: usize = 200;
+
+/// The operator's sales, newest first (at most [`SALES_LISTED`]), with
+/// the last 24 h's totals and what the running rentals cost per day.
+async fn sales_status(State(s): State<Arc<OperatorState>>) -> Response {
+    let quotes = match s.mint.mint_quotes().await {
+        Ok(q) => q,
+        Err(e) => return bad(e.to_string()),
+    };
+    let epochs = crate::epochs::operator();
+    let list = crate::sales::sales(&quotes, |id| {
+        epochs
+            .as_ref()
+            .and_then(|e| e.purchase(id))
+            .map(|p| p.dated.epoch)
+    });
+    let now = now_ms();
+    let day = crate::sales::totals_since(&list, (now / 1000).saturating_sub(86_400));
+    let all = crate::sales::totals_since(&list, 0);
+    Json(json!({
+        "now_ms": now,
+        "count": list.len(),
+        "first_s": list.last().map(|x| x.time_s),
+        "all": all,
+        "day": day,
+        "rentals": s.controls.capacity.rental_spend(now),
+        "sales": &list[..list.len().min(SALES_LISTED)],
+    }))
+    .into_response()
+}
+
 async fn supply_status(State(s): State<Arc<OperatorState>>) -> Response {
     let Some(h) = s.supply.clone() else {
         return bad("supply history is off".into());
