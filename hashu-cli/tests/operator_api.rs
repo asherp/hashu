@@ -1229,6 +1229,7 @@ async fn rig_efficiency_is_stated_per_worker_and_saved() {
     assert_eq!(v["rigs"][0]["worker"], "hashu.bitaxe");
     assert_eq!(v["rigs"][0]["j_per_th"], 17.5);
     assert!(v["rigs"][0]["hashrate_hs"].is_null());
+    assert_eq!(v["rigs"][0]["sessions"], 0);
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["rig_j_per_th"]["hashu.s19"], 29.5);
 

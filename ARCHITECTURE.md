@@ -166,6 +166,9 @@ The proxy measures work, never power. The operator may state each rig's
 efficiency (J/TH, TH = 10^12 hashes) per worker name in the operator GUI
 (`/api/rig-efficiency`, saved in `operator-settings.json`); a rig left out
 has none and nothing is assumed for it (`hashu_proxy::efficiency`).
+The GUI lists one row per worker name: connections authorizing with the
+same name (e.g. rentals sharing one pool profile) are summed, with a
+`sessions` count.
 
 - **Now** (`GET /v1/hashu/efficiency`, also `efficiency` in
   `/checkout/api/info`): hashrate-weighted J/TH of the rigs filling the
