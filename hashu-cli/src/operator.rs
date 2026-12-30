@@ -18,7 +18,10 @@
 //!   every rail refuse new mint quotes; redemptions and the proxy keep
 //!   running. `price_source: "fixed"` sells at `fixed_msat_per_pih` as is
 //!   (no markup); `"market"` follows MRR/Esplora plus the markup, with the
-//!   fixed price covering while the source is stale. Quotes already issued
+//!   fixed price covering while the source is stale; `"rental"` follows
+//!   what the running MRR rentals cost (price paid plus MRR's fee, averaged
+//!   by TH/s) plus the markup, falling back to the market, then the fixed
+//!   price, while no rental cost is known. Quotes already issued
 //!   keep their price.
 //!   `heat_j_per_th` is the J/TH assumed for rigs not named after a model.
 //! - `POST /api/test-mint` `{ "amount_tih": n }`: mint test TiH without a
@@ -148,7 +151,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -224,6 +227,10 @@ pub enum PriceMode {
     Market,
     /// The operator's fixed msat per PiH, as is: no markup.
     Fixed,
+    /// What the running rentals cost (MRR's price paid plus its fee,
+    /// averaged by TH/s) plus the markup. With no rental cost known it
+    /// falls back to the market, then the fixed price.
+    Rental,
 }
 
 impl PriceMode {
@@ -231,12 +238,14 @@ impl PriceMode {
         match self {
             PriceMode::Market => "market",
             PriceMode::Fixed => "fixed",
+            PriceMode::Rental => "rental",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "market" => Some(PriceMode::Market),
             "fixed" => Some(PriceMode::Fixed),
+            "rental" => Some(PriceMode::Rental),
             _ => None,
         }
     }
@@ -262,8 +271,8 @@ impl fmt::Debug for MarketSource {
 pub struct MintControls {
     issuance_paused: AtomicBool,
     markup_bps: AtomicI64,
-    /// True when the operator sells at the fixed price (see [`PriceMode`]).
-    price_fixed: AtomicBool,
+    /// Where the price comes from: [`PriceMode`] as a u8.
+    price_mode: AtomicU8,
     /// Fixed price in msat per PiH, as f64 bits; 0 means none set.
     fixed_msat_per_pih: AtomicU64,
     /// The live price source, if the mint has one (`--price mrr|esplora`).
@@ -486,7 +495,7 @@ impl MintControls {
         Self {
             issuance_paused: AtomicBool::new(false),
             markup_bps: AtomicI64::new(markup_bps.clamp(MIN_MARKUP_BPS, MAX_MARKUP_BPS)),
-            price_fixed: AtomicBool::new(false),
+            price_mode: AtomicU8::new(PriceMode::Market as u8),
             fixed_msat_per_pih: AtomicU64::new(0),
             market: std::sync::OnceLock::new(),
             heat_j_per_th: AtomicU64::new(heat::DEFAULT_J_PER_TH.to_bits()),
@@ -808,11 +817,18 @@ impl MintControls {
     /// Where the price comes from now. The daemon starts a mine without a
     /// market source (`--price fixed`) in fixed mode, and it stays there.
     pub fn price_mode(&self) -> PriceMode {
-        if self.price_fixed.load(Ordering::Relaxed) {
-            PriceMode::Fixed
-        } else {
-            PriceMode::Market
+        match self.price_mode.load(Ordering::Relaxed) {
+            x if x == PriceMode::Fixed as u8 => PriceMode::Fixed,
+            x if x == PriceMode::Rental as u8 => PriceMode::Rental,
+            _ => PriceMode::Market,
         }
+    }
+    /// What the running rentals cost now, before markup, in msat per PiH
+    /// (see [`CapacityBook::rental_cost_sats_per_th`]).
+    pub fn rental_msat_per_pih(&self) -> Option<f64> {
+        self.capacity
+            .rental_cost_sats_per_th(now_ms())
+            .map(msat_per_pih_from_sats_per_ths)
     }
     /// The fixed price in msat per PiH, if one is set.
     pub fn fixed_msat_per_pih(&self) -> Option<f64> {
@@ -848,7 +864,12 @@ impl MintControls {
         if let Some(m) = msat_per_pih {
             self.store_fixed_msat_per_pih(m)?;
         }
-        self.price_fixed.store(fixed, Ordering::Relaxed);
+        let mode = if fixed {
+            PriceMode::Fixed
+        } else {
+            PriceMode::Market
+        };
+        self.price_mode.store(mode as u8, Ordering::Relaxed);
         Ok(())
     }
     fn store_fixed_msat_per_pih(&self, m: f64) -> Result<(), String> {
@@ -864,8 +885,7 @@ impl MintControls {
         if mode == PriceMode::Market && self.market.get().is_none() {
             return Err("no market price source".into());
         }
-        self.price_fixed
-            .store(mode == PriceMode::Fixed, Ordering::Relaxed);
+        self.price_mode.store(mode as u8, Ordering::Relaxed);
         Ok(())
     }
     /// Held sats per trusted mint that start a batch melt to the mine's
@@ -1074,10 +1094,22 @@ impl ControlledOracle {
     }
 }
 
+impl ControlledOracle {
+    /// In rental mode, what the running rentals cost, in sats per TH.
+    fn rental(&self) -> Option<f64> {
+        (self.0.price_mode() == PriceMode::Rental)
+            .then(|| self.0.capacity.rental_cost_sats_per_th(now_ms()))
+            .flatten()
+    }
+}
+
 impl HashpriceOracle for ControlledOracle {
     fn sample_at(&self, t: SystemTime) -> Option<f64> {
         if self.0.price_mode() == PriceMode::Fixed {
             return self.fixed();
+        }
+        if let Some(c) = self.rental() {
+            return Some(c);
         }
         self.0
             .market
@@ -1092,6 +1124,9 @@ impl HashpriceOracle for ControlledOracle {
         };
         if self.0.price_mode() == PriceMode::Fixed {
             return fixed();
+        }
+        if let Some(c) = self.rental() {
+            return Some(HashpriceSample::from_sats_per_ths(SystemTime::now(), c));
         }
         self.0
             .market
@@ -1492,7 +1527,7 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         None => None,
         Some(m) => match m.as_str().and_then(PriceMode::parse) {
             Some(m) => Some(m),
-            None => return bad("price_source must be \"market\" or \"fixed\"".into()),
+            None => return bad("price_source must be \"market\", \"rental\" or \"fixed\"".into()),
         },
     };
     let fixed = match v.get("fixed_msat_per_pih").filter(|x| !x.is_null()) {
@@ -2925,6 +2960,7 @@ fn controls_json(s: &OperatorState) -> Value {
         "fixed_msat_per_pih": s.controls.fixed_msat_per_pih(),
         "market": s.controls.market_name(),
         "market_msat_per_pih": s.controls.market_msat_per_pih(),
+        "rental_msat_per_pih": s.controls.rental_msat_per_pih(),
         "trusted_sat_mints": s.controls.trusted_sat_mints(),
         "trusted_ehash_mints": s.controls.trusted_ehash_mints(),
     })
@@ -3697,6 +3733,88 @@ mod tests {
     }
 
     #[test]
+    fn rental_price_follows_rental_cost_then_market_then_fixed() {
+        let c = Arc::new(MintControls::new(1_000));
+        let market = Arc::new(hashu_mint::oracle::mrr::MrrOracle::new(
+            4,
+            std::time::Duration::from_secs(3600),
+        ));
+        c.set_market(MarketSource {
+            name: "mrr",
+            oracle: market.clone(),
+        });
+        // No fallback either: the oracle has nothing.
+        c.set_price(Some(PriceMode::Rental), None).unwrap();
+        assert_eq!(c.price_mode(), PriceMode::Rental);
+        assert_eq!(PriceMode::parse("rental"), Some(PriceMode::Rental));
+        assert_eq!(PriceMode::Rental.as_str(), "rental");
+        let o = ControlledOracle(c.clone());
+        let at = |o: &ControlledOracle| {
+            o.sample_at(SystemTime::now())
+                .map(msat_per_pih_from_sats_per_ths)
+        };
+        assert_eq!(at(&o), None);
+        assert!(o.latest().is_none());
+        // The fixed price covers, then the market.
+        c.set_price(None, Some(500.0)).unwrap();
+        assert!((at(&o).unwrap() - 500.0).abs() < 1e-9);
+        let per_msat = 1.0 / msat_per_pih_from_sats_per_ths(1.0);
+        market.push(hashu_core::hashprice::HashpriceSample::from_sats_per_ths(
+            SystemTime::now(),
+            650.0 * per_msat,
+        ));
+        assert!((at(&o).unwrap() - 650.0).abs() < 1e-6);
+        assert_eq!(c.rental_msat_per_pih(), None);
+        // A rental with a known cost wins over both; one without is ignored.
+        let end_ms = now_ms() + 3_600_000;
+        c.capacity.set_mrr(
+            Ok(vec![
+                hashu_mint::capacity::Rental {
+                    id: "1".into(),
+                    label: String::new(),
+                    ths: 10.0,
+                    end_ms,
+                    sats_per_th: Some(800.0 * per_msat),
+                },
+                hashu_mint::capacity::Rental {
+                    id: "2".into(),
+                    label: String::new(),
+                    ths: 10.0,
+                    end_ms,
+                    sats_per_th: None,
+                },
+            ]),
+            now_ms(),
+        );
+        assert!((c.rental_msat_per_pih().unwrap() - 800.0).abs() < 1e-6);
+        assert!((at(&o).unwrap() - 800.0).abs() < 1e-6);
+        let latest = o.latest().unwrap();
+        assert!((msat_per_pih_from_sats_per_ths(latest.sats_per_ths) - 800.0).abs() < 1e-6);
+        // The markup applies on top, as in market mode.
+        let p = ControlledPricer::new(Arc::new(Flat(40)), c.clone());
+        assert_eq!(p.quote(2).unwrap(), 88);
+        // Market mode ignores the rentals' cost; fixed ignores everything.
+        c.set_price(Some(PriceMode::Market), None).unwrap();
+        assert!((at(&o).unwrap() - 650.0).abs() < 1e-6);
+        c.set_price(Some(PriceMode::Fixed), None).unwrap();
+        assert!((at(&o).unwrap() - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rental_price_mode_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operator-settings.json");
+        let c = MintControls::new(0);
+        c.persist_to(path.clone()).unwrap();
+        c.set_price(Some(PriceMode::Rental), None).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["price_source"], "rental");
+        let c2 = MintControls::new(0);
+        c2.persist_to(path).unwrap();
+        assert_eq!(c2.price_mode(), PriceMode::Rental);
+    }
+
+    #[test]
     fn capacity_caps_quotes() {
         let book = Arc::new(CapacityBook::new());
         let c = Arc::new(MintControls::with_capacity(0, book.clone()));
@@ -3714,6 +3832,7 @@ mod tests {
             label: String::new(),
             ths: 10.0,
             end_ms: now_ms() + 3 * 3_600_000 + 60_000,
+            sats_per_th: None,
         }]);
         // 10 TH/s for ~3 h ≈ 30.2 THH, 5 THH owed: ≈ 25.2 THH ≈ 82,400 TiH.
         // The rental burns ≈ 9 TiH per ms, so leave some slack.
