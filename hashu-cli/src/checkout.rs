@@ -1009,30 +1009,15 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
         // one is free, more when every rig is busy with earlier orders,
         // null when there is no estimate (no rigs, or no router).
         "start_in_s": rig_queue.as_ref().and_then(|q| q.new_order_start_s),
-        // The hashrate a redemption opened now gets, by size, from the
-        // rigs it would get and the router's rules: ascending
-        // `{up_to_tih, hashrate_hs, rigs}`, the last with `up_to_tih`
-        // null (any larger size). Empty when there is no estimate. An
-        // ETA is `start_in_s + amount / hashrate` of the first tier the
-        // amount fits.
-        "tiers": rig_queue.as_ref().map(|q| tiers_json(&q.new_order_tiers)).unwrap_or_default(),
+        // The shortest a redemption runs: rigs are shared by redemption
+        // size, none faster than this. A new redemption finishes last of
+        // those open, so its ETA is about
+        // max(start_in_s + min_run_s, (queue + amount) / hashrate).
+        "min_run_s": hashu_proxy::router::TARGET_RUN.as_secs(),
         // Unix ms since every rig has been offline past DOWN_AFTER: the
         // mine refuses new redemptions until one reconnects. Null while up.
         "rigs_down_since_ms": s.rigs.as_ref().and_then(|r| r.down_since(None)),
     })
-}
-
-fn tiers_json(tiers: &[hashu_proxy::router::RateTier]) -> Vec<Value> {
-    tiers
-        .iter()
-        .map(|t| {
-            json!({
-                "up_to_tih": t.up_to_hashes.map(|h| h / HASHES_PER_TIH as f64),
-                "hashrate_hs": t.hashrate_hs,
-                "rigs": t.rigs,
-            })
-        })
-        .collect()
 }
 
 async fn buy(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
@@ -3303,23 +3288,7 @@ mod tests {
             assert_eq!(v["delivery"]["hashrate_hs"], 1.5e12);
             assert_eq!(v["delivery"]["window_s"], 300);
             assert!(v["delivery"]["rigs_down_since_ms"].is_null(), "{v}");
-            // No router: no tiers.
-            assert_eq!(v["delivery"]["tiers"], json!([]));
-        }
-
-        #[test]
-        fn tiers_are_sent_in_tih() {
-            // Slowest first: the 2 TiH/s rig alone fills 600 TiH in 5 min.
-            let t = hashu_proxy::router::rate_tiers(&[
-                2.0 * HASHES_PER_TIH as f64,
-                1e3 * HASHES_PER_TIH as f64,
-            ]);
-            let v = json!(tiers_json(&t));
-            assert_eq!(v[0]["up_to_tih"], 600.0);
-            assert_eq!(v[0]["hashrate_hs"], 2.0 * HASHES_PER_TIH as f64);
-            assert_eq!(v[0]["rigs"], 1);
-            assert!(v[1]["up_to_tih"].is_null());
-            assert_eq!(v[1]["rigs"], 2);
+            assert_eq!(v["delivery"]["min_run_s"], 300);
         }
 
         #[tokio::test]
