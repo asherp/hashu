@@ -474,6 +474,17 @@ async fn controls_change_price_and_pause_and_are_saved() {
         .as_str()
         .unwrap()
         .contains("no market price source"));
+    // Rental cost + markup: no rental here, so no rental price yet.
+    let (code, v) = api
+        .post("/api/controls", json!({ "price_source": "rental" }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["price_source"], "rental");
+    assert!(v["rental_msat_per_pih"].is_null());
+    let (code, _) = api
+        .post("/api/controls", json!({ "price_source": "fixed" }))
+        .await;
+    assert_eq!(code, StatusCode::OK);
 
     // Saved for the next start, and a restart reads them back.
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
