@@ -999,9 +999,11 @@ impl Router {
     /// [`crate::stratum::RESUME_METHOD`]). A rig the router just closed
     /// because it couldn't move in place (see [`Router::reconnecting_to`])
     /// goes straight to that order, so the extranonce it subscribes with
-    /// is that pool's. A resumed connection goes there too but leaves the
-    /// redirect for the miner's fresh connection: a relay that can't hand
-    /// the miner the new extranonce closes it, and it reconnects.
+    /// is that pool's. One redirect per closed connection, each used once:
+    /// rigs sharing a worker name (and address) each take one. A resumed
+    /// connection takes none: a relay resumes rigs the daemon didn't
+    /// close for this (it is told to let those reconnect), and moving one
+    /// would change the extranonce it keeps.
     pub fn assign_resuming(
         &self,
         conn: ConnectionId,
@@ -1036,16 +1038,13 @@ impl Router {
             .retain(|d| now.saturating_duration_since(d.at) < RETURN_WINDOW);
         let redirect = match back {
             Some(_) => None,
+            None if resuming => None,
             None => inner
                 .redirects
                 .iter()
                 .position(|d| d.matches(label.as_ref(), ip))
                 .and_then(|i| {
-                    let d = if resuming {
-                        inner.redirects[i].clone()
-                    } else {
-                        inner.redirects.remove(i)
-                    };
+                    let d = inner.redirects.remove(i);
                     // Its authorize may not be here yet: what it served
                     // before stands until then.
                     let serves = if identity.is_some() {
@@ -3772,13 +3771,14 @@ mod tests {
         router.peer(other, "198.51.100.1".parse().unwrap(), false);
         assert_eq!(router.assign_with(other, None).route.redemption_id(), None);
 
-        // A relay resuming it puts it there but keeps the redirect for the
-        // miner's fresh connection.
+        // A relay resuming a rig of that name (a deploy, say) leaves it
+        // where it would go anyway and keeps the redirect.
         let r = ConnectionId::next();
         router.peer(r, ip, false);
-        let resumed = router.assign_resuming(r, Some(&auth), true);
-        assert_eq!(resumed.route, target);
+        let resumed = router.assign_resuming(r, None, true);
+        assert_eq!(resumed.route.redemption_id(), None);
         router.release(r);
+        assert!(router.expects_reconnects());
 
         // The fresh connection, authorize not here yet, recognised by its
         // address: straight onto the order, still one of Hashu's rigs.
@@ -3792,6 +3792,37 @@ mod tests {
         let c = ConnectionId::next();
         router.peer(c, ip, false);
         assert_eq!(router.assign_with(c, None).route.redemption_id(), None);
+    }
+
+    /// Rentals all authorize as one worker from one address: each closed
+    /// connection leaves one redirect, and each reconnect takes one.
+    #[test]
+    fn rigs_sharing_a_worker_each_take_one_redirect() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = operator_router(ledger.clone());
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let auth = serde_json::json!(["hashu.mrr", "pw=op"]);
+        let rigs: Vec<_> = (0..3)
+            .map(|_| {
+                let a = router.assign_with(ConnectionId::next(), Some(&auth));
+                router.peer(a.conn, ip, false);
+                a
+            })
+            .collect();
+        open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
+        assert_eq!(router.reconcile(), 3);
+        let target = switch_target(&rigs[0]);
+        for a in &rigs {
+            router.reconnecting_to(a.conn, &target);
+            router.release(a.conn);
+        }
+        // Three come back, some before their authorize: all onto the order.
+        for auth in [None, Some(&auth), None] {
+            let c = ConnectionId::next();
+            router.peer(c, ip, false);
+            assert_eq!(router.assign_with(c, auth).route, target);
+        }
+        assert!(!router.expects_reconnects());
     }
 
     #[test]
