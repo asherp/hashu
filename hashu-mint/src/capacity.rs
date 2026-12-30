@@ -131,7 +131,7 @@ fn running_cost<'a>(rentals: impl Iterator<Item = &'a Rental>, now_ms: u64) -> O
                 .map(|c| (r.ths, c))
         })
         .fold((0.0, 0.0), |(t, c), (ths, cost)| (t + ths, c + ths * cost));
-    (ths > 0.0).then(|| cost / ths)
+    (ths > 0.0).then_some(cost / ths)
 }
 
 /// TH/s of the rentals still running at `now_ms`.
