@@ -35,6 +35,7 @@ pub mod oracle;
 pub mod orders;
 pub mod paid;
 pub mod planner;
+pub mod prime;
 pub mod proxy;
 pub mod redeem_request;
 pub mod redemption_restore;

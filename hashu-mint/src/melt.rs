@@ -40,6 +40,7 @@ use cdk::nuts::{CurrencyUnit, MeltQuoteState};
 use cdk::Amount;
 use futures::stream::{self, BoxStream};
 use hashu_core::availability::RigsDown;
+use hashu_core::prime::Prime;
 use hashu_core::redemption::{
     PoolTarget, Redemption, RedemptionId, RedemptionLedger, RedemptionState, MAX_FALLBACK_POOLS,
 };
@@ -96,6 +97,15 @@ pub struct HashrateRequest {
     /// can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_hash: Option<String>,
+    /// The key's quote-lookup signature at its pool's mint (128 hex
+    /// characters), when `worker_name` is `<key>.<name>` at an ehash pool
+    /// (Hashpool). It lets the mine ask the pool's mint whether the key is
+    /// new there, and if so prime it at the mine's cost (see
+    /// [`hashu_core::prime`]). It only lists the key's quotes there.
+    /// Send it only to a mine whose info offers priming: older mines
+    /// refuse unknown fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_key_signature: Option<String>,
 }
 
 impl HashrateRequest {
@@ -124,6 +134,13 @@ impl HashrateRequest {
                 ));
             }
         }
+        if let Some(sig) = &parsed.pool_key_signature {
+            if sig.len() != 128 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::Custom(
+                    "pool_key_signature must be 128 hex characters".into(),
+                ));
+            }
+        }
         for (i, p) in parsed.fallback_pools.iter().enumerate() {
             if !is_routable_pool_url(&p.pool_url) {
                 return Err(Error::Custom(format!(
@@ -145,6 +162,33 @@ impl HashrateRequest {
             .with_password(self.worker_password)
             .with_fallbacks(self.fallback_pools)
             .with_stop_hash(self.stop_hash)
+    }
+}
+
+/// What the melter asks before priming a redemption's pool key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimeAsk {
+    pub pool_url: String,
+    pub worker_name: String,
+    /// The key's quote-lookup signature at the pool's mint.
+    pub signature: String,
+}
+
+/// Answers a [`PrimeAsk`]: the priming to give the redemption, if its key
+/// is new at an ehash pool the mine primes for.
+pub type PrimeCheck =
+    Arc<dyn Fn(PrimeAsk) -> futures::future::BoxFuture<'static, Option<Prime>> + Send + Sync>;
+
+/// Longest a melt waits for [`PrimeCheck`]; past it the redemption opens
+/// unprimed.
+pub const PRIME_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+struct Primer(PrimeCheck);
+
+impl std::fmt::Debug for Primer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Primer")
     }
 }
 
@@ -219,6 +263,8 @@ pub struct HashrateMelter {
     quotes: Arc<Mutex<HashMap<RedemptionId, QuoteId>>>,
     /// Woken by the ledger whenever any redemption ends.
     finished: Arc<Notify>,
+    /// Decides whether a redemption's pool key is primed.
+    primer: Option<Primer>,
 }
 
 impl HashrateMelter {
@@ -242,7 +288,31 @@ impl HashrateMelter {
             pools: Arc::default(),
             quotes: Arc::default(),
             finished,
+            primer: None,
         }
+    }
+
+    /// Prime new pool keys that `check` approves (see [`PrimeCheck`]).
+    pub fn with_primer(mut self, check: PrimeCheck) -> Self {
+        self.primer = Some(Primer(check));
+        self
+    }
+
+    /// The priming for `req`, if it asks for it and the check approves in
+    /// time.
+    async fn prime_for(&self, req: &HashrateRequest) -> Option<Prime> {
+        let (Some(primer), Some(sig)) = (&self.primer, &req.pool_key_signature) else {
+            return None;
+        };
+        let ask = PrimeAsk {
+            pool_url: req.pool_url.clone(),
+            worker_name: req.worker_name.clone(),
+            signature: sig.clone(),
+        };
+        tokio::time::timeout(PRIME_CHECK_TIMEOUT, (primer.0)(ask))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Learn the quote of every pending `hashrate` melt in `quotes` (this
@@ -624,8 +694,14 @@ impl MintPayment for HashrateMelter {
             return self.check_outgoing_payment(&lookup_id(&id)).await;
         }
         let amount_tih = req.amount_tih;
+        let prime = self.prime_for(&req).await;
+        if self.ledger.get(&id).is_some() {
+            // Opened by a retry while the check ran.
+            self.track(id, custom.quote_id.clone());
+            return self.check_outgoing_payment(&lookup_id(&id)).await;
+        }
         self.ledger
-            .open(self.open_redemption(req.redemption(id).with_floor(floor)))
+            .open(self.open_redemption(req.redemption(id).with_floor(floor).with_prime(prime)))
             .map_err(|e| Error::Custom(e.to_string()))?;
         self.track(id, custom.quote_id.clone());
 

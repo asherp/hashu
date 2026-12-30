@@ -227,7 +227,9 @@ impl ShareCrediter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcome = self.credit_on(id, pool, difficulty)?;
-        let ignored = outcome.state.is_finished() && !outcome.newly_completed;
+        // Unpaid work on a primed key (the mine's cost, in the ledger's
+        // journal) and shares after the end fill nothing.
+        let ignored = outcome.unpaid || (outcome.state.is_finished() && !outcome.newly_completed);
         if !ignored {
             if let (Some(d), Some(m)) = (&self.deliveries, miner) {
                 d.record(m, *id, hashes_for_difficulty(difficulty));
@@ -362,6 +364,9 @@ impl CreditContext {
             difficulty,
             evidence,
         ) {
+            Ok(outcome) if outcome.unpaid => {
+                tracing::debug!(%conn, redemption = %id, difficulty, "share to a key being primed: the mine's");
+            }
             Ok(outcome) => {
                 metrics.shares_credited.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(

@@ -7,6 +7,7 @@ pub mod epoch;
 pub mod hashprice;
 pub mod journal;
 pub mod ots;
+pub mod prime;
 pub mod redemption;
 pub mod reliability;
 pub mod share;

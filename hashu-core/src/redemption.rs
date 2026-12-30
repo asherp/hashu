@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::journal::Journal;
+use crate::prime::Prime;
 
 pub use crate::denom::HASHES_PER_TIH;
 
@@ -219,6 +220,9 @@ pub struct Redemption {
     /// Every pause, oldest first. Complete only when
     /// [`Self::opened_ms`] is known.
     pub pauses: Vec<PauseSpan>,
+    /// Priming of its new pool key, when the mine pays the pool's entry
+    /// fee (see [`crate::prime`]).
+    pub prime: Option<Prime>,
 }
 
 /// Work one pool received for a redemption.
@@ -252,6 +256,7 @@ impl Redemption {
             pool_hashes: Vec::new(),
             opened_ms: None,
             pauses: Vec::new(),
+            prime: None,
             amount_tih,
             floor_tih: amount_tih,
             target_hashes: u128::from(amount_tih) * HASHES_PER_TIH,
@@ -327,6 +332,17 @@ impl Redemption {
     }
 
     /// Set when it was opened (see [`Self::opened_ms`]).
+    /// Prime its pool key (see [`crate::prime`]).
+    pub fn with_prime(mut self, prime: Option<Prime>) -> Self {
+        self.prime = prime;
+        self
+    }
+
+    /// Hashrate (hashes/s) it may take while its key is primed, if it is.
+    pub fn prime_cap_hps(&self) -> Option<f64> {
+        self.prime.as_ref().map(Prime::cap_hps)
+    }
+
     pub fn with_opened_ms(mut self, opened_ms: Option<u64>) -> Self {
         self.opened_ms = opened_ms;
         self
@@ -554,6 +570,9 @@ pub struct CreditOutcome {
     pub newly_completed: bool,
     pub accumulated_hashes: u128,
     pub target_hashes: u128,
+    /// The share went to a primed key and its pool doesn't pay it: not
+    /// credited (the mine's cost).
+    pub unpaid: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -605,7 +624,19 @@ enum LedgerRecord {
         /// Unix ms. Absent in journals from before pause times were kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opened_ms: Option<u64>,
+        /// Absent unless its pool key is primed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prime: Option<Box<Prime>>,
     },
+    /// A share sent to the primed key at `at_ms` (judged again on replay;
+    /// a paid one is followed by its credit).
+    PrimeShare {
+        id: RedemptionId,
+        hashes: String,
+        at_ms: u64,
+    },
+    /// Priming given up: shares are credited as they come.
+    PrimeDrop { id: RedemptionId },
     Credit {
         id: RedemptionId,
         /// Decimal string: u128 does not fit a JSON number portably.
@@ -718,6 +749,7 @@ impl RedemptionLedger {
                     supplier,
                     stop_hash,
                     opened_ms,
+                    prime,
                 } => {
                     // A duplicate open can only come from a hand-edited
                     // file; keep the first.
@@ -728,7 +760,8 @@ impl RedemptionLedger {
                             .with_supplier(supplier)
                             .with_stop_hash(stop_hash)
                             .with_floor(floor_tih.unwrap_or(amount_tih))
-                            .with_opened_ms(opened_ms),
+                            .with_opened_ms(opened_ms)
+                            .with_prime(prime.map(|p| *p)),
                     );
                 }
                 LedgerRecord::Pause { id, by, at_ms } => {
@@ -762,6 +795,19 @@ impl RedemptionLedger {
                 LedgerRecord::Settle { id } => {
                     if let Some(r) = ledger.lock().get_mut(&id) {
                         r.settle();
+                    }
+                }
+                LedgerRecord::PrimeShare { id, hashes, at_ms } => {
+                    let Ok(hashes) = hashes.parse::<u128>() else {
+                        continue;
+                    };
+                    if let Some(p) = ledger.lock().get_mut(&id).and_then(|r| r.prime.as_mut()) {
+                        p.judge(at_ms, hashes);
+                    }
+                }
+                LedgerRecord::PrimeDrop { id } => {
+                    if let Some(r) = ledger.lock().get_mut(&id) {
+                        r.prime = None;
                     }
                 }
                 LedgerRecord::Credit { id, hashes, pool } => {
@@ -816,6 +862,7 @@ impl RedemptionLedger {
                     supplier: r.supplier.clone(),
                     stop_hash: r.stop_hash.clone(),
                     opened_ms: r.opened_ms,
+                    prime: r.prime.clone().map(Box::new),
                 };
                 let credits = r.pool_hashes.iter().map(|p| LedgerRecord::PoolCredit {
                     id: r.id,
@@ -927,6 +974,7 @@ impl RedemptionLedger {
             supplier: redemption.supplier.clone(),
             stop_hash: redemption.stop_hash.clone(),
             opened_ms: redemption.opened_ms,
+            prime: redemption.prime.clone().map(Box::new),
         });
         map.insert(id, redemption);
         // Take `order` while still holding `inner` so the two never
@@ -995,11 +1043,45 @@ impl RedemptionLedger {
         difficulty: f64,
         pool: Option<usize>,
     ) -> Result<CreditOutcome, LedgerError> {
+        self.credit_share_at(id, difficulty, pool, now_ms())
+    }
+
+    /// [`Self::credit_share_on`] for a share accepted at `at_ms` (Unix ms),
+    /// which only a primed key's judging reads.
+    pub fn credit_share_at(
+        &self,
+        id: &RedemptionId,
+        difficulty: f64,
+        pool: Option<usize>,
+        at_ms: u64,
+    ) -> Result<CreditOutcome, LedgerError> {
         let pool = pool.or_else(|| self.serving_pool(id)).unwrap_or(0);
         let mut map = self.lock();
         let redemption = map.get_mut(id).ok_or(LedgerError::Unknown(*id))?;
         let was_finished = redemption.is_finished();
         let hashes = hashes_for_difficulty(difficulty);
+        if !was_finished && hashes > 0 {
+            let target = redemption.pools().into_iter().nth(pool);
+            if let (Some(p), Some(t)) = (redemption.prime.as_mut(), target) {
+                if p.covers(&t.pool_url, &t.worker_name) {
+                    let paid = p.judge(at_ms, hashes);
+                    self.record(&LedgerRecord::PrimeShare {
+                        id: *id,
+                        hashes: hashes.to_string(),
+                        at_ms,
+                    });
+                    if !paid {
+                        return Ok(CreditOutcome {
+                            state: redemption.state,
+                            newly_completed: false,
+                            accumulated_hashes: redemption.accumulated_hashes,
+                            target_hashes: redemption.target_hashes,
+                            unpaid: true,
+                        });
+                    }
+                }
+            }
+        }
         let state = redemption.credit_hashes_on(hashes, pool);
         if !was_finished && hashes > 0 {
             self.record(&LedgerRecord::Credit {
@@ -1013,12 +1095,25 @@ impl RedemptionLedger {
             newly_completed: !was_finished && state == RedemptionState::Completed,
             accumulated_hashes: redemption.accumulated_hashes,
             target_hashes: redemption.target_hashes,
+            unpaid: false,
         };
         drop(map);
         if outcome.newly_completed {
             self.finished(*id);
         }
         Ok(outcome)
+    }
+
+    /// Give up priming `id`'s pool key: its shares are credited as they
+    /// come from now on. Returns whether it was being primed.
+    pub fn drop_prime(&self, id: &RedemptionId) -> bool {
+        let mut map = self.lock();
+        let Some(r) = map.get_mut(id).filter(|r| r.prime.is_some()) else {
+            return false;
+        };
+        r.prime = None;
+        self.record(&LedgerRecord::PrimeDrop { id: *id });
+        true
     }
 
     /// Stop crediting `id` and charge it only for the work delivered so
@@ -1615,6 +1710,79 @@ mod tests {
             Some("alice")
         );
         assert_eq!(ledger.get(&id(2)).unwrap().supplier, None);
+    }
+
+    fn primed(n: u8) -> Redemption {
+        let pool = "stratum+tcp://hp:1".to_string();
+        Redemption::new(id(n), 1 << 20, pool.clone(), "02ab.w".into())
+            .with_fallbacks(vec![PoolTarget {
+                pool_url: "stratum+tcp://other:1".into(),
+                worker_name: "o".into(),
+                worker_password: None,
+            }])
+            .with_prime(Some(Prime::new(pool, "02ab.w".into(), 8_000_000_000_000)))
+    }
+
+    #[test]
+    fn a_primed_keys_first_minutes_are_not_credited_and_survive_a_restart() {
+        const MIN: u64 = 60_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("redemptions.jsonl");
+        let d = 2f64.powi(14);
+        let share = hashes_for_difficulty(d);
+        {
+            let ledger = RedemptionLedger::persistent(&path).unwrap();
+            ledger.open(primed(1)).unwrap();
+            assert!(ledger.get(&id(1)).unwrap().prime_cap_hps().is_some());
+            for m in 0..5 {
+                let o = ledger.credit_share_at(&id(1), d, Some(0), m * MIN).unwrap();
+                assert!(o.unpaid);
+                assert_eq!(o.accumulated_hashes, 0);
+            }
+            // A backup pool's shares are credited as ever.
+            let o = ledger.credit_share_at(&id(1), d, Some(1), 3 * MIN).unwrap();
+            assert!(!o.unpaid);
+            assert_eq!(o.accumulated_hashes, share);
+        }
+        // Reopened (and compacted): the gate's clock carries on.
+        {
+            let ledger = RedemptionLedger::persistent(&path).unwrap();
+            let r = ledger.get(&id(1)).unwrap();
+            assert_eq!(r.prime.as_ref().unwrap().unpaid_hashes, 5 * share);
+            assert!(
+                ledger
+                    .credit_share_at(&id(1), d, Some(0), 5 * MIN)
+                    .unwrap()
+                    .unpaid
+            );
+            let o = ledger.credit_share_at(&id(1), d, Some(0), 6 * MIN).unwrap();
+            assert!(!o.unpaid);
+            assert_eq!(o.accumulated_hashes, 2 * share);
+        }
+        // Reopened again without compaction lines lost: same state.
+        let ledger = RedemptionLedger::persistent(&path).unwrap();
+        let r = ledger.get(&id(1)).unwrap();
+        assert_eq!(r.accumulated_hashes, 2 * share);
+        assert_eq!(r.prime.as_ref().unwrap().unpaid_hashes, 6 * share);
+        assert!(r.prime.as_ref().unwrap().primed(6 * MIN));
+        // Dropped: credited as they come, and it stays dropped.
+        assert!(ledger.drop_prime(&id(1)));
+        assert!(!ledger.drop_prime(&id(1)));
+        assert!(!ledger.drop_prime(&id(9)));
+        drop(ledger);
+        let ledger = RedemptionLedger::persistent(&path).unwrap();
+        assert!(ledger.get(&id(1)).unwrap().prime.is_none());
+    }
+
+    #[test]
+    fn a_finished_primed_redemption_judges_nothing() {
+        let ledger = RedemptionLedger::new();
+        let r = primed(2);
+        ledger.open(r).unwrap();
+        ledger.settle(&id(2)).unwrap();
+        let o = ledger.credit_share_at(&id(2), 1e6, Some(0), 0).unwrap();
+        assert!(!o.unpaid);
+        assert_eq!(ledger.get(&id(2)).unwrap().prime.unwrap().unpaid_hashes, 0);
     }
 
     #[test]

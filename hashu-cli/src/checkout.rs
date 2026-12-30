@@ -961,6 +961,10 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         // has one.
         "efficiency": efficiency_json(&s),
         "delivery": delivery_json(&s, &cap.live),
+        // Priming of redeemers' new keys at ehash pools (Hashpool): melt
+        // requests to one of `pools` may carry `pool_key_signature`. Null:
+        // no priming.
+        "prime_pool_keys": crate::prime::info(),
     }))
 }
 

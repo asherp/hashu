@@ -131,6 +131,30 @@ pub fn lookup_signature(key: &SecretKey, mint_pubkey: &str) -> Result<String, St
         .map_err(|e| e.to_string())
 }
 
+/// Whether `signature` (hex) is `pubkey`'s quote-lookup signature at the
+/// mint with public key `mint_pubkey` (see [`lookup_signature`]).
+pub fn lookup_signature_valid(pubkey: &str, mint_pubkey: &str, signature: &str) -> bool {
+    use std::str::FromStr;
+    let (Ok(pk), Ok(sig)) = (
+        cdk::nuts::PublicKey::from_hex(pubkey),
+        bitcoin::secp256k1::schnorr::Signature::from_str(signature),
+    ) else {
+        return false;
+    };
+    let msg = format!("{LOOKUP_TAG}{mint_pubkey}{pubkey}");
+    pk.verify(msg.as_bytes(), &sig).is_ok()
+}
+
+/// The key in a stratum username `<pubkey>.<worker>`: 66 hex characters
+/// starting `02` or `03`, lowercased.
+pub fn username_key(user: &str) -> Option<String> {
+    let key = user.split('.').next()?.to_ascii_lowercase();
+    (key.len() == 66
+        && (key.starts_with("02") || key.starts_with("03"))
+        && key.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(key)
+}
+
 /// TiH of work in one ehash of an epoch with share scale `scale`: 2^(s−8).
 /// `None` for a flat epoch (no scale) or a scale below one TiH per ehash.
 pub fn tih_per_ehash(scale: Option<u32>) -> Option<u64> {
@@ -300,6 +324,26 @@ impl Client {
     pub async fn epochs(&self) -> Result<Vec<Epoch>, String> {
         let v = self.get("/v1/ehash/epochs").await?;
         serde_json::from_value(v["epochs"].clone()).map_err(|e| format!("ehash epochs: {e}"))
+    }
+
+    /// Whether the mint has any share quote for `pubkey` (hex): if not, it
+    /// never credited the key, which is then new at its pool. `signature`
+    /// is the key owner's lookup signature, checked here before it is sent.
+    pub async fn key_has_quotes(&self, pubkey: &str, signature: &str) -> Result<bool, String> {
+        let mint_pubkey = self.pubkey().await?;
+        if !lookup_signature_valid(pubkey, &mint_pubkey, signature) {
+            return Err("not the key's lookup signature at this mint".into());
+        }
+        let body = json!({
+            "pubkeys": [pubkey],
+            "pubkey_signatures": [signature],
+            "lookup_version": 2,
+            "limit": 1,
+            "method": MINT_METHOD,
+        });
+        let v = self.post("/v1/mint/quote/pubkey", &body).await?;
+        let quotes = v["quotes"].as_array().ok_or("mint lookup: no quotes")?;
+        Ok(!quotes.is_empty())
     }
 
     /// The key's share quotes that still have shares to mint, oldest first.

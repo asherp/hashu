@@ -122,6 +122,11 @@ pub const TARGET_RUN: Duration = Duration::from_secs(60);
 /// reconnects at once: [`Router::assign`] puts it on an order with no rig.
 pub const STARVE_AFTER: Duration = Duration::from_secs(10);
 
+/// How long an order whose new pool key is to be primed waits for rigs
+/// small enough to prime it (see [`hashu_core::prime`]) before priming is
+/// given up and it is mined as any other order.
+pub const PRIME_WAIT: Duration = Duration::from_secs(120);
+
 /// Time constant of the per-connection hashrate EWMA: the mine's reported
 /// hashrate is a 5 minute average. Long enough to smooth share noise on
 /// small rigs, short enough to notice a rig going offline.
@@ -1807,6 +1812,31 @@ impl Router {
             }
         }
         inner.track_unserved(&active, now);
+        // Priming that found no small rig in time is given up.
+        let unprimed: Vec<RedemptionId> = active
+            .iter()
+            .filter(|r| {
+                r.prime
+                    .as_ref()
+                    .is_some_and(|p| p.trial.is_none() && p.proven.is_none())
+            })
+            .filter(|r| {
+                inner
+                    .unserved_since
+                    .get(&r.id)
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= PRIME_WAIT)
+            })
+            .map(|r| r.id)
+            .collect();
+        if !unprimed.is_empty() {
+            drop(inner);
+            for id in &unprimed {
+                if self.ledger.drop_prime(id) {
+                    tracing::warn!(redemption = %id, "no rig small enough to prime its new pool key: priming given up");
+                }
+            }
+            return self.reconcile_at(now);
+        }
         // Place the biggest rigs first so they claim the big orders; rigs
         // without an estimate go last, oldest connection first.
         let mut ids: Vec<(ConnectionId, Option<f64>)> = inner
@@ -2086,7 +2116,9 @@ fn rescue(
             .iter()
             .filter(empty)
             .filter(|r| in_first_half(r))
-            .find_map(|r| redemption_route(r, inner, now));
+            .find_map(|r| {
+                redemption_route(r, inner, now).filter(|to| fits_prime(r, to, inner, conn, now))
+            });
         if new.is_some() {
             return new;
         }
@@ -2107,7 +2139,9 @@ fn rescue(
                 .get(&r.id)
                 .is_some_and(|t| now.saturating_duration_since(*t) >= STARVE_AFTER)
         })
-        .find_map(|r| redemption_route(r, inner, now))
+        .find_map(|r| {
+            redemption_route(r, inner, now).filter(|to| fits_prime(r, to, inner, conn, now))
+        })
 }
 
 /// The fastest rig heading to order `id`: highest measured rate, rigs
@@ -2333,6 +2367,41 @@ fn redemption_route(r: &Redemption, inner: &Inner, now: Instant) -> Option<Route
     })
 }
 
+/// The cap a primed key puts on `r` while its rigs go to `route`: only
+/// work sent to the key being primed is held to it.
+fn prime_cap(r: &Redemption, route: &Route) -> Option<f64> {
+    let prime = r.prime.as_ref()?;
+    let (_, pool) = route.redemption_pool()?;
+    let p = r.pools().into_iter().nth(pool)?;
+    prime
+        .covers(&p.pool_url, &p.worker_name)
+        .then(|| prime.cap_hps())
+}
+
+/// Whether rig `conn` may join order `r` on `route` under its primed
+/// key's cap (always, when it has none).
+fn fits_prime(
+    r: &Redemption,
+    route: &Route,
+    inner: &Inner,
+    conn: ConnectionId,
+    now: Instant,
+) -> bool {
+    let Some(cap) = prime_cap(r, route) else {
+        return true;
+    };
+    let Some(h) = inner.conns.get(&conn).and_then(|b| b.rate.rate(now)) else {
+        return false;
+    };
+    let assigned: f64 = inner
+        .conns
+        .iter()
+        .filter(|(c, b)| **c != conn && b.effective().redemption_id() == Some(r.id))
+        .map(|(_, b)| b.rate.rate(now).unwrap_or(0.0))
+        .sum();
+    assigned + h <= cap
+}
+
 /// One active order as [`pick_route`] sees it.
 struct Order {
     /// Where its rigs go: its first healthy pool.
@@ -2395,15 +2464,23 @@ fn pick_route(
                 assigned += b.rate.rate(now).unwrap_or(0.0);
             }
             let remaining = r.target_hashes.saturating_sub(r.accumulated_hashes) as f64;
-            let cap = inner.rate_caps.get(&r.id).copied();
+            let prime = prime_cap(r, &route);
+            let cap = match (inner.rate_caps.get(&r.id).copied(), prime) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let mut room = remaining / target_run;
             if let Some(c) = cap {
                 room = room.min(c);
             }
             let room = room - assigned;
-            // Under a cap a rig must fit, unless the order has none yet.
+            // Under a cap a rig must fit, unless the order has none yet. A
+            // primed key's cap holds even then: a rig too big (or not yet
+            // measured) would cost the mine more than priming should, or
+            // send work its pool doesn't pay.
             let room = match (cap, rig) {
-                (Some(_), Some(h)) if load > 0 && h > room => 0.0,
+                (Some(_), Some(h)) if (load > 0 || prime.is_some()) && h > room => 0.0,
+                (Some(_), None) if prime.is_some() => 0.0,
                 _ => room,
             };
             let starving = load == 0
@@ -3274,6 +3351,134 @@ mod tests {
         assert!(router.hashrate_to(&rid(1)) >= 100.0 * TH * 0.9);
         router.set_rate_cap(rid(1), None);
         assert_eq!(router.rate_cap(&rid(1)), None);
+    }
+
+    fn open_primed(ledger: &RedemptionLedger, n: u8, thh: u64, prime_th: f64) {
+        let tih = (thh as f64 * hashu_core::denom::TIH_PER_THH).round() as u64;
+        let pool = format!("stratum+tcp://pool{n}:3333");
+        let worker = format!("02ab.w{n}");
+        ledger
+            .open(
+                Redemption::new(rid(n), tih, pool.clone(), worker.clone()).with_prime(Some(
+                    hashu_core::prime::Prime::new(pool, worker, (prime_th * TH) as u64),
+                )),
+            )
+            .unwrap();
+    }
+
+    fn idle_rigs(router: &Router, rates: &[f64], now: Instant) -> Vec<Assignment> {
+        let rigs: Vec<_> = rates
+            .iter()
+            .map(|_| router.assign(ConnectionId::next()))
+            .collect();
+        for (a, th) in rigs.iter().zip(rates) {
+            warm(router, a.conn, *th, now);
+            router.switched(
+                a.conn,
+                Route::Default {
+                    upstream: "default:3333".into(),
+                    account: None,
+                },
+            );
+        }
+        rigs
+    }
+
+    #[test]
+    fn a_primed_key_takes_only_small_rigs_even_first() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let now = Instant::now();
+        // A big order, primed at up to 8 TH/s.
+        open_primed(&ledger, 1, 1_000, 8.0);
+        let rigs = idle_rigs(&router, &[194.0, 6.0, 1.5, 1.0], now);
+        router.reconcile_at(now);
+        let on = |i: usize| matches!(&*rigs[i].signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(1)));
+        // Biggest first: the 194 TH/s rig doesn't fit; 6 then 1.5 do
+        // (7.5 ≤ 8); 1 more would pass 8.
+        assert!(!on(0));
+        assert!(on(1));
+        assert!(on(2));
+        assert!(!on(3));
+    }
+
+    #[test]
+    fn a_primed_key_skips_unmeasured_rigs_and_fallback_pools_are_not_held() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        open_primed(&ledger, 1, 1_000, 8.0);
+        // A rig with no measured rate isn't sent to a key being primed.
+        let a = router.assign(ConnectionId::next());
+        assert_ne!(a.route.redemption_id(), Some(rid(1)));
+        // On a backup pool the cap doesn't apply.
+        let r = ledger.get(&rid(1)).unwrap();
+        let backup = Route::Redemption {
+            id: rid(1),
+            pool: 1,
+            upstream: "b:1".into(),
+            worker_name: "x".into(),
+            worker_password: "x".into(),
+        };
+        assert_eq!(prime_cap(&r, &backup), None);
+        let default = Route::Default {
+            upstream: "d:1".into(),
+            account: None,
+        };
+        assert_eq!(prime_cap(&r, &default), None);
+        let plain = Redemption::new(rid(2), 1, "p".into(), "w".into());
+        assert_eq!(prime_cap(&plain, &backup), None);
+    }
+
+    #[test]
+    fn priming_is_given_up_when_no_small_rig_comes() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let now = Instant::now();
+        open_primed(&ledger, 1, 1_000, 8.0);
+        let rigs = idle_rigs(&router, &[194.0], now);
+        router.reconcile_at(now);
+        assert!(ledger.get(&rid(1)).unwrap().prime.is_some());
+        assert!(!matches!(&*rigs[0].signal.borrow(), Signal::Switch(_)));
+        router.reconcile_at(now + PRIME_WAIT + Duration::from_secs(1));
+        assert!(ledger.get(&rid(1)).unwrap().prime.is_none());
+        assert!(
+            matches!(&*rigs[0].signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(1)))
+        );
+    }
+
+    #[test]
+    fn a_starving_primed_order_takes_only_a_rig_that_fits() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let now = Instant::now();
+        // Order 1 takes both rigs; then a primed order 2 starves.
+        open_thh(&ledger, 1, 100_000);
+        let rigs = idle_rigs(&router, &[194.0, 6.0], now);
+        router.reconcile_at(now);
+        for a in &rigs {
+            let to = match &*a.signal.borrow() {
+                Signal::Switch(r) => r.clone(),
+                _ => unreachable!("both go to order 1"),
+            };
+            router.switched(a.conn, to);
+        }
+        open_primed(&ledger, 2, 1_000, 8.0);
+        router.reconcile_at(now);
+        router.reconcile_at(now + STARVE_AFTER);
+        let to2 = |i: usize| matches!(&*rigs[i].signal.borrow(), Signal::Switch(r) if r.redemption_id() == Some(rid(2)));
+        assert!(!to2(0));
+        assert!(to2(1));
+        // A rig that doesn't fit the cap.
+        let r = ledger.get(&rid(2)).unwrap();
+        let route = redemption_route(&r, &router.lock(), now).unwrap();
+        assert!(!fits_prime(&r, &route, &router.lock(), rigs[0].conn, now));
+        assert!(!fits_prime(
+            &r,
+            &route,
+            &router.lock(),
+            ConnectionId(u64::MAX),
+            now
+        ));
     }
 
     #[test]

@@ -194,6 +194,12 @@ pub struct RunArgs {
     /// Smallest redemption, in TiH.
     #[arg(long, default_value_t = hashu_mint::melt::DEFAULT_MIN_TIH)]
     pub min_redeem_tih: u64,
+    /// Most work (TiH) the mine spends priming a redeemer's new key at
+    /// its designated ehash pool (Hashpool), which pays a new key nothing
+    /// for its first five minutes. Sets the priming rate: this much work
+    /// over five minutes. 0: no priming.
+    #[arg(long, env = "HASHU_PRIME_BUDGET_TIH", default_value_t = crate::prime::DEFAULT_BUDGET_TIH)]
+    pub prime_budget_tih: u64,
     /// Redeem only to pools the proxy reaches encrypted: `stratum+ssl://`
     /// (TLS, certificate checked) or `stratum2+tcp://` (Stratum V2).
     /// Quotes and pool changes naming a plain `stratum+tcp://` pool, as
@@ -1382,7 +1388,9 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .with_max_tih(args.max_tih)
                     .with_encrypted_pools_only(args.encrypted_pools_only)
                     .with_pool_allowlist(Arc::new(args.redeem_pools.clone()))
-                    .with_rigs(rigs.clone());
+                    .with_rigs(rigs.clone())
+                    .with_primer(crate::prime::check());
+                crate::prime::set_budget(args.prime_budget_tih);
                 // Pending melts from before a restart finalize when their
                 // redemptions end, like new ones.
                 m.track_pending_quotes(&melt_quotes);
