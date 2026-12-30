@@ -87,9 +87,12 @@ jobs:
     runs-on: ubuntu-latest
     # The ops-database tests (hashu-cli telemetry) run against this; they
     # skip themselves when HASHU_TEST_OPS_DB is unset, as on a laptop.
+    # From Docker Hub: AWS's mirror (used by the test job) refused this
+    # job's pulls with "Data limit exceeded", so each job uses a different
+    # registry.
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]

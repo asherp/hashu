@@ -16,7 +16,7 @@
 #                        also answers for $HASHU_EXTRA_DOMAINS (optional)
 #                        -> /mdk redirects to the MDK dashboard demo at
 #                           https://$HASHU_MDK_DOMAIN/ (optional, profile "mdk")
-#   $HASHU_STRATUM_PORT (3335)  Stratum, raw TCP, to the relay container,
+#   $HASHU_STRATUM_PORT (3335)  Stratum, plain or TLS, to the relay container,
 #                        which forwards to the hashu container's proxy
 #   http://<key>.onion   the same site over Tor (optional, profile "tor"):
 #                        tor -> caddy:8080 (no port opened on the host)
@@ -312,7 +312,11 @@ services:
     networks: [backend]
     restart: unless-stopped
 
-  # Stratum relay: what miners connect to (raw TCP, no TLS). It holds each
+  # Stratum relay: what miners connect to, plain Stratum or TLS
+  # (stratum+ssl) on the same port: a connection that opens with a TLS
+  # handshake gets TLS with the certificate Caddy keeps for the mine's
+  # domain (HASHU_STRATUM_TLS_DOMAIN, default HASHU_DOMAIN), read from
+  # Caddy's data volume and reloaded when Caddy renews it. It holds each
   # miner's connection and, when `hashu` restarts (every deploy), resumes
   # the miner's session on the new build without the miner reconnecting.
   # Its image is rebuilt only when hashu-relay/ changes, so `compose pull`
@@ -330,6 +334,17 @@ services:
       HASHU_RELAY_LISTEN: 0.0.0.0:3333
       HASHU_RELAY_UPSTREAM: hashu:3333
       HASHU_RELAY_HOLD_SECS: ${HASHU_RELAY_HOLD_SECS:-300}
+      HASHU_RELAY_TLS_CADDY_DATA: /caddy-data
+      HASHU_RELAY_TLS_DOMAIN: ${HASHU_STRATUM_TLS_DOMAIN:-${HASHU_DOMAIN:?set HASHU_DOMAIN in .env}}
+    volumes:
+      # Read-only: the relay only reads the certificate and key.
+      - caddy_data:/caddy-data:ro
+    # Caddy writes its keys as root, mode 0600, so the relay reads them as
+    # root, with every capability dropped and a read-only filesystem.
+    user: "0:0"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
     ports:
       # Host port 3335 by default (set HASHU_STRATUM_PORT=3333 if it is free).
       - "${HASHU_STRATUM_PORT:-3335}:3333"

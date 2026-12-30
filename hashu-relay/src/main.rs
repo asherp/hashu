@@ -2,10 +2,13 @@
 //! daemon, so they stay connected while it restarts. See the crate docs.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use hashu_relay::tls;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -23,6 +26,46 @@ struct Args {
     /// closing its connection.
     #[arg(long, env = "HASHU_RELAY_HOLD_SECS", default_value_t = 300)]
     hold_secs: u64,
+    /// Serve TLS (`stratum+ssl`) on the same port with the certificate
+    /// Caddy keeps for `--tls-domain` in this data directory (Caddy's
+    /// `/data`, mounted read-only). Reloaded when Caddy renews it.
+    #[arg(
+        long,
+        env = "HASHU_RELAY_TLS_CADDY_DATA",
+        requires = "tls_domain",
+        conflicts_with = "tls_cert"
+    )]
+    tls_caddy_data: Option<PathBuf>,
+    /// The domain whose Caddy certificate to serve (the mine's domain).
+    #[arg(long, env = "HASHU_RELAY_TLS_DOMAIN", requires = "tls_caddy_data")]
+    tls_domain: Option<String>,
+    /// Serve TLS with this PEM certificate chain (with `--tls-key`).
+    #[arg(long, env = "HASHU_RELAY_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// The PEM private key for `--tls-cert`.
+    #[arg(long, env = "HASHU_RELAY_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+}
+
+/// How often the certificate files are checked for a renewal.
+const TLS_RELOAD_EVERY: Duration = Duration::from_secs(300);
+
+impl Args {
+    fn tls_source(&self) -> Option<tls::Source> {
+        if let (Some(data), Some(domain)) = (&self.tls_caddy_data, &self.tls_domain) {
+            return Some(tls::Source::Caddy {
+                data: data.clone(),
+                domain: domain.clone(),
+            });
+        }
+        if let (Some(cert), Some(key)) = (&self.tls_cert, &self.tls_key) {
+            return Some(tls::Source::Files {
+                cert: cert.clone(),
+                key: key.clone(),
+            });
+        }
+        None
+    }
 }
 
 #[tokio::main]
@@ -33,8 +76,13 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
-    let mut cfg = hashu_relay::Config::new(args.upstream);
+    let mut cfg = hashu_relay::Config::new(args.upstream.clone());
     cfg.hold = Duration::from_secs(args.hold_secs);
+    if let Some(source) = args.tls_source() {
+        let certs = Arc::new(tls::Certs::new(source));
+        tokio::spawn(tls::watch(certs.clone(), TLS_RELOAD_EVERY));
+        cfg.tls = Some(tls::Tls::new(certs));
+    }
     tokio::select! {
         r = hashu_relay::run(args.listen, cfg) => r,
         _ = shutdown_signal() => {

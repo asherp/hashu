@@ -6,8 +6,9 @@
 //! before any pool sees the password). The registry stores only the
 //! SHA-256 of each secret.
 //!
-//! Stratum V1 is plaintext, so anyone on the path can read a rig's `pw=`.
-//! That secret therefore only proves a rig's name. The supplier's
+//! Plain Stratum V1 is unencrypted, so anyone on the path can read a rig's
+//! `pw=` unless the rig connects over TLS (`stratum+ssl`, served by
+//! hashu-relay). That secret therefore only proves a rig's name. The supplier's
 //! dashboard (ask, horizon, Lightning address) takes a separate key whose
 //! hash is `key_sha256` (see [`SupplierRegistry::check_key`]). An entry
 //! without one, from before the split, still accepts the rig secret there.

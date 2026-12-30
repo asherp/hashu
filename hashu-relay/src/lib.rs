@@ -9,7 +9,8 @@
 //! handshake: `mining.configure`, `mining.subscribe`,
 //! `mining.extranonce.subscribe`, `mining.suggest_difficulty`,
 //! `mining.authorize`, and the extranonce and version-rolling mask the
-//! miner was given. When the daemon's side of a session closes (a deploy,
+//! miner was given. Miners may connect over TLS (`stratum+ssl`) on the
+//! same port: see [`tls`]. When the daemon's side of a session closes (a deploy,
 //! a crash, or the daemon moving the miner to another pool by closing its
 //! connection) the relay keeps the miner's socket open, dials the daemon
 //! again and replays that handshake under its own request ids, after a
@@ -35,10 +36,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
+
+pub mod tls;
 
 /// Line the relay sends before replaying a miner's handshake:
 /// `{"id":null,"method":"hashu.resume","params":["<extranonce1 hex>",
@@ -75,6 +78,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Serve TLS (`stratum+ssl`) on the same port as plain Stratum: a
+    /// connection whose first byte starts a TLS handshake gets TLS.
+    /// `None`: plain Stratum only.
+    pub tls: Option<tls::Tls>,
     /// The daemon's Stratum address (`host:port`), resolved on every dial.
     pub upstream: String,
     /// How long a miner is held while the daemon is unreachable.
@@ -87,6 +94,7 @@ pub struct Config {
 impl Config {
     pub fn new(upstream: impl Into<String>) -> Self {
         Self {
+            tls: None,
             upstream: upstream.into(),
             hold: Duration::from_secs(300),
             handshake_timeout: Duration::from_secs(30),
@@ -109,14 +117,22 @@ pub async fn serve(listener: TcpListener, cfg: Config) -> Result<()> {
     tracing::info!(
         bind = %listener.local_addr()?,
         upstream = %cfg.upstream,
+        tls = cfg.tls.is_some(),
         "stratum relay listening"
     );
     loop {
         let (sock, peer) = listener.accept().await.context("accept")?;
         let cfg = cfg.clone();
         tokio::spawn(async move {
-            tracing::info!(%peer, "miner connected");
-            match session(sock, peer, &cfg).await {
+            let (miner, mw, tls) = match accept(sock, cfg.tls.as_ref()).await {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::info!(%peer, error = %e, "TLS handshake failed");
+                    return;
+                }
+            };
+            tracing::info!(%peer, tls, "miner connected");
+            match session(miner, mw, peer, &cfg).await {
                 Ok(why) => tracing::info!(%peer, reason = %why, "miner connection closed"),
                 Err(e) => tracing::warn!(%peer, error = %e, "miner connection ended with error"),
             }
@@ -124,7 +140,58 @@ pub async fn serve(listener: TcpListener, cfg: Config) -> Result<()> {
     }
 }
 
-type MinerLines = Lines<BufReader<OwnedReadHalf>>;
+type MinerRead = Box<dyn AsyncRead + Unpin + Send>;
+type MinerWrite = Box<dyn AsyncWrite + Unpin + Send>;
+type MinerLines = Lines<BufReader<MinerRead>>;
+
+/// First byte of a TLS handshake record. Stratum lines start with `{`.
+const TLS_HANDSHAKE: u8 = 0x16;
+/// How long the relay waits for a miner's first byte to tell TLS from
+/// plain Stratum. Past it the connection is treated as plain.
+const FIRST_BYTE_WAIT: Duration = Duration::from_secs(60);
+/// Longest a TLS handshake may take.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Split a miner's connection, with TLS when it opens with a TLS
+/// handshake and the relay has a certificate. Returns whether it is TLS.
+async fn accept(
+    sock: TcpStream,
+    tls: Option<&tls::Tls>,
+) -> std::io::Result<(MinerLines, MinerWrite, bool)> {
+    sock.set_nodelay(true).ok();
+    let mut first = [0u8; 1];
+    let opens_tls = matches!(
+        tokio::time::timeout(FIRST_BYTE_WAIT, sock.peek(&mut first)).await,
+        Ok(Ok(1)) if first[0] == TLS_HANDSHAKE
+    );
+    match tls {
+        Some(tls) if opens_tls => {
+            let stream = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.acceptor().accept(sock))
+                .await
+                .map_err(|_| std::io::Error::other("TLS handshake timed out"))??;
+            let (r, w) = tokio::io::split(stream);
+            Ok((
+                BufReader::new(Box::new(r) as MinerRead).lines(),
+                Box::new(w),
+                true,
+            ))
+        }
+        _ => {
+            if opens_tls {
+                tracing::info!(
+                    "miner opened with a TLS handshake but TLS is off \
+                     (set HASHU_RELAY_TLS_CADDY_DATA or HASHU_RELAY_TLS_CERT)"
+                );
+            }
+            let (r, w) = sock.into_split();
+            Ok((
+                BufReader::new(Box::new(r) as MinerRead).lines(),
+                Box::new(w),
+                false,
+            ))
+        }
+    }
+}
 
 struct Daemon {
     lines: Lines<BufReader<OwnedReadHalf>>,
@@ -149,7 +216,7 @@ impl Daemon {
     }
 }
 
-async fn write_line(w: &mut OwnedWriteHalf, line: &str) -> std::io::Result<()> {
+async fn write_line<W: AsyncWrite + Unpin + ?Sized>(w: &mut W, line: &str) -> std::io::Result<()> {
     w.write_all(line.trim_end().as_bytes()).await?;
     w.write_all(b"\n").await?;
     w.flush().await
@@ -283,10 +350,12 @@ enum Lost {
 }
 
 /// One miner, for as long as it stays connected. Returns why it closed.
-async fn session(sock: TcpStream, peer: SocketAddr, cfg: &Config) -> Result<String> {
-    sock.set_nodelay(true).ok();
-    let (r, mut mw) = sock.into_split();
-    let mut miner: MinerLines = BufReader::new(r).lines();
+async fn session(
+    mut miner: MinerLines,
+    mut mw: MinerWrite,
+    peer: SocketAddr,
+    cfg: &Config,
+) -> Result<String> {
     let mut f = Facts {
         connected_ms: unix_ms(),
         peer: Some(peer),
@@ -353,7 +422,7 @@ async fn session(sock: TcpStream, peer: SocketAddr, cfg: &Config) -> Result<Stri
 /// Forward lines both ways until one side goes away.
 async fn forward(
     miner: &mut MinerLines,
-    mw: &mut OwnedWriteHalf,
+    mw: &mut MinerWrite,
     daemon: &mut Daemon,
     f: &mut Facts,
 ) -> Lost {
@@ -386,7 +455,7 @@ async fn forward(
 
 /// Answer the miner's unanswered requests: the session they went to
 /// is gone.
-async fn answer_pending(mw: &mut OwnedWriteHalf, f: &mut Facts) -> std::io::Result<()> {
+async fn answer_pending(mw: &mut MinerWrite, f: &mut Facts) -> std::io::Result<()> {
     for (_, (id, method)) in f.pending.drain() {
         write_line(mw, &refusal(&id, &method)).await?;
     }
@@ -406,7 +475,7 @@ fn refusal(id: &Value, method: &str) -> String {
 /// miner went away.
 async fn while_away<F: Future>(
     miner: &mut MinerLines,
-    mw: &mut OwnedWriteHalf,
+    mw: &mut MinerWrite,
     fut: F,
 ) -> Option<F::Output> {
     tokio::pin!(fut);
@@ -448,7 +517,7 @@ struct Replayed {
 async fn resume(
     cfg: &Config,
     miner: &mut MinerLines,
-    mw: &mut OwnedWriteHalf,
+    mw: &mut MinerWrite,
     f: &mut Facts,
 ) -> Result<Result<Daemon, String>> {
     let deadline = Instant::now() + cfg.hold;
