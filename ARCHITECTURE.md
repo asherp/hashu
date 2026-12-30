@@ -352,9 +352,14 @@ their dashboard, never on the waitlist).
   share, so small orders run on small rigs with little overshoot. A
   placed rig moves to another order only when that brings both clearly
   closer to their shares, and an order keeps its fastest rig. With more
-  orders than rigs, the extras wait in line: after ten seconds the
-  oldest borrows a spare rig from an order with two or more, else it
-  takes the next rig to free up. The router polls the ledger
+  orders than rigs, orders take turns: each order's deficit (what its
+  share owed it minus what it got, summed over time) says who is
+  furthest behind. A waiting order borrows a spare rig from an order
+  with two or more after ten seconds; an order's only rig moves after
+  a minute there to the waiting order furthest behind, if that one
+  is behind by over half a turn of the rig's work. Equal orders swap
+  every minute; a small order beside a big one gets turns about as
+  often as its share. The router polls the ledger
   for new redemptions and wakes on the share crediter's completion
   signal.
 - Maintains a per-redemption allocation. Strategy v0: proportional —
