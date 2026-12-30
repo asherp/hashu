@@ -1904,6 +1904,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         router_methods.push(EPOCH.to_string());
         e.set_plan_inputs(crate::epochs::plan_inputs(capacity.clone()));
         crate::epochs::set_operator(e.clone());
+        controls.attach_epochs(e.clone());
         let p = Arc::new(crate::planner::Planner {
             plan: Arc::new(hashu_mint::planner::HashratePlan::open(Some(
                 args.data_dir.join("hashrate-plan.json"),

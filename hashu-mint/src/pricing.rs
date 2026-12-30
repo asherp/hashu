@@ -43,6 +43,10 @@ pub enum PricingError {
     /// The operator has paused issuance.
     #[error("issuance is paused by the mint operator")]
     Paused,
+    /// The current epoch is about to end: its vouchers don't sell, so no
+    /// buyer is left without time to redeem them.
+    #[error("{0}")]
+    EpochEnding(String),
     /// More TiH than the mint's hashrate (rented, or a supplier's rigs) can
     /// still deliver.
     #[error("{}", sold_out_message(*requested, *available))]

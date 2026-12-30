@@ -767,6 +767,9 @@ async fn run_swap(
             nothing_spent("the operator has paused sales; try again later"),
         ));
     }
+    if let Some(why) = s.controls.current_epoch_closed() {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, nothing_spent(why)));
+    }
     if let Err(e) = s
         .controls
         .capacity

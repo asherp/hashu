@@ -806,6 +806,23 @@ fn delivered_efficiency_json(s: &CheckoutState, rid: &RedemptionId, filled_tih: 
     })
 }
 
+/// What [`info`] says of the epoch on sale, or null with epochs off or
+/// before the chain is read.
+fn epoch_sales_json(s: &CheckoutState) -> Value {
+    let Some((e, clock)) = s.epochs.as_deref().and_then(|e| Some((e, e.clock()?))) else {
+        return Value::Null;
+    };
+    let now_s = now_ms() / 1000;
+    let closed = e.current_sales_closed();
+    json!({
+        "epoch": clock.current(),
+        "ends_at": now_s + clock.blocks_left() * hashu_core::epoch::TARGET_BLOCK_SECS,
+        "sales_close_at": e.current_sales_close_at(now_s),
+        "closed": closed.is_some(),
+        "closed_reason": closed,
+    })
+}
+
 /// `GET /v1/hashu/hashprice`: the rate the mine sells hashes at, per epoch
 /// it sells. Each row is what a purchase of that epoch's hashes is billed
 /// now: future-epoch quotes go through the same pricer as current ones,
@@ -876,6 +893,11 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         "rented_ths": cap.rented_ths,
         "capacity_ends_ms": cap.ends_ms,
         "issuance_paused": s.controls.issuance_paused(),
+        // With epochs on: the epoch a purchase here buys, when it ends
+        // (estimated: redeem by then), and when its sales close before
+        // that (null: they don't). Closed: this page sells nothing until
+        // the next epoch starts.
+        "epoch": epoch_sales_json(&s),
         "methods": s.methods,
         // On-chain rail: `{network, confirmations, min_sats}`; null when off.
         "onchain": s.onchain.as_ref().map(|o| json!({
@@ -1019,6 +1041,9 @@ async fn buy(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             "the operator has paused sales; try again later",
         );
+    }
+    if let Some(why) = s.controls.current_epoch_closed() {
+        return err(StatusCode::SERVICE_UNAVAILABLE, why);
     }
     if let Err(e) = s
         .controls
@@ -3505,6 +3530,26 @@ mod tests {
                 assert_eq!(r["ends_at"], next["starts_at"]);
                 assert!(r["starts_at"].as_u64() < r["ends_at"].as_u64());
             }
+
+            // The checkout says which epoch it sells and until when.
+            let Json(v) = info(State(s.clone())).await;
+            assert_eq!(v["epoch"]["epoch"], 10);
+            assert_eq!(v["epoch"]["closed"], false);
+            assert_eq!(v["epoch"]["sales_close_at"], Value::Null);
+            assert!(v["epoch"]["ends_at"].as_u64().unwrap() > now_ms() / 1000);
+            // In its last day, with a day's pause: closed, and it says why.
+            epochs.set_clock(hashu_core::epoch::EpochClock::new(11 * 2016 - 20));
+            epochs.set_close_hours(24.0).unwrap();
+            let Json(v) = info(State(s.clone())).await;
+            assert_eq!(v["epoch"]["closed"], true);
+            assert!(v["epoch"]["closed_reason"]
+                .as_str()
+                .unwrap()
+                .contains("epoch 11"));
+            assert_eq!(
+                v["epoch"]["sales_close_at"].as_u64().unwrap(),
+                v["epoch"]["ends_at"].as_u64().unwrap() - 24 * 3600
+            );
 
             // Paused: the rates stay, flagged.
             s.controls.set_issuance_paused(true);

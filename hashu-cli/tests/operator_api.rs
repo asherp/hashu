@@ -442,10 +442,14 @@ async fn controls_change_price_and_pause_and_are_saved() {
     let (code, v) = api
         .post(
             "/api/controls",
-            json!({ "issuance_paused": true, "markup_bps": 500, "heat_j_per_th": 20.0 }),
+            json!({ "issuance_paused": true, "markup_bps": 500, "heat_j_per_th": 20.0,
+                    "epoch_end_pause_hours": 12.0 }),
         )
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["epoch_end_pause_hours"], 12.0);
+    // No epochs on this mine: nothing closes.
+    assert_eq!(v["current_epoch_closed"], Value::Null);
     assert_eq!(v["issuance_paused"], true);
     assert_eq!(v["markup_bps"], 500);
     assert_eq!(v["heat_j_per_th"], 20.0);
@@ -486,6 +490,7 @@ async fn controls_change_price_and_pause_and_are_saved() {
     assert!(restarted.issuance_paused());
     assert_eq!(restarted.markup_bps(), 500);
     assert_eq!(restarted.fixed_msat_per_pih(), Some(600.0));
+    assert_eq!(restarted.epoch_end_pause_hours(), 12.0);
 
     let (code, v) = api
         .post("/api/controls", json!({ "issuance_paused": false }))
@@ -506,6 +511,9 @@ async fn controls_refuse_bad_input_and_change_nothing() {
         json!({ "fixed_msat_per_pih": 0.0 }),
         json!({ "fixed_msat_per_pih": "600" }),
         json!({ "issuance_paused": "yes" }),
+        json!({ "epoch_end_pause_hours": -1.0 }),
+        json!({ "epoch_end_pause_hours": 400.0 }),
+        json!({ "epoch_end_pause_hours": "a day" }),
     ];
     for body in refused {
         let (code, v) = api.post("/api/controls", body.clone()).await;
@@ -522,6 +530,7 @@ async fn controls_refuse_bad_input_and_change_nothing() {
     assert_eq!(api.controls.markup_bps(), 0);
     assert!(!api.controls.issuance_paused());
     assert_eq!(api.controls.fixed_msat_per_pih(), None);
+    assert_eq!(api.controls.epoch_end_pause_hours(), 24.0);
 }
 
 #[tokio::test]

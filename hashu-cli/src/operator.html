@@ -571,6 +571,12 @@ td.num, th.num { text-align: right; }
         <button class="act" id="btn-issuance">…</button>
         <span class="note" id="pause-note"></span>
       </div>
+      <div class="row" id="epoch-pause-row" hidden>
+        <label for="epoch-pause">Stop selling an epoch</label>
+        <input type="number" id="epoch-pause" step="1" min="0" max="336"> <span>h before it ends</span>
+        <button class="act" id="btn-epoch-pause">Apply</button>
+      </div>
+      <p class="note" id="epoch-pause-note" hidden></p>
       <div class="row">
         <span class="ctl"><span class="note">Price</span>
         <span class="seg" id="price-src"><button type="button" data-v="market">Market + markup</button><button type="button" data-v="fixed">Fixed</button></span></span>
@@ -1197,6 +1203,10 @@ function render () {
   btn.className = ctl.issuance_paused ? 'act primary' : 'act danger'
   $('pause-note').textContent = ctl.issuance_paused ? 'New mint quotes are refused.' : 'Selling TiH on every rail.'
   if (!state.markupDirty && document.activeElement !== $('markup')) $('markup').value = ctl.markup_bps / 100
+  $('epoch-pause-row').hidden = !ctl.epochs_on
+  if (!state.epochPauseDirty && document.activeElement !== $('epoch-pause')) $('epoch-pause').value = ctl.epoch_end_pause_hours
+  $('epoch-pause-note').hidden = !ctl.epochs_on
+  $('epoch-pause-note').textContent = ctl.current_epoch_closed ? `Paused now: ${ctl.current_epoch_closed}.` : 'Buyers get at least this long to redeem. Later epochs keep selling.'
   const fixedMode = ctl.price_source === 'fixed'
   for (const b of $('price-src').querySelectorAll('button')) {
     b.classList.toggle('on', b.dataset.v === ctl.price_source)
@@ -1440,6 +1450,13 @@ $('btn-issuance').addEventListener('click', () => {
   setControls({ issuance_paused: !paused })
 })
 $('markup').addEventListener('input', () => { state.markupDirty = true })
+$('epoch-pause').addEventListener('input', () => { state.epochPauseDirty = true })
+$('btn-epoch-pause').addEventListener('click', () => {
+  const h = Number($('epoch-pause').value)
+  if (!(h >= 0 && h <= 336)) return alertMsg('Hours must be 0 to 336')
+  state.epochPauseDirty = false
+  setControls({ epoch_end_pause_hours: h })
+})
 $('heat-j').addEventListener('input', () => { state.heatDirty = true })
 $('btn-heat').addEventListener('click', () => {
   const j = Number($('heat-j').value)
