@@ -680,6 +680,8 @@ struct Handshake {
     notify: Option<String>,
     /// `mining.suggest_difficulty` params to send once authorized.
     suggest: Option<Value>,
+    /// The starting difficulty the proxy asked the pool for, if any.
+    hint: Option<u64>,
 }
 
 enum Stage {
@@ -1309,10 +1311,13 @@ impl Conn {
         let fail = match progress {
             Progress::Pending => return None,
             Progress::Failed(why) => SwitchFail::Pool(why),
-            Progress::Ready => match self.cut_over().await {
-                Ok(()) => return None,
-                Err(f) => f,
-            },
+            Progress::Ready => {
+                self.report_start_difficulty();
+                match self.cut_over().await {
+                    Ok(()) => return None,
+                    Err(f) => f,
+                }
+            }
         };
         let sw = self.switch.take()?;
         match fail {
@@ -1411,6 +1416,7 @@ impl Conn {
             difficulty: None,
             notify: None,
             suggest,
+            hint: start,
         }));
         Progress::Pending
     }
@@ -1484,6 +1490,30 @@ impl Conn {
 
     /// The new pool is ready: hand the miner its work and make it the
     /// current leg.
+    /// Tell the router whether the pool just switched to started near the
+    /// difficulty the proxy asked for (see [`Router::start_difficulty`]).
+    fn report_start_difficulty(&self) {
+        let Some(Switch {
+            target,
+            stage: Stage::Handshake(hs),
+            ..
+        }) = self.switch.as_ref()
+        else {
+            return;
+        };
+        let (Some(hint), Some(r)) = (hs.hint, &self.ctx.router) else {
+            return;
+        };
+        let pool = hs
+            .difficulty
+            .as_deref()
+            .and_then(parse)
+            .and_then(|v| v.get("params")?.get(0)?.as_f64());
+        if let Some(d) = pool {
+            r.start_difficulty(self.ctx.conn, target, hint, d);
+        }
+    }
+
     async fn cut_over(&mut self) -> Result<(), SwitchFail> {
         let incompatible = SwitchFail::Incompatible;
         let Some(Switch {
