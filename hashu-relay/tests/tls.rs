@@ -278,3 +278,38 @@ fn bad_files_keep_the_loaded_certificate() {
     assert!(certs.reload().is_err());
     assert!(certs.loaded());
 }
+
+#[tokio::test]
+async fn watch_loads_a_certificate_that_appears_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Source::Files {
+        cert: dir.path().join("cert.pem"),
+        key: dir.path().join("key.pem"),
+    };
+    let certs = Arc::new(Certs::new(source));
+    tokio::spawn(hashu_relay::tls::watch(
+        certs.clone(),
+        Duration::from_millis(20),
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!certs.loaded());
+    files(dir.path(), CERT, KEY);
+    timeout(T, async {
+        while !certs.loaded() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn config_debug_names_the_tls_source() {
+    let mut cfg = Config::new("hashu:3333");
+    cfg.tls = Some(Tls::new(Arc::new(Certs::new(Source::Caddy {
+        data: "/caddy-data".into(),
+        domain: "mine.example.com".into(),
+    }))));
+    let s = format!("{cfg:?}");
+    assert!(s.contains("mine.example.com"), "{s}");
+}
