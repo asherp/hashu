@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #321 Mine advertises the hashrate a redemption gets by size
+  - `delivery.tiers`: size → hashrate, from the router's rules
+  - Checkout ETA uses it
+
 ## 2026.1230.2
 
 - #318 Operator dashboard lists sales
