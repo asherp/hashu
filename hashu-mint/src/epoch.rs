@@ -187,6 +187,17 @@ pub fn conversion_id(request: &str) -> String {
     hex::encode(Sha256::digest(request.as_bytes()))
 }
 
+/// Whether `hours` can be [`Epochs::set_close_hours`]: 0 to one epoch.
+pub fn check_close_hours(hours: f64) -> Result<(), String> {
+    if !hours.is_finite() || !(0.0..=hashu_core::epoch::EPOCH_HOURS).contains(&hours) {
+        return Err(format!(
+            "the pause before an epoch ends must be 0 to {} hours",
+            hashu_core::epoch::EPOCH_HOURS
+        ));
+    }
+    Ok(())
+}
+
 /// The mint's epochs: clock, keysets and conversions.
 pub struct Epochs {
     inner: Mutex<Persisted>,
@@ -205,6 +216,10 @@ pub struct Epochs {
     /// Why future epochs don't sell now, if they don't: the ehash reserve
     /// holds every sale while it has a gap (#257).
     hold: Mutex<Option<String>>,
+    /// Hours before the current epoch's expected end when its own vouchers
+    /// stop selling, so no buyer gets less than this to redeem them. Later
+    /// epochs keep selling. 0: sell to the end.
+    close_hours: Mutex<f64>,
 }
 
 /// Most derived keysets [`Epochs`] keeps; past it the cache starts over.
@@ -261,6 +276,7 @@ impl Epochs {
             amounts,
             derived: Mutex::new(HashMap::new()),
             hold: Mutex::new(None),
+            close_hours: Mutex::new(0.0),
         })
     }
 
@@ -609,6 +625,45 @@ impl Epochs {
     /// Hold future-epoch sales with `Some(reason)`, or sell again.
     pub fn set_sales_hold(&self, reason: Option<String>) {
         *self.hold.lock().unwrap() = reason;
+    }
+
+    /// Stop selling the current epoch `hours` before its expected end (0:
+    /// never). At most one epoch.
+    pub fn set_close_hours(&self, hours: f64) -> Result<(), String> {
+        check_close_hours(hours)?;
+        *self.close_hours.lock().unwrap() = hours;
+        Ok(())
+    }
+
+    pub fn close_hours(&self) -> f64 {
+        *self.close_hours.lock().unwrap()
+    }
+
+    /// Unix seconds (estimated, from blocks left) when the current epoch's
+    /// sales close, with `now_s` now; `None` without a pause or a clock.
+    pub fn current_sales_close_at(&self, now_s: u64) -> Option<u64> {
+        let h = self.close_hours();
+        let clock = self.clock()?;
+        (h > 0.0).then(|| {
+            let ends = now_s + clock.blocks_left() * hashu_core::epoch::TARGET_BLOCK_SECS;
+            ends.saturating_sub((h * 3600.0).round() as u64)
+        })
+    }
+
+    /// Why the current epoch's vouchers don't sell now, if they don't: its
+    /// last [`Self::close_hours`] have begun.
+    pub fn current_sales_closed(&self) -> Option<String> {
+        let h = self.close_hours();
+        let clock = self.clock()?;
+        if h <= 0.0 || clock.hours_left() > h {
+            return None;
+        }
+        let n = clock.current();
+        Some(format!(
+            "epoch {n} ends in about {:.0} h, too soon to redeem; buy epoch {}",
+            clock.hours_left().ceil(),
+            n + 1
+        ))
     }
 
     /// The plan for every epoch the horizon reaches.
@@ -1335,6 +1390,36 @@ mod tests {
         let plain = e.plan().unwrap();
         let more = e.plan_with(1_000.0).unwrap();
         assert_eq!(more[0].owed_tih, plain[0].owed_tih + 1_000.0);
+    }
+
+    #[test]
+    fn the_current_epoch_stops_selling_before_it_ends() {
+        let e = epochs();
+        // 30 blocks left: 5 h.
+        e.set_clock(EpochClock::new(11 * 2016 - 31));
+        assert_eq!(e.current_sales_closed(), None, "no pause set");
+        assert_eq!(e.current_sales_close_at(1_000_000), None);
+        e.set_close_hours(24.0).unwrap();
+        let why = e.current_sales_closed().unwrap();
+        assert!(
+            why.contains("epoch 10") && why.contains("buy epoch 11"),
+            "{why}"
+        );
+        assert_eq!(
+            e.current_sales_close_at(1_000_000),
+            Some(1_000_000 + 30 * 600 - 24 * 3600)
+        );
+        // A day and a bit left: still on sale.
+        e.set_clock(EpochClock::new(11 * 2016 - 160));
+        assert_eq!(e.current_sales_closed(), None);
+        // Future epochs keep selling during the pause.
+        e.set_clock(EpochClock::new(11 * 2016 - 31));
+        assert!(e.reserve_check(11, 1).is_ok());
+        e.set_close_hours(0.0).unwrap();
+        assert_eq!(e.current_sales_closed(), None);
+        assert!(e.set_close_hours(-1.0).is_err());
+        assert!(e.set_close_hours(400.0).is_err());
+        assert!(e.set_close_hours(f64::NAN).is_err());
     }
 
     #[test]

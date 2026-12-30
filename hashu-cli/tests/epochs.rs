@@ -1173,3 +1173,59 @@ async fn epochs_switch_on_schedule_while_a_redemption_is_open() {
     assert!(converted.iter().all(|p| p.keyset_id == k11));
     h.mint.verify_proofs(converted).await.unwrap();
 }
+
+/// A Lightning invoice paid around the switch: one asked for in epoch 10
+/// but minted after epoch 11 starts gets epoch 11's vouchers, so a late
+/// payer never holds hashes that ended before they were issued. The index
+/// says when the current epoch stops selling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invoice_minted_after_the_switch_gets_the_new_epoch() {
+    let h = harness().await;
+    h.sync().await;
+    let k10 = h.active();
+    let v = h.get("/v1/hashu/epochs").await;
+    assert_eq!(v["sales_close_at"], serde_json::Value::Null);
+    assert_eq!(v["sales_closed"], false);
+
+    // 10 blocks left in epoch 10, a day's pause: closed.
+    h.epochs.set_clock(EpochClock::new(11 * 2016 - 11));
+    h.epochs.set_close_hours(24.0).unwrap();
+    let v = h.get("/v1/hashu/epochs").await;
+    assert_eq!(v["sales_closed"], true);
+    let ends = v["ends_at"].as_u64().unwrap();
+    assert_eq!(v["sales_close_at"].as_u64().unwrap(), ends - 24 * 3600);
+
+    let wallet = h.wallet().await;
+    let quote = wallet
+        .mint_quote(
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            Some(Amount::from(64)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // Epoch 11 starts before the wallet mints.
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    let k11 = h.active();
+    assert_ne!(k10, k11);
+    let mut proofs = None;
+    for _ in 0..50 {
+        let _ = step(
+            "check mint quote",
+            wallet.check_mint_quote_status(&quote.id),
+        )
+        .await;
+        if let Ok(p) = step("mint", wallet.mint(&quote.id, SplitTarget::default(), None)).await {
+            proofs = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let proofs = proofs.expect("mint quote never paid");
+    assert!(!proofs.is_empty());
+    assert!(proofs.iter().all(|p| p.keyset_id == k11), "{proofs:?}");
+    let v = h.get("/v1/hashu/epochs").await;
+    assert_eq!(v["sales_closed"], false, "the new epoch sells");
+}
