@@ -8,7 +8,7 @@
 //! extranonce translation: the coinbase the miner builds from the job it
 //! was sent must equal the one the pool rebuilds from the submit.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,9 +38,16 @@ struct PoolCfg {
     coinb2: &'static str,
     /// Version-rolling mask granted on `mining.configure`, if any.
     mask: Option<&'static str>,
-    /// Refuse this handshake step: "subscribe", "authorize", or "noid"
-    /// (every request answered with an error and no id, like Braiins).
+    /// Refuse this handshake step: "subscribe", "authorize", "noid"
+    /// (every request answered with an error and no id, like Braiins), or
+    /// "xsub_noid" (only `mining.extranonce.subscribe` refused that way).
     refuse: Option<&'static str>,
+    /// `mining.extranonce.subscribe` requests this pool received.
+    xsubs: Arc<AtomicUsize>,
+    /// After the first accepted share, change this connection's
+    /// extranonce1 to this (`mining.set_extranonce`) and send a new job
+    /// `<job>b` built on it.
+    rotate_en1: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +89,7 @@ async fn fake_pool(cfg: PoolCfg, seen: mpsc::UnboundedSender<Seen>) -> String {
                 let mut br = BufReader::new(r);
                 let mut line = String::new();
                 let mut password: Option<String> = None;
+                let mut en1 = cfg.en1;
                 while br.read_line(&mut line).await.unwrap_or(0) > 0 {
                     let v: Value = serde_json::from_str(line.trim()).unwrap();
                     line.clear();
@@ -105,6 +113,12 @@ async fn fake_pool(cfg: PoolCfg, seen: mpsc::UnboundedSender<Seen>) -> String {
                         (Some("authorize"), "mining.authorize") => Some(
                             json!({"id": id, "result": false, "error": [24, "unauthorized", null]}),
                         ),
+                        (Some("xsub_noid"), "mining.extranonce.subscribe") => {
+                            cfg.xsubs.fetch_add(1, Ordering::SeqCst);
+                            Some(
+                                json!({"id": null, "result": null, "error": [19, "RequestWithNoId", null]}),
+                            )
+                        }
                         _ => None,
                     };
                     if let Some(l) = refusal {
@@ -117,7 +131,10 @@ async fn fake_pool(cfg: PoolCfg, seen: mpsc::UnboundedSender<Seen>) -> String {
                             None => json!({"id": id, "result": {"version-rolling": false}, "error": null}),
                         }),
                         "mining.subscribe" => out.push(json!({"id": id, "result": [[["mining.notify", "s"]], cfg.en1, cfg.en2_size], "error": null})),
-                        "mining.extranonce.subscribe" => out.push(json!({"id": id, "result": true, "error": null})),
+                        "mining.extranonce.subscribe" => {
+                            cfg.xsubs.fetch_add(1, Ordering::SeqCst);
+                            out.push(json!({"id": id, "result": true, "error": null}))
+                        }
                         "mining.authorize" => {
                             let worker = v["params"][0].as_str().unwrap().to_string();
                             password = Some(v["params"][1].as_str().unwrap_or_default().to_string());
@@ -150,7 +167,7 @@ async fn fake_pool(cfg: PoolCfg, seen: mpsc::UnboundedSender<Seen>) -> String {
                             let coinbase = if ok {
                                 [
                                     hex::decode(cfg.coinb1).unwrap(),
-                                    hex::decode(cfg.en1).unwrap(),
+                                    hex::decode(en1).unwrap(),
                                     en2,
                                     hex::decode(cfg.coinb2).unwrap(),
                                 ]
@@ -169,6 +186,13 @@ async fn fake_pool(cfg: PoolCfg, seen: mpsc::UnboundedSender<Seen>) -> String {
                             } else {
                                 json!({"id": id, "result": false, "error": [20, "bad extranonce2 size", null]})
                             });
+                            if let Some(new) = cfg.rotate_en1.filter(|n| ok && *n != en1) {
+                                en1 = new;
+                                out.push(json!({"id": null, "method": "mining.set_extranonce", "params": [new, cfg.en2_size]}));
+                                out.push(json!({"id": null, "method": "mining.notify", "params": [
+                                    format!("{}b", cfg.job), H, cfg.coinb1, cfg.coinb2, [], "20000000", "1d00ffff", "60000000", true
+                                ]}));
+                            }
                         }
                         _ => {}
                     }
@@ -355,6 +379,8 @@ fn default_cfg() -> PoolCfg {
         coinb2: "02bb",
         mask: Some("1fffe000"),
         refuse: None,
+        xsubs: Arc::default(),
+        rotate_en1: None,
     }
 }
 
@@ -371,6 +397,8 @@ fn redeemer_cfg() -> PoolCfg {
         coinb2: "04dd",
         mask: Some("1fffe000"),
         refuse: None,
+        xsubs: Arc::default(),
+        rotate_en1: None,
     }
 }
 
@@ -1035,5 +1063,102 @@ async fn a_pool_that_refuses_the_handshake_keeps_the_miner_on_default() {
         }
         assert_eq!(m.submit_result().await, true, "{refuse}");
         assert_eq!(s.ledger.get(&id).unwrap().accumulated_hashes, 0, "{refuse}");
+    }
+}
+
+/// Pools built on the Stratum V2 reference translator (Hashpool) close an
+/// SV1 session that never sent `mining.extranonce.subscribe` when their
+/// upstream prefix changes, so the proxy sends it to every pool once
+/// authorized: on the miner's first pool when the miner didn't, and on
+/// every pool it switches to.
+#[tokio::test]
+async fn every_pool_hears_extranonce_subscribe_once_authorized() {
+    for miner_sends in [false, true] {
+        let (dcfg, rcfg) = (default_cfg(), redeemer_cfg());
+        let (dx, rx) = (dcfg.xsubs.clone(), rcfg.xsubs.clone());
+        let mut s = setup_with(dcfg, rcfg).await;
+        let mut m = Miner::connect(&s.proxy, None, miner_sends).await;
+        assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
+        open_redemption(&s, &s.redeemer.clone());
+        m.until_job("rj1").await;
+        assert_eq!(recv(&mut s.seen).await, auth("redeemer", "alice.rig"));
+        let cb = m.submit_on(None).await;
+        expect_submit(&mut s.seen, "redeemer", "alice.rig", &cb).await;
+        assert_eq!(m.submit_result().await, true);
+        // Once each: the miner's own, or the proxy's in its place.
+        assert_eq!(dx.load(Ordering::SeqCst), 1, "miner sends: {miner_sends}");
+        assert_eq!(rx.load(Ordering::SeqCst), 1, "miner sends: {miner_sends}");
+        assert_eq!(s.metrics.connections_accepted.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// A pool that refuses `mining.extranonce.subscribe` with an error and no
+/// id (as Braiins refuses what it can't read) still takes the miner.
+#[tokio::test]
+async fn a_pool_that_refuses_extranonce_subscribe_still_takes_the_switch() {
+    let mut cfg = redeemer_cfg();
+    cfg.refuse = Some("xsub_noid");
+    let xsubs = cfg.xsubs.clone();
+    let mut s = setup(cfg).await;
+    let mut m = Miner::connect(&s.proxy, None, false).await;
+    assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
+    open_redemption(&s, &s.redeemer.clone());
+    m.until_job("rj1").await;
+    assert_eq!(recv(&mut s.seen).await, auth("redeemer", "alice.rig"));
+    let cb = m.submit_on(None).await;
+    expect_submit(&mut s.seen, "redeemer", "alice.rig", &cb).await;
+    assert_eq!(m.submit_result().await, true);
+    assert_eq!(xsubs.load(Ordering::SeqCst), 1);
+}
+
+/// A changed extranonce that fits under the miner's is remapped: the
+/// miner hears nothing and its next share is built on the new one.
+#[tokio::test]
+async fn a_pool_extranonce_change_is_remapped_for_the_miner() {
+    let mut dcfg = default_cfg();
+    dcfg.rotate_en1 = Some("d9d9d9d9");
+    let mut s = setup_with(dcfg, redeemer_cfg()).await;
+    let mut m = Miner::connect(&s.proxy, None, false).await;
+    assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
+    let told = (m.en1.clone(), m.en2_size);
+    let cb = m.submit_on(None).await;
+    expect_submit(&mut s.seen, "default", "miner.1", &cb).await;
+    assert_eq!(m.submit_result().await, true);
+    m.until_job("dj1b").await;
+    assert_eq!(
+        (m.en1.clone(), m.en2_size),
+        told,
+        "miner kept its extranonce"
+    );
+    let cb = m.submit_on(None).await;
+    expect_submit(&mut s.seen, "default", "miner.1", &cb).await;
+    assert_eq!(m.submit_result().await, true);
+}
+
+/// A changed extranonce that can't be remapped goes to a miner that asked
+/// for it, and ends the session of one that didn't (what the pool would
+/// have done), instead of leaving it hashing on an extranonce the pool no
+/// longer takes.
+#[tokio::test]
+async fn an_extranonce_change_that_cant_be_remapped_follows_the_miners_support() {
+    for miner_sends in [true, false] {
+        let mut dcfg = default_cfg();
+        dcfg.en2_size = 4; // the miner gets the pool's own extranonce
+        dcfg.rotate_en1 = Some("d9d9d9d9");
+        let mut s = setup_with(dcfg, redeemer_cfg()).await;
+        let mut m = Miner::connect(&s.proxy, None, miner_sends).await;
+        assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
+        let cb = m.submit_on(None).await;
+        expect_submit(&mut s.seen, "default", "miner.1", &cb).await;
+        assert_eq!(m.submit_result().await, true);
+        if miner_sends {
+            m.until_job("dj1b").await;
+            assert_eq!((hex::encode(&m.en1), m.en2_size), ("d9d9d9d9".into(), 4));
+            let cb = m.submit_on(None).await;
+            expect_submit(&mut s.seen, "default", "miner.1", &cb).await;
+            assert_eq!(m.submit_result().await, true);
+        } else {
+            m.wait_closed().await;
+        }
     }
 }

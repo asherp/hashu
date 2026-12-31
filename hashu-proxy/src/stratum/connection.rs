@@ -87,9 +87,16 @@ const ID_CONFIGURE: i64 = 734_000_001;
 const ID_SUBSCRIBE: i64 = 734_000_002;
 const ID_SUGGEST: i64 = 734_000_003;
 const ID_AUTHORIZE: i64 = 734_000_004;
-const PROXY_IDS: [i64; 4] = [ID_CONFIGURE, ID_SUBSCRIBE, ID_SUGGEST, ID_AUTHORIZE];
+const ID_EXTRANONCE_SUBSCRIBE: i64 = 734_000_005;
+const PROXY_IDS: [i64; 5] = [
+    ID_CONFIGURE,
+    ID_SUBSCRIBE,
+    ID_SUGGEST,
+    ID_AUTHORIZE,
+    ID_EXTRANONCE_SUBSCRIBE,
+];
 const _: () = assert!(
-    ID_AUTHORIZE <= u32::MAX as i64,
+    ID_EXTRANONCE_SUBSCRIBE <= u32::MAX as i64,
     "pool request ids must fit in 32 bits"
 );
 
@@ -669,6 +676,32 @@ struct Drain {
 }
 
 /// A new pool being brought up behind the miner.
+/// What to do with a pool's `mining.set_extranonce`.
+#[derive(Debug, PartialEq, Eq)]
+enum SetExtranonce {
+    /// Remapped onto the miner's extranonce: not passed on.
+    Translated,
+    /// Passed on: the miner follows it (or it changes nothing).
+    Forward,
+    /// The miner didn't announce `mining.extranonce.subscribe` and the
+    /// new extranonce can't be remapped: end the session.
+    Unfollowable,
+}
+
+/// `mining.extranonce.subscribe` with the proxy's own id. Sent to every
+/// pool once authorized: the proxy remaps a changed extranonce onto the
+/// miner's (or passes it on to a miner that asked, or ends the session),
+/// so it can always say it supports `mining.set_extranonce`. Pools built
+/// on the Stratum V2 reference translator close an SV1 session that never
+/// sent it when their upstream prefix changes. A pool that doesn't know
+/// the method answers with an error, which is ignored.
+fn extranonce_subscribe_line() -> String {
+    format!(
+        "{}\n",
+        json!({"id": ID_EXTRANONCE_SUBSCRIBE, "method": "mining.extranonce.subscribe", "params": []})
+    )
+}
+
 struct Handshake {
     leg: Leg,
     need_configure: bool,
@@ -1131,13 +1164,20 @@ impl Conn {
             let ok = v.as_ref().and_then(|v| v.get("result")) == Some(&Value::Bool(true));
             if !ok {
                 self.report_pool_failed("authorize refused");
-            } else if let Some(f) = self.miner.min_difficulty {
-                // Ask the pool to start at the miner's floor, so it
-                // credits shares at what they are worth sooner. Sent
-                // after the authorize result: ckpool ignores it before.
-                let l =
-                    json!({"id": ID_SUGGEST, "method": "mining.suggest_difficulty", "params": [f]});
-                self.cur.send(&format!("{l}\n")).await?;
+            } else {
+                if let Some(f) = self.miner.min_difficulty {
+                    // Ask the pool to start at the miner's floor, so it
+                    // credits shares at what they are worth sooner. Sent
+                    // after the authorize result: ckpool ignores it before.
+                    let l = json!({"id": ID_SUGGEST, "method": "mining.suggest_difficulty", "params": [f]});
+                    self.cur.send(&format!("{l}\n")).await?;
+                }
+                // The proxy can follow a changed extranonce itself, so
+                // say so even when the miner didn't (see
+                // `extranonce_subscribe_line`).
+                if !self.miner.extranonce_subscribed {
+                    self.cur.send(&extranonce_subscribe_line()).await?;
+                }
             }
         }
 
@@ -1163,11 +1203,19 @@ impl Conn {
                 tracing::warn!(conn = %self.ctx.conn, upstream = self.cur.route.upstream(), "pool asked the rig to reconnect elsewhere; not passed on");
                 return Ok(());
             }
-            Some("mining.set_extranonce") => {
-                if self.on_pool_set_extranonce() {
-                    return Ok(()); // translated; the miner keeps its own
+            Some("mining.set_extranonce") => match self.on_pool_set_extranonce() {
+                SetExtranonce::Translated => return Ok(()), // the miner keeps its own
+                SetExtranonce::Forward => {}
+                SetExtranonce::Unfollowable => {
+                    // What the pool would have done had the proxy not
+                    // announced support: end the session, so the miner
+                    // comes back on a fresh one instead of hashing with
+                    // an extranonce the pool no longer takes.
+                    return Err(io::Error::other(
+                        "pool changed the extranonce; the miner can't follow it",
+                    ));
                 }
-            }
+            },
             Some("mining.notify") => {
                 if let Some(l) = self.cur.map.as_ref().and_then(|m| m.patch_notify(line)) {
                     out = l;
@@ -1229,24 +1277,25 @@ impl Conn {
 
     /// The current pool changed its extranonce. Returns true if the
     /// change was absorbed by translation (don't forward it).
-    fn on_pool_set_extranonce(&mut self) -> bool {
+    fn on_pool_set_extranonce(&mut self) -> SetExtranonce {
         let (Some(down), Some(en1), Some(en2_size)) = (
             self.miner.downstream.clone(),
             self.cur.session.extranonce1.clone(),
             self.cur.session.extranonce2_size,
         ) else {
-            return false;
+            return SetExtranonce::Forward;
         };
         let up = Extranonce { en1, en2_size };
-        match ExtranonceMap::new(up.clone(), down) {
+        match ExtranonceMap::new(up.clone(), down.clone()) {
             Some(m) if !m.is_identity() => {
                 self.cur.map = Some(m);
-                true
+                SetExtranonce::Translated
             }
+            _ if up != down && !self.miner.extranonce_subscribed => SetExtranonce::Unfollowable,
             _ => {
                 self.cur.map = Some(ExtranonceMap::identity(up.clone()));
                 self.miner.downstream = Some(up);
-                false
+                SetExtranonce::Forward
             }
         }
     }
@@ -1443,7 +1492,11 @@ impl Conn {
             // pool that answers this way (Braiins: error 19,
             // `RequestWithNoId`) sends no job afterwards, so fail now
             // rather than waiting out the timeout.
-            None if v.get("id").is_none_or(Value::is_null)
+            // Once authorized, only the optional requests sent after it
+            // (suggest_difficulty, extranonce.subscribe) can be refused,
+            // and a pool that doesn't know them may answer that way.
+            None if !hs.authorized
+                && v.get("id").is_none_or(Value::is_null)
                 && v.get("error").is_some_and(|e| !e.is_null()) =>
             {
                 return Progress::Failed(format!(
@@ -1472,6 +1525,9 @@ impl Conn {
                         if let Err(e) = hs.leg.send(&format!("{l}\n")).await {
                             return Progress::Failed(format!("write: {e}"));
                         }
+                    }
+                    if let Err(e) = hs.leg.send(&extranonce_subscribe_line()).await {
+                        return Progress::Failed(format!("write: {e}"));
                     }
                 }
                 _ => {}
