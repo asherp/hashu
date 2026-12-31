@@ -10,6 +10,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #332 The mine pays a new Hashpool key's first 5 minutes
   - Wallet proves the key is new; only paid work counts
   - Small rigs prime it (HASHU_PRIME_BUDGET_TIH, 2 PiH); then capped at 3x
+- #334 Operator summary tiles scale hashes to TiH, PiH or EiH
+  - Available, Owed, Redemption remaining and Sold (per rail too)
 
 ## 2026.1231.1
 
