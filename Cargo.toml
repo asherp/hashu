@@ -40,3 +40,9 @@ nostr-sdk = { version = "0.44", default-features = false, features = ["all-nips"
 dialoguer = "0.11"
 tempfile = "3"
 bitcoin = { version = "0.32", default-features = false, features = ["std", "rand-std", "secp-recovery"] }
+
+# Glossia embeds only English and Latin in debug builds (it checks
+# debug_assertions); the mine reads vouchers in every language it offers
+# (hashu_cli::words::LANGUAGES), so tests and dev builds need them all too.
+[profile.dev.package.glossia]
+debug-assertions = false
