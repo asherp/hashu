@@ -663,7 +663,7 @@ mod tests {
                 .filter(|e| e["kind"] == "lane")
                 .count()
         };
-        assert_eq!(lanes(&a.status(0)), 3);
+        assert_eq!(lanes(&a.status(0)), 4, "4 base rigs by default");
         let v = a.set(&json!({ "lanes": 2 })).unwrap();
         assert_eq!(lanes(&v), 2, "{v}");
         assert_eq!(v["lane_ths"].as_array().unwrap().len(), 2);
