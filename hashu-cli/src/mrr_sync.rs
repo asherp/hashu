@@ -91,19 +91,23 @@ pub struct Named {
     pub rig_name: String,
     /// Its worker on this mine now (`None`: it has no pool here).
     pub worker: Option<String>,
-    /// `named`, `already`, `no_pool_here` or `failed`.
+    /// `named`, `already` (kept its own name), `no_pool_here` or `failed`.
     pub result: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// A rental's worker on this mine, with its rental id: `user-<id>`, or
-/// `user` when it already ends so.
-pub fn worker_for(user: &str, id: &str) -> String {
-    if user.ends_with(&format!("-{id}")) {
-        user.to_string()
-    } else {
-        format!("{user}-{id}")
+/// The worker part of a Stratum user: after its first dot, or all of it.
+fn worker_part(user: &str) -> &str {
+    user.split_once('.').map_or(user, |(_, w)| w)
+}
+
+/// `user` with the part after its first dot replaced by `picked`
+/// (`hashu.mrr` + `mrr-accio-lumos` -> `hashu.mrr-accio-lumos`).
+pub fn worker_for(user: &str, picked: &str) -> String {
+    match user.split_once('.') {
+        Some((account, _)) => format!("{account}.{picked}"),
+        None => picked.to_string(),
     }
 }
 
@@ -222,9 +226,11 @@ impl MrrSync {
         }
     }
 
-    /// Give each followed rental's pool on this mine a worker name with
-    /// its rental id (`hashu.mrr` -> `hashu.mrr-1540577516`), so the
-    /// chart can tell rentals apart. A pool is this mine's when its host
+    /// Give each followed rental's pool on this mine a worker name of its
+    /// own (`hashu.mrr` -> `hashu.mrr-accio-lumos`, the name part from
+    /// `pick`), so the chart can tell rentals apart. Names carry no rental
+    /// id, since idle rigs pass them on to the default pool; which rental
+    /// has which name is read back from MRR on each sync. A pool is this mine's when its host
     /// is `host` (the Stratum address) or its worker is one of `users`
     /// (Stratum users seen here). The password and the other pools stay.
     /// Needs a key with MRR's rent permission.
@@ -232,6 +238,7 @@ impl MrrSync {
         &self,
         host: Option<&str>,
         users: &HashSet<String>,
+        mut pick: impl FnMut(&str, &HashSet<String>) -> String,
     ) -> Result<Vec<Named>, String> {
         let Some(creds) = self.current() else {
             return Err("MRR isn't connected.".into());
@@ -260,6 +267,16 @@ impl MrrSync {
         let ours = |p: &RentalPool| {
             host.is_some_and(|h| p.host.eq_ignore_ascii_case(h)) || users.contains(&p.user)
         };
+        // Worker names in use (after the account's dot), so a new one never
+        // repeats one.
+        let mut taken: HashSet<String> = users
+            .iter()
+            .chain(pools.values().flatten().map(|p| &p.user))
+            .map(|u| worker_part(u).to_string())
+            .collect();
+        // A worker that only one rental uses here keeps its name; of rentals
+        // sharing one, the first keeps it. So pressing again changes nothing.
+        let mut kept: HashSet<String> = HashSet::new();
         let mut out = Vec::new();
         for r in rentals {
             let list = pools.entry(r.id.clone()).or_default();
@@ -273,17 +290,21 @@ impl MrrSync {
                 });
                 continue;
             };
-            let want = worker_for(&list[i].user, &r.id);
-            if want == list[i].user {
+            if kept.insert(list[i].user.clone()) {
                 out.push(Named {
                     id: r.id,
                     rig_name: r.rig_name,
-                    worker: Some(want),
+                    worker: Some(list[i].user.clone()),
                     result: "already",
                     error: None,
                 });
                 continue;
             }
+            let user = &list[i].user;
+            let prefix = worker_part(user).split('-').next().unwrap_or_default();
+            let picked = pick(prefix, &taken);
+            taken.insert(picked.clone());
+            let want = worker_for(user, &picked);
             let mut p = list[i].clone();
             p.user = want.clone();
             let named = match account.set_rental_pool(&r.id, &p).await {
@@ -531,32 +552,34 @@ mod tests {
             .and(path("/rental"))
             .respond_with(ok(serde_json::json!({ "rentals": [
                 rental("1", "SN.2"), rental("2", "SN.1"), rental("3", "T21"), rental("4", "S9"),
+                rental("5", "S19"),
             ] })))
             .mount(&server)
             .await;
         let pool = |prio: u8, host: &str, user: &str| serde_json::json!({ "priority": prio, "host": host, "port": 3333, "user": user, "pass": "pw" });
         Mock::given(method("GET"))
-            .and(path("/rental/1;2;3;4/pool"))
+            .and(path("/rental/1;2;3;4;5/pool"))
             .respond_with(ok(serde_json::json!([
                 // Backup first, this mine (by host) second.
                 { "rigid": "1", "pools": [pool(0, "other.pool", "me.x"), pool(1, "MINE.example", "op.mrr")] },
                 // Another host, but a worker seen here.
                 { "rigid": "2", "pools": [pool(0, "10.0.0.1", "op.mrr")] },
-                { "rigid": "3", "pools": [pool(0, "mine.example", "op.mrr-3")] },
+                { "rigid": "3", "pools": [pool(0, "mine.example", "op.mrr-nox")] },
                 { "rigid": "4", "pools": [pool(0, "other.pool", "me.x")] },
+                { "rigid": "5", "pools": [pool(0, "mine.example", "op.mrr")] },
             ])))
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path("/rental/1/pool/1"))
-            .and(body_json(serde_json::json!({ "host": "MINE.example", "port": 3333, "user": "op.mrr-1", "pass": "pw" })))
-            .respond_with(ok(serde_json::json!({ "id": "1", "success": true })))
-            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/rental/2/pool/0"))
             .respond_with(ok(serde_json::json!({ "id": "2", "success": false })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rental/5/pool/0"))
+            .and(body_json(serde_json::json!({ "host": "mine.example", "port": 3333, "user": "op.mrr-lumos", "pass": "pw" })))
+            .respond_with(ok(serde_json::json!({ "id": "5", "success": true })))
+            .expect(1)
             .mount(&server)
             .await;
         let cap = Arc::new(CapacityBook::new());
@@ -569,7 +592,18 @@ mod tests {
         )
         .unwrap();
         let users: HashSet<String> = ["op.mrr".to_string()].into();
-        let named = s.name_workers(Some("mine.example"), &users).await.unwrap();
+        // Picks the first of these not yet in use.
+        let pick = |prefix: &str, taken: &HashSet<String>| {
+            ["nox", "accio", "lumos"]
+                .into_iter()
+                .map(|w| format!("{prefix}-{w}"))
+                .find(|w| !taken.contains(w))
+                .unwrap()
+        };
+        let named = s
+            .name_workers(Some("mine.example"), &users, pick)
+            .await
+            .unwrap();
         let got: Vec<_> = named
             .iter()
             .map(|n| (n.id.as_str(), n.result, n.worker.as_deref()))
@@ -577,17 +611,20 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("1", "named", Some("op.mrr-1")),
+                // The first of the rentals sharing op.mrr keeps it.
+                ("1", "already", Some("op.mrr")),
                 ("2", "failed", Some("op.mrr")),
-                ("3", "already", Some("op.mrr-3")),
+                ("3", "already", Some("op.mrr-nox")),
                 ("4", "no_pool_here", None),
+                // nox was in use and accio went to the failed try.
+                ("5", "named", Some("op.mrr-lumos")),
             ]
         );
         assert!(named[1].error.is_some());
         // The status lists each rental's workers, renamed ones too.
         let w = s.status().workers;
-        assert_eq!(w["1"], vec!["me.x".to_string(), "op.mrr-1".to_string()]);
-        assert_eq!(w["2"], vec!["op.mrr".to_string()]);
+        assert_eq!(w["1"], vec!["me.x".to_string(), "op.mrr".to_string()]);
+        assert_eq!(w["5"], vec!["op.mrr-lumos".to_string()]);
 
         // Without the rent permission nothing is changed.
         server.reset().await;
@@ -596,16 +633,17 @@ mod tests {
             .respond_with(ok(serde_json::json!({ "permissions": { "rent": "no" } })))
             .mount(&server)
             .await;
-        let e = s.name_workers(None, &users).await.unwrap_err();
+        let e = s.name_workers(None, &users, pick).await.unwrap_err();
         assert!(e.contains("rent permission"), "{e}");
         // Not connected.
         s.set(None).unwrap();
         assert_eq!(
-            s.name_workers(None, &users).await.unwrap_err(),
+            s.name_workers(None, &users, pick).await.unwrap_err(),
             "MRR isn't connected."
         );
-        assert_eq!(worker_for("a.b-7", "7"), "a.b-7");
-        assert_eq!(worker_for("a.b", "7"), "a.b-7");
+        assert_eq!(worker_for("a.b", "mrr-x-y"), "a.mrr-x-y");
+        assert_eq!(worker_for("a.b.c", "mrr-x-y"), "a.mrr-x-y");
+        assert_eq!(worker_for("ab", "mrr-x-y"), "mrr-x-y");
     }
 
     #[test]

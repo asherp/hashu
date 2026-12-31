@@ -55,8 +55,8 @@
 //! - `POST /api/backup-now`: ask the backup job to back up now.
 //! - `GET /api/mrr`: whether MRR rental sync is connected, from env or the
 //!   GUI, the key's last 4 characters and the rental filter (never the
-//!   secret). `POST /api/mrr/name-workers` puts each rental's id in its
-//!   worker name on this mine. `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
+//!   secret). `POST /api/mrr/name-workers` gives rentals sharing a worker
+//!   on this mine spell names of their own. `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
 //!   connects after one test call to MRR, `{ "rental_ids" }` changes the
 //!   filter, `{ "disconnect": true }` stops. Saved to `mrr.json` (0600) and
 //!   preferred over `MRR_API_KEY` on restart (see `crate::mrr_sync`).
@@ -3058,8 +3058,8 @@ async fn set_mrr(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     Json(json!(st)).into_response()
 }
 
-/// `POST /api/mrr/name-workers`: put each followed rental's id in its
-/// worker name on this mine (see [`crate::mrr_sync::MrrSync::name_workers`]),
+/// `POST /api/mrr/name-workers`: give each followed rental sharing a
+/// worker on this mine a spell name of its own (see [`crate::mrr_sync::MrrSync::name_workers`]),
 /// so the hashrate chart can tell the rentals apart. Changes the rentals on
 /// MRR; the operator presses it.
 async fn name_mrr_workers(State(s): State<Arc<OperatorState>>) -> Response {
@@ -3080,7 +3080,11 @@ async fn name_mrr_workers(State(s): State<Arc<OperatorState>>) -> Response {
         }
         None => Default::default(),
     };
-    match s.mrr.name_workers(host.as_deref(), &users).await {
+    match s
+        .mrr
+        .name_workers(host.as_deref(), &users, crate::rig_names::pick)
+        .await
+    {
         Ok(named) => Json(json!({ "rentals": named, "mrr": s.mrr.status() })).into_response(),
         Err(e) => bad(e),
     }

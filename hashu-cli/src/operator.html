@@ -494,7 +494,7 @@ td.num, th.num { text-align: right; }
           <button class="act danger" id="btn-mrr-off" type="button" hidden>Disconnect</button>
         </div>
         <div class="row" id="mrr-name-row" hidden>
-          <button class="act" id="btn-mrr-name" type="button" title="Put each rental's id in its worker name on this mine, so the hashrate chart can tell rentals apart">Name workers by rental</button>
+          <button class="act" id="btn-mrr-name" type="button" title="Give rentals sharing a worker name their own name on this mine, so the hashrate chart can tell them apart">Name workers by rental</button>
           <span class="note" id="mrr-name-note"></span>
         </div>
       </form>
@@ -1403,7 +1403,7 @@ function render () {
     $('mrr-rows').innerHTML = mrr.length ? mrr.map((r) => rentalRow(r)).join('')
       : '<tr><td colspan="4" class="sub">No active rentals on the MRR account. Rent rigs pointed at this proxy and they appear here on the next sync.</td></tr>'
     $('mrr-note').innerHTML = cap.mrr_enabled
-      ? 'Active rentals come from the MRR API every minute. Paste a new key pair below to switch accounts. Rentals sharing one worker show on the hashrate chart as mrr, mrr #2…; <i>Name workers by rental</i> gives each its rental id (needs the key\'s rent permission), so the chart shows each by name.'
+      ? 'Active rentals come from the MRR API every minute. Paste a new key pair below to switch accounts. Rentals sharing one worker show on the hashrate chart as mrr, mrr #2…; <i>Name workers by rental</i> gives each its own spell name (needs the key\'s rent permission), so the chart shows each rental.'
       : 'Not connected. Paste an MRR API key and secret (MRR → Account → API Keys, read access to rentals) to count active rentals as capacity. They are checked with MRR, then saved on the mine (<span class="mono">mrr.json</span>), never shown again.'
     $('btn-mrr').textContent = acct.connected ? 'Save' : 'Connect'
     $('btn-mrr-off').hidden = !acct.connected
@@ -1806,14 +1806,14 @@ $('btn-mrr').addEventListener('click', () => {
   setMrr(key ? { key, secret, rental_ids: ids } : { rental_ids: ids }, $('btn-mrr'))
 })
 $('btn-mrr-name').addEventListener('click', async () => {
-  if (!confirm('On MRR, rename each running rental\'s worker on this mine to end in its rental id (hashu.mrr → hashu.mrr-<id>)? Password and other pools stay. MRR may reconnect the rigs.')) return
+  if (!confirm('On MRR, give each rental that shares a worker on this mine its own name (hashu.mrr → hashu.mrr-accio-lumos)? Password and other pools stay. MRR may reconnect those rigs.')) return
   const btn = $('btn-mrr-name')
   btn.disabled = true
   try {
     const r = await api('api/mrr/name-workers', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
     const n = (k) => r.rentals.filter((x) => x.result === k).length
     const failed = r.rentals.filter((x) => x.result === 'failed')
-    $('mrr-name-note').textContent = [`${n('named')} named`, n('already') ? `${n('already')} already` : '', n('no_pool_here') ? `${n('no_pool_here')} not on this mine` : '', failed.length ? `${failed.length} failed: ${failed[0].error}` : ''].filter(Boolean).join(' · ')
+    $('mrr-name-note').textContent = [`${n('named')} named`, n('already') ? `${n('already')} kept` : '', n('no_pool_here') ? `${n('no_pool_here')} not on this mine` : '', failed.length ? `${failed.length} failed: ${failed[0].error}` : ''].filter(Boolean).join(' · ')
     alertMsg('')
   } catch (e) { alertMsg(e.message) } finally { btn.disabled = false; poll() }
 })
