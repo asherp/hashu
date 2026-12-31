@@ -10,6 +10,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+
+## 2026.1231.4
+
 - #344 Operator dashboard gets the app's rigs, add worker, rig secret, default pool and sat mints
   - Overview: rig list with Add worker, rig secret, default pool
   - Prices: sats from other mints with melts and batch threshold
