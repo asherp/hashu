@@ -500,6 +500,28 @@ td.num, th.num { text-align: right; }
       </form>
     </section>
 
+    <section class="card" aria-labelledby="h-ar" id="ar-card">
+      <div class="card-head">
+        <h2 id="h-ar">Automatic renting</h2>
+        <span class="pill rail" id="ar-pill">off</span>
+      </div>
+      <p class="note">Dry run: shows what the mine would rent on MiningRigRentals. It never rents.</p>
+      <dl class="kv" id="ar-kv"></dl>
+      <div class="row">
+        <label>Base <input type="number" id="ar-base" step="1" min="0" max="100000"> TH/s</label>
+        <label>Per rental <input type="number" id="ar-rental" step="100" min="0"> sats</label>
+        <label>Per day <input type="number" id="ar-day" step="1000" min="0"> sats</label>
+        <button class="act" id="btn-ar-save" type="button">Save</button>
+        <button class="act primary" id="btn-ar-on" type="button">Start dry run</button>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Time</th><th>Rig</th><th>Cost</th></tr></thead>
+          <tbody id="ar-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="card" aria-labelledby="h-nh" id="nh-card">
       <div class="card-head">
         <h2 id="h-nh">NiceHash</h2>
@@ -2450,6 +2472,59 @@ async function pollSales () {
 }
 pollSales()
 setInterval(pollSales, 30000)
+
+// ---- automatic renting (dry run) ---------------------------------------
+const arState = { data: null, dirty: false }
+const AR_STOP = {
+  no_rig: () => 'No rig that size',
+  price_cap: (x) => `Price cap (cheapest ${x.cheapest_sats_per_th_day})`,
+  rental_cap: (x) => `Per-rental cap (cheapest ${x.cheapest_cost_sats.toLocaleString()} sats)`,
+  daily_cap: (x) => `Daily cap (needs ${x.cost_sats.toLocaleString()} sats)`,
+}
+function arFor (x) { return x.kind === 'lane' ? `Base lane ${x.lane + 1}` : 'Redemptions' }
+function renderAutorent () {
+  const d = arState.data
+  if (!d) return
+  const s = d.settings
+  $('ar-pill').textContent = s.on ? 'dry run on' : 'off'
+  $('btn-ar-on').textContent = s.on ? 'Stop dry run' : 'Start dry run'
+  if (!arState.dirty) {
+    $('ar-base').value = s.base_ths; $('ar-rental').value = s.max_sats_per_rental; $('ar-day').value = s.max_sats_per_day
+  }
+  const c = d.last_check
+  $('ar-kv').innerHTML = kv([
+    ['Base', `${fmtThs(s.base_ths)} TH/s in ${s.lanes} lanes of ${s.lane_hours} h · running ${fmtThs(d.running_ths)} TH/s`],
+    ['Spent, 24 h', `${d.spent_24h_sats.toLocaleString()} of ${s.max_sats_per_day.toLocaleString()} sats` +
+      (d.stopped_24h ? ` <span style="color:var(--bad)">· ${d.stopped_24h} stopped by a limit</span>` : '')],
+    ['Last check', !c ? '—' : `${HashuAmount.fmtHashes(c.backlog_tih)} waiting · needs ${fmtThs(c.need_ths)} TH/s, has ${fmtThs(c.have_ths)}` +
+      (d.next_check_ms ? ` <span class="sub">next ${fmtHM(d.next_check_ms)}</span>` : '')],
+    ...(d.error ? [['Error', `<span style="color:var(--bad)">${esc(d.error)}</span>`]] : []),
+  ])
+  $('ar-rows').innerHTML = (d.log || []).map((x) => {
+    const rent = x.outcome === 'would_rent'
+    const rig = rent
+      ? `${fmtThs(x.ths)} TH/s · ${x.hours} h<br><span class="sub mono">${esc(x.worker)}</span>`
+      : `${fmtThs(x.wanted_ths)} TH/s wanted`
+    const cost = rent
+      ? `${x.cost_sats.toLocaleString()} sats<br><span class="sub">${Math.round(x.msat_per_pih)} msat/PiH${x.above_sale_price ? ', above sale price' : ''}</span>`
+      : `<span style="color:var(--bad)">${esc((AR_STOP[x.reason] || (() => x.reason))(x))}</span>`
+    return `<tr><td style="white-space:nowrap">${fmtHM(x.at_ms)}<br><span class="sub">${arFor(x)}</span></td><td>${rig}</td><td>${cost}</td></tr>`
+  }).join('') || '<tr><td colspan="3" class="sub">Nothing yet.</td></tr>'
+}
+async function pollAutorent () {
+  try { arState.data = await api('api/autorent'); renderAutorent() } catch (e) { $('ar-card').hidden = true }
+}
+async function setAutorent (body, btn) {
+  btn.disabled = true
+  try { arState.data = await postJson('api/autorent', body); arState.dirty = false; renderAutorent(); alertMsg('') } catch (e) { alertMsg(e.message) } finally { btn.disabled = false }
+}
+for (const id of ['ar-base', 'ar-rental', 'ar-day']) $(id).addEventListener('input', () => { arState.dirty = true })
+$('btn-ar-save').addEventListener('click', () => setAutorent({
+  base_ths: Number($('ar-base').value), max_sats_per_rental: Number($('ar-rental').value), max_sats_per_day: Number($('ar-day').value),
+}, $('btn-ar-save')))
+$('btn-ar-on').addEventListener('click', () => setAutorent({ on: !(arState.data && arState.data.settings.on) }, $('btn-ar-on')))
+pollAutorent()
+setInterval(pollAutorent, 30000)
 
 // ---- rig records (how long rig sessions with IPs are kept) --------------
 const rigRec = { data: null }

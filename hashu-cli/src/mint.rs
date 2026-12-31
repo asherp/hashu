@@ -1757,6 +1757,32 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .map(|base| supplier_domain(&args).unwrap_or(base)),
             }),
     );
+    // Dry run of automatic MRR renting: off until the operator turns it on,
+    // and it never rents.
+    let autorent = Arc::new(crate::autorent::AutoRent::load(
+        Some(args.data_dir.join("autorent.json")),
+        hashu_mint::oracle::mrr::MrrClient::new(),
+    )?);
+    {
+        let (mint, ledger, router, sats) = (
+            mint.clone(),
+            ledger.clone(),
+            router.clone(),
+            sats_controlled.clone(),
+        );
+        tokio::spawn(crate::autorent::run(autorent.clone(), move || {
+            let (mint, ledger, router, sats) =
+                (mint.clone(), ledger.clone(), router.clone(), sats.clone());
+            async move {
+                let o = operator::obligations(&mint, &ledger).await?;
+                Ok(hashu_mint::autorent::Inputs {
+                    backlog_tih: o.open_remaining_tih,
+                    live_ths: router.operator_hashrate() / 1e12,
+                    sale_msat_per_pih: operator::msat_per_pih(&sats).map(|m| m as f64),
+                })
+            }
+        }));
+    }
     // The default pool account, and the operator's saved pool over the
     // environment's.
     {
@@ -2144,6 +2170,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             checkout: checkout.clone(),
             waitlist: waitlist.clone(),
             mrr: mrr_sync.clone(),
+            autorent: Some(autorent.clone()),
             nicehash: nicehash.clone(),
             auth: Arc::new(auth),
             planner: planner.clone(),

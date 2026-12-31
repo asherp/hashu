@@ -10,10 +10,16 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #326 Operator: name MRR rental workers by rental; chart bands show the rental
   - Stock tab button; needs the MRR key's rent permission
   - Legend shows measured of rented TH/s
+- #328 Rental dry run: what the mine would rent on MRR
+  - Stock tab card: base lanes, 3-hourly backlog check, caps in sats
+  - Never rents; off by default
 - #324 With more redemptions than rigs, they take turns
   - A lone rig moves after 1 min to the order furthest behind schedule
   - 5 min on pools that ignore our starting difficulty, or rigs that must reconnect to move
   - SV2 pools hear the rig's real hashrate (was half)
+
+## 2026.1230.4
+
 - #325 Operator hashrate chart: a band per connection, spans up to 30 days
   - Rentals sharing a worker show as mrr, mrr #2, mrr #3…
   - Spans 6 h / 24 h / 7 d / 30 d from the saved history

@@ -1388,6 +1388,8 @@ pub struct OperatorState {
     pub waitlist: Option<Arc<crate::waitlist::Waitlist>>,
     /// MRR rental sync, whose credentials the GUI can change.
     pub mrr: Arc<crate::mrr_sync::MrrSync>,
+    /// Dry run of automatic MRR renting (`/api/autorent`).
+    pub autorent: Option<Arc<crate::autorent::AutoRent>>,
     /// NiceHash API key, which the GUI can set, check and clear.
     pub nicehash: Arc<crate::nicehash_settings::NiceHashSettings>,
     /// Operator login and cross-site request checks.
@@ -1431,6 +1433,7 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/api/capacity", get(capacity).post(set_capacity))
         .route("/api/mrr", get(mrr_status).post(set_mrr))
         .route("/api/mrr/name-workers", post(name_mrr_workers))
+        .route("/api/autorent", get(autorent_status).post(set_autorent))
         .route("/api/nicehash", get(nicehash_status).post(set_nicehash))
         .route("/api/plan", get(plan_status).post(set_plan))
         .route("/api/supply", get(supply_status))
@@ -2954,6 +2957,31 @@ async fn set_capacity(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         "operator changed capacity"
     );
     Json(json!(snap)).into_response()
+}
+
+async fn autorent_status(State(s): State<Arc<OperatorState>>) -> Response {
+    match &s.autorent {
+        Some(a) => Json(a.status(now_ms())).into_response(),
+        None => (StatusCode::NOT_FOUND, "automatic renting is not set up").into_response(),
+    }
+}
+
+/// Fields of the dry run's settings to change, e.g. `{ "on": true }`.
+async fn set_autorent(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let Some(a) = &s.autorent else {
+        return (StatusCode::NOT_FOUND, "automatic renting is not set up").into_response();
+    };
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    match a.set(&v) {
+        Ok(st) => {
+            tracing::info!(settings = %st["settings"], "operator changed the rental dry run");
+            Json(st).into_response()
+        }
+        Err(e) => bad(e),
+    }
 }
 
 async fn mrr_status(State(s): State<Arc<OperatorState>>) -> Json<Value> {
