@@ -26,6 +26,23 @@ pub use glossia::cashu::MintKey;
 const LANGUAGE: &str = "english";
 const WORDLIST: &str = "bip39";
 
+/// Every Glossia language/wordlist a wallet may write a voucher in, tried
+/// in order when reading words back, so a voucher reads without being told
+/// its language. The mine writes English; the Hashu wallet lets its user
+/// pick from this list (keep the two lists the same). Each one was checked
+/// to write a voucher and read it back exactly, and no language's words
+/// read as a voucher in another.
+pub const LANGUAGES: &[(&str, &str)] = &[
+    (LANGUAGE, WORDLIST),
+    ("czech", "default"),
+    ("german", "default"),
+    ("korean", "default"),
+    ("korean", "bip39"),
+    ("latin", "default"),
+    ("latin", "hp"),
+    ("sindarin", "default"),
+];
+
 /// A voucher read back from words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FromWords {
@@ -48,15 +65,18 @@ pub fn to_words_with_mint_key(token: &str, mint_key: Option<&MintKey>) -> Option
     glossia::cashu::cashu_to_words_with_mint_key(token, mint_key, LANGUAGE, WORDLIST).ok()
 }
 
-/// A paragraph of English → `cashuB…`. Text around the paragraph (a
-/// greeting, a sign-off) is dropped by trying whole sentences off each
-/// end, since ordinary words like "about" or "you" are BIP39 words too.
+/// A paragraph in any of [`LANGUAGES`] → `cashuB…`. Text around the
+/// paragraph (a greeting, a sign-off) is dropped by trying whole sentences
+/// off each end, since ordinary words like "about" or "you" are BIP39
+/// words too.
 pub fn from_words(text: &str) -> Option<FromWords> {
     // Cheap rejection: the paragraph is dozens of sentences of words.
     if text.split_whitespace().count() < 20 {
         return None;
     }
-    let d = glossia::cashu::cashu_from_words(text, LANGUAGE, WORDLIST).ok()?;
+    let d = LANGUAGES
+        .iter()
+        .find_map(|(l, w)| glossia::cashu::cashu_from_words(text, l, w).ok())?;
     // Only hand back what a Cashu wallet will accept.
     cdk::nuts::Token::from_str(&d.token).ok()?;
     Some(FromWords {
@@ -270,6 +290,30 @@ mod tests {
         let words = to_words(&tok).unwrap();
         let msg = format!("Hey, this is about the hashrate I promised you:\n\n{words}\n\nThanks again, see you soon!");
         assert_eq!(from_words(&msg).unwrap().token, tok);
+    }
+
+    #[test]
+    fn every_language_reads_back_without_being_named() {
+        let tok = token(
+            "https://mint.hashu.io",
+            "tih",
+            Some("Hashu TiH"),
+            &[2, 8],
+            false,
+        );
+        for (l, w) in LANGUAGES {
+            let words = glossia::cashu::cashu_to_words(&tok, l, w)
+                .unwrap_or_else(|e| panic!("{l}/{w}: {e}"));
+            let back = from_words(&words).unwrap_or_else(|| panic!("{l}/{w} did not read back"));
+            assert_eq!(back.token, tok, "{l}/{w}");
+            // Read only in its own language, never as another one's.
+            for (l2, w2) in LANGUAGES.iter().filter(|p| *p != &(*l, *w)) {
+                assert!(
+                    glossia::cashu::cashu_from_words(&words, l2, w2).is_err(),
+                    "{l}/{w} also reads as {l2}/{w2}"
+                );
+            }
+        }
     }
 
     #[test]
