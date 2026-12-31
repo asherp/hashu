@@ -1786,9 +1786,9 @@ dependencies = [
 
 [[package]]
 name = "glossia"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d937159f057627f81aa5ec2a8c5aa3e713a97f6724236133ee6de5f6ed390988"
+checksum = "394c99f9eb580488f845174e8e41fed6ad427dce86b2553975d6784ff9f654a2"
 dependencies = [
  "anyhow",
  "bincode",
