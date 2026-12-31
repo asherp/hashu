@@ -188,7 +188,7 @@ pub struct Rental {
     pub msat_per_pih: f64,
     /// Costs more per hash than the mine sells for.
     pub above_sale_price: bool,
-    /// Rig part of the worker name, e.g. `mrr-kabel-sonne`.
+    /// Rig part of the worker name, e.g. `mrr-accio-lumos`.
     pub worker: String,
 }
 

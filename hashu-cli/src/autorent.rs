@@ -6,18 +6,17 @@
 //! key and makes no authenticated call. Settings and the virtual rentals are
 //! saved to `autorent.json` in the data dir.
 //!
-//! Each would-be rental gets a worker name of two random Glossia words
-//! (German, Czech or Latin, plain a–z, 3–8 letters), e.g. `mrr-kabel-sonne`.
+//! Each would-be rental gets a worker name of a random Glossia spell verb
+//! then noun, e.g. `mrr-accio-lumos` (`crate::rig_names`).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hashu_mint::autorent::{self, Entry, ListedRig, Outcome, Settings, State};
 use hashu_mint::capacity::now_ms;
 use hashu_mint::oracle::mrr::MrrClient;
-use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -28,51 +27,9 @@ const PAGES: usize = 3;
 /// Log entries the status shows.
 const SHOWN: usize = 60;
 
-/// Glossia lists whose words are plain a–z.
-const LANGUAGES: [&str; 3] = ["german", "czech", "latin"];
-
-fn words() -> &'static [String] {
-    static WORDS: OnceLock<Vec<String>> = OnceLock::new();
-    WORDS.get_or_init(|| {
-        let mut out: Vec<String> = LANGUAGES
-            .iter()
-            .filter_map(|l| glossia::load_payload_words(l).ok())
-            .flatten()
-            .filter(|w| plain_word(w))
-            .collect();
-        out.sort();
-        out.dedup();
-        out
-    })
-}
-
-/// 3–8 lowercase ASCII letters: safe in MRR and Stratum worker names.
-pub fn plain_word(w: &str) -> bool {
-    (3..=8).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase())
-}
-
-/// `mrr-<word>-<word>`, not in `taken`.
+/// A spell name not in `taken`, e.g. `mrr-accio-lumos` (`crate::rig_names`).
 pub fn worker_name(taken: &HashSet<String>) -> String {
-    let w = words();
-    let mut rng = rand::thread_rng();
-    for _ in 0..1_000 {
-        let (Some(a), Some(b)) = (w.choose(&mut rng), w.choose(&mut rng)) else {
-            break;
-        };
-        let name = format!("mrr-{a}-{b}");
-        if a != b && !taken.contains(&name) {
-            return name;
-        }
-    }
-    // No word list, or every pick taken: fall back to a number.
-    let mut i = taken.len();
-    loop {
-        let name = format!("mrr-{i}");
-        if !taken.contains(&name) {
-            return name;
-        }
-        i += 1;
-    }
+    crate::rig_names::pick("mrr", taken)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -281,28 +238,13 @@ mod tests {
     }
 
     #[test]
-    fn names_are_two_plain_words_and_unique() {
-        assert!(words().len() > 4_000, "{}", words().len());
-        assert!(words().iter().all(|w| plain_word(w)));
+    fn names_are_spells_and_unique() {
         let mut taken = HashSet::new();
         for _ in 0..200 {
             let n = worker_name(&taken);
-            let parts: Vec<&str> = n.split('-').collect();
-            assert_eq!(parts.len(), 3, "{n}");
-            assert_eq!(parts[0], "mrr");
-            assert!(plain_word(parts[1]) && plain_word(parts[2]), "{n}");
-            assert!(n.len() <= 21);
+            assert!(n.starts_with("mrr-"), "{n}");
             assert!(taken.insert(n));
         }
-    }
-
-    #[test]
-    fn plain_word_rule() {
-        assert!(plain_word("kabel"));
-        assert!(!plain_word("ab"));
-        assert!(!plain_word("abcdefghi"));
-        assert!(!plain_word("größe"));
-        assert!(!plain_word("Kabel"));
     }
 
     #[test]
