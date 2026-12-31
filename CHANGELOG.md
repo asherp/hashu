@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #347 Simulation: choose redemption rentals by replaying orders
+  - ETA replay takes rigs that arrive and leave
+  - Measurement on a real MRR listing; nothing rents
+
 ## 2026.1231.4
 
 - #344 Operator dashboard gets the app's rigs, add worker, rig secret, default pool and sat mints
