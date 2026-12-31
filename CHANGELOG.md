@@ -9,6 +9,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 - #335 Rental card lists running and finished MRR rentals
   - Includes rentals made by hand; the mine's own show their spell name
+- #334 Operator summary tiles scale hashes to TiH, PiH or EiH
+  - Available, Owed, Redemption remaining and Sold (per rail too)
 
 ## 2026.1231.1
 

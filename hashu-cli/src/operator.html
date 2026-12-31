@@ -244,10 +244,10 @@ td.num, th.num { text-align: right; }
 
   <section class="tiles" aria-label="Summary">
     <div class="tile"><label>Hashrate now</label><b id="t-rate">—</b><small id="t-rate-sub">through the proxy</small></div>
-    <div class="tile"><label>TiH available</label><b id="t-avail">—</b><small id="t-avail-sub">no rentals: sold out</small></div>
-    <div class="tile"><label>TiH owed</label><b id="t-owed">—</b><small>vouchers out + open redemptions</small></div>
+    <div class="tile"><label>Available</label><b id="t-avail">—</b><small id="t-avail-sub">no rentals: sold out</small></div>
+    <div class="tile"><label>Owed</label><b id="t-owed">—</b><small>vouchers out + open redemptions</small></div>
     <div class="tile"><label>Redemption remaining</label><b id="t-open">—</b><small id="t-open-sub">no open redemption</small></div>
-    <div class="tile"><label>TiH sold</label><b id="t-sold">—</b><small id="t-sold-sub">—</small></div>
+    <div class="tile"><label>Sold</label><b id="t-sold">—</b><small id="t-sold-sub">—</small></div>
     <div class="tile"><label>Heat produced</label><b id="t-heat">—</b><small id="t-heat-sub">estimate</small></div>
     <div class="tile"><label>Price</label><b id="t-price">—</b><small id="t-price-sub">msat per PiH</small></div>
   </section>
@@ -816,6 +816,8 @@ const fmtTih = (x, d) => {
   if (d === undefined) d = x === 0 ? 0 : Math.abs(x) < 10 ? 2 : Math.abs(x) < 100 ? 1 : 0
   return x.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d })
 }
+// Hash amounts in TiH, PiH or EiH by size (the summary tiles).
+const fmtH = (x) => Number.isFinite(x) ? HashuAmount.fmtHashes(x) : '—'
 const fmtDur = (s) => {
   if (!Number.isFinite(s) || s < 0) return '—'
   s = Math.round(s)
@@ -1300,13 +1302,13 @@ function render () {
   const rate = rateSeries().pts
   $('t-rate').textContent = fmtRate(rate.length ? rate[rate.length - 1][1] : px.hashrate_hs)
   $('t-rate-sub').textContent = `${state.avg < 60 ? '30 s slots' : `${state.avg / 60}-min average`} · ${px.metrics.shares_accepted} shares`
-  $('t-owed').textContent = fmtTih(o.total_tih_owed)
-  $('t-open').textContent = fmtTih(o.open_redemption_remaining_tih)
+  $('t-owed').textContent = fmtH(o.total_tih_owed)
+  $('t-open').textContent = fmtH(o.open_redemption_remaining_tih)
   $('tab-red-count').hidden = !o.open_redemptions
   $('tab-red-count').textContent = o.open_redemptions || ''
-  $('t-open-sub').textContent = o.open_redemptions ? `TiH across ${o.open_redemptions} open redemption${o.open_redemptions > 1 ? 's' : ''}` : 'no open redemption'
-  $('t-sold').textContent = fmtTih(o.tih_sold, 0)
-  $('t-sold-sub').textContent = Object.entries(o.sold_by_rail).map(([k, v]) => `${k} ${v}`).join(' · ') || 'none yet'
+  $('t-open-sub').textContent = o.open_redemptions ? `across ${o.open_redemptions} open redemption${o.open_redemptions > 1 ? 's' : ''}` : 'no open redemption'
+  $('t-sold').textContent = fmtH(o.tih_sold)
+  $('t-sold-sub').textContent = Object.entries(o.sold_by_rail).map(([k, v]) => `${k} ${fmtH(v)}`).join(' · ') || 'none yet'
   const p = mint.price
   const perThh = p.msat_per_pih != null ? p.msat_per_pih * TIH_PER_THH / TIH_PER_PIH / 1000 : null
   $('t-price').textContent = p.msat_per_pih != null ? `${p.msat_per_pih.toLocaleString()}` : '—'
@@ -1363,9 +1365,9 @@ function render () {
   const cap = op.capacity
   const lv = cap && cap.live
   if (cap) {
-    $('t-avail').textContent = cap.available_tih != null ? fmtTih(cap.available_tih, 0) : '∞'
+    $('t-avail').textContent = cap.available_tih != null ? fmtH(cap.available_tih) : '∞'
     $('t-avail-sub').textContent = !cap.limit ? 'sales not capped'
-      : cap.below_min ? `${fmtTih(cap.headroom_tih, 0)} TiH headroom, below the 1,024 TiH minimum`
+      : cap.below_min ? `${fmtH(cap.headroom_tih)} headroom, below the 1 PiH minimum`
       : [cap.rented_ths > 0 ? `${fmtTih(cap.rented_ths, 1)} TH/s rented${cap.ends_ms ? ` · ends in ${fmtDur((cap.ends_ms - op.now_ms) / 1000)}` : ''}` : '',
           lv && lv.on ? `${fmtTih(lv.tih, 0)} TiH live stock` : ''].filter(Boolean).join(' · ') || 'no rentals or live hashrate: sold out'
     // With a live stock, sales are already taken out of it: total = allocated + available.
