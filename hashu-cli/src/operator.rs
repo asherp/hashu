@@ -1388,7 +1388,7 @@ pub struct OperatorState {
     pub waitlist: Option<Arc<crate::waitlist::Waitlist>>,
     /// MRR rental sync, whose credentials the GUI can change.
     pub mrr: Arc<crate::mrr_sync::MrrSync>,
-    /// Dry run of automatic MRR renting (`/api/autorent`).
+    /// Automatic MRR renting (`/api/autorent`).
     pub autorent: Option<Arc<crate::autorent::AutoRent>>,
     /// NiceHash API key, which the GUI can set, check and clear.
     pub nicehash: Arc<crate::nicehash_settings::NiceHashSettings>,
@@ -2966,7 +2966,8 @@ async fn autorent_status(State(s): State<Arc<OperatorState>>) -> Response {
     }
 }
 
-/// Fields of the dry run's settings to change, e.g. `{ "on": true }`.
+/// `{ "rent": "<proposal>" }` rents that proposal now (the operator's OK);
+/// anything else is settings to change, e.g. `{ "auto": true }`.
 async fn set_autorent(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     let Some(a) = &s.autorent else {
         return (StatusCode::NOT_FOUND, "automatic renting is not set up").into_response();
@@ -2975,9 +2976,18 @@ async fn set_autorent(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         Ok(v) => v,
         Err(e) => return bad(format!("invalid JSON: {e}")),
     };
+    if let Some(w) = v.get("rent") {
+        let Some(w) = w.as_str() else {
+            return bad("rent must be a proposal's name".into());
+        };
+        return match a.rent(w).await {
+            Ok(st) => Json(st).into_response(),
+            Err(e) => (StatusCode::CONFLICT, e).into_response(),
+        };
+    }
     match a.set(&v) {
         Ok(st) => {
-            tracing::info!(settings = %st["settings"], "operator changed the rental dry run");
+            tracing::info!(settings = %st["settings"], "operator changed automatic renting");
             Json(st).into_response()
         }
         Err(e) => bad(e),

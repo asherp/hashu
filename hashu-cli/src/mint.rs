@@ -1757,11 +1757,16 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .map(|base| supplier_domain(&args).unwrap_or(base)),
             }),
     );
-    // Dry run of automatic MRR renting: off until the operator turns it on,
-    // and it never rents.
+    // Automatic MRR renting: proposes rentals once an MRR key is connected;
+    // each waits for the operator's OK unless Auto purchase is on.
     let autorent = Arc::new(crate::autorent::AutoRent::load(
         Some(args.data_dir.join("autorent.json")),
         hashu_mint::oracle::mrr::MrrClient::new(),
+        {
+            let ms = mrr_sync.clone();
+            Arc::new(move || ms.current().map(|c| ms.account(&c)))
+        },
+        args.stratum_url.clone(),
     )?);
     {
         let (mint, ledger, router, sats) = (

@@ -10,10 +10,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #326 Operator: rentals sharing a worker get spell names; chart bands show the rental
   - Stock tab button; needs the MRR key's rent permission
   - Names carry no rental id, so the default pool can't see it
-  - Legend shows measured of rented TH/s
-- #328 Rental dry run: what the mine would rent on MRR
-  - Stock tab card: base lanes, 3-hourly backlog check, caps in sats
-  - Never rents; off by default
+- #328 The mine proposes MRR rentals; you tap Rent to confirm
+  - Stock tab card: base hashrate and rigs, 3-hourly backlog check, caps in sats
+  - Auto purchase switch (off by default) rents within the caps without asking
 - #324 With more redemptions than rigs, they take turns
   - A lone rig moves after 1 min to the order furthest behind schedule
   - 5 min on pools that ignore our starting difficulty, or rigs that must reconnect to move
