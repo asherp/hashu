@@ -399,7 +399,7 @@ pub const MRR_RENTER_FEE_BPS: f64 = 300.0;
 
 #[path = "mrr_rent.rs"]
 mod rent;
-pub use rent::{NewRental, Rented};
+pub use rent::{NewRental, RentalRecord, Rented};
 
 /// Sats per TH (of work) a rental cost, fee included: from the rate in
 /// `price_converted` (BTC per hash unit per day), else from `price.paid`

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use hashu_mint::autorent::{self, Entry, ListedRig, Outcome, Rental, Settings, State};
 use hashu_mint::capacity::now_ms;
-use hashu_mint::oracle::mrr::{MrrAccount, MrrClient, NewRental};
+use hashu_mint::oracle::mrr::{MrrAccount, MrrClient, NewRental, RentalRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -27,6 +27,8 @@ const PAGES: usize = 3;
 const SHOWN: usize = 60;
 /// Auto purchase waits this long after MRR refuses a rental.
 pub const PAUSE_MS: u64 = 30 * 60_000;
+/// Finished rentals read from MRR per pass.
+const HISTORY: u32 = 25;
 /// Slack on the price cap sent to MRR, for rounding between units.
 const PRICE_SLACK: f64 = 1.01;
 
@@ -107,6 +109,8 @@ struct Inner {
     busy: HashSet<String>,
     /// Auto purchase waits until then after a refusal.
     paused_until: Option<u64>,
+    /// The account's rentals on MRR, running and finished, as last read.
+    rentals: Vec<RentalRecord>,
 }
 
 pub struct AutoRent {
@@ -333,7 +337,63 @@ impl AutoRent {
             "error": g.error,
             "paused_until_ms": g.paused_until.filter(|t| *t > now),
             "log": log,
+            "rentals": self.rentals_json(&g, now),
         })
+    }
+
+    /// The account's rentals, running first, then finished, newest first;
+    /// the mine's own carry their worker name and purpose.
+    fn rentals_json(&self, g: &Inner, now: u64) -> Vec<Value> {
+        let fee = 1.0 + g.saved.settings.fee_bps as f64 / 10_000.0;
+        let mut list: Vec<&RentalRecord> = g.rentals.iter().collect();
+        list.sort_by_key(|r| (!r.ended && r.end_ms.is_none_or(|e| e > now), r.start_ms));
+        list.reverse();
+        list.into_iter()
+            .map(|r| {
+                let ours = g
+                    .saved
+                    .state
+                    .rentals
+                    .iter()
+                    .chain(g.saved.state.log.iter().filter_map(|e| match &e.outcome {
+                        Outcome::Rented(x) => Some(x),
+                        _ => None,
+                    }))
+                    .find(|x| x.mrr_id.as_deref() == Some(r.id.as_str()));
+                let mut v = json!(r);
+                v["ended"] = json!(r.ended || r.end_ms.is_some_and(|e| e <= now));
+                v["cost_sats"] = json!(r
+                    .paid_btc
+                    .map(|p| ((p * 1e8 * fee * 1e6).round() / 1e6).ceil() as u64));
+                if let Some(x) = ours {
+                    v["worker"] = json!(x.worker);
+                    v["purpose"] = json!(x.purpose);
+                }
+                v
+            })
+            .collect()
+    }
+
+    /// Read the account's running and recent finished rentals from MRR.
+    async fn read_rentals(&self, acct: &MrrAccount) {
+        let read = async {
+            let mut all = acct.rentals(false, 100).await?;
+            let seen: HashSet<String> = all.iter().map(|r| r.id.clone()).collect();
+            all.extend(
+                acct.rentals(true, HISTORY)
+                    .await?
+                    .into_iter()
+                    .filter(|r| !seen.contains(&r.id)),
+            );
+            Ok::<_, hashu_mint::oracle::mrr::MrrError>(all)
+        };
+        match read.await {
+            Ok(all) => self.inner.lock().unwrap().rentals = all,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the MRR rentals");
+                self.failed(format!("MRR rentals: {e}"));
+            }
+        }
     }
 
     /// Read the listing, plan, then with Auto purchase on rent what was
@@ -366,6 +426,7 @@ impl AutoRent {
                 return;
             }
         }
+        self.read_rentals(&acct).await;
         for (pool, profile) in old {
             acct.forget(pool.as_deref(), profile.as_deref()).await;
         }
@@ -599,7 +660,23 @@ mod tests {
             .route("/account/pool/{id}", delete(move || async move { ok(json!({})) }))
             .route(
                 "/rental",
-                put(move |Json(b): Json<Value>| async move {
+                axum::routing::get(
+                    move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                        let r = |id: &str, start: &str, end: &str| json!({
+                            "id": id, "hashrate": { "advertised": { "hash": 32, "type": "th" } },
+                            "price": { "paid": "0.00000500", "currency": "BTC" }, "length": "6",
+                            "start": start, "end": end, "rig": { "id": "1", "name": "S19" } });
+                        if q.get("history").map(String::as_str) == Some("true") {
+                            ok(json!({ "rentals": [
+                                r("400", "2026-12-29 01:00:00 UTC", "2026-12-29 07:00:00 UTC"),
+                                r("555", "2099-01-01 00:00:00 UTC", "2099-01-01 06:00:00 UTC"),
+                            ] }))
+                        } else {
+                            ok(json!({ "rentals": [r("555", "2099-01-01 00:00:00 UTC", "2099-01-01 06:00:00 UTC")] }))
+                        }
+                    },
+                )
+                .put(move |Json(b): Json<Value>| async move {
                     if b["rig"] == ok_rig {
                         ok(json!({ "id": "555", "price": { "paid": "0.00000500", "currency": "BTC" } }))
                     } else {
@@ -641,6 +718,36 @@ mod tests {
         assert_eq!(body["pass"], "pw");
         // Gone: no second rent.
         assert!(a.rent(&w).await.is_err());
+        // Running and finished rentals from MRR; the mine's own is named.
+        let acct = (a.account)().unwrap();
+        a.read_rentals(&acct).await;
+        let s = a.status(now_ms());
+        let r = s["rentals"].as_array().unwrap();
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(
+            (r[0]["id"].as_str(), r[0]["ended"].as_bool()),
+            (Some("555"), Some(false))
+        );
+        assert_eq!(r[0]["worker"], w);
+        assert_eq!(r[0]["purpose"]["kind"], "lane");
+        assert_eq!(
+            (r[1]["id"].as_str(), r[1]["ended"].as_bool()),
+            (Some("400"), Some(true))
+        );
+        assert_eq!(r[1]["cost_sats"], 515);
+        assert!(r[1].get("worker").is_none());
+        // A failed read shows.
+        let dead = MrrAccount::with_base(
+            "http://127.0.0.1:9".into(),
+            "sha256ab".into(),
+            "K".into(),
+            "S".into(),
+        );
+        a.read_rentals(&dead).await;
+        assert!(a.status(0)["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("MRR rentals"));
     }
 
     #[tokio::test]
