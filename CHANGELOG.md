@@ -10,6 +10,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #335 Rental card lists running and finished MRR rentals
   - Includes rentals made by hand; the mine's own show their spell name
 
+## 2026.1231.1
+
 - #329 ETAs replay the mine's rig-sharing rules
   - Each running redemption gets its finish time from the mine
   - Mine publishes an amount → ETA table for new ones
