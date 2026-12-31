@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #339 Hashpool redemptions mined to the mine's key, ehash passed on
+  - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
+  - Shortfalls mined again; key's speed ramped
 - #337 Operator dashboard: Rentals tab
   - MiningRigRentals (key, automatic renting) and NiceHash sections, moved off Stock
 - #336 With more redemptions than rigs, new ones wait in line
