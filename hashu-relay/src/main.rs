@@ -83,9 +83,12 @@ async fn main() -> Result<()> {
         tokio::spawn(tls::watch(certs.clone(), TLS_RELOAD_EVERY));
         cfg.tls = Some(tls::Tls::new(certs));
     }
+    // Catch SIGTERM before listening: a stop sent the moment the port
+    // opens must still shut down cleanly.
+    let shutdown = shutdown_signal();
     tokio::select! {
         r = hashu_relay::run(args.listen, cfg) => r,
-        _ = shutdown_signal() => {
+        _ = shutdown => {
             tracing::info!("shutting down");
             Ok(())
         }
@@ -93,18 +96,23 @@ async fn main() -> Result<()> {
 }
 
 /// Ctrl-C, or SIGTERM (`docker stop`; as PID 1 an unhandled SIGTERM is
-/// ignored and Docker kills the relay after its grace period).
-async fn shutdown_signal() {
+/// ignored and Docker kills the relay after its grace period). The
+/// SIGTERM handler is installed when this is called, not when awaited.
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
-    {
+    let term = {
         use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut term) = signal(SignalKind::terminate()) {
+        signal(SignalKind::terminate()).ok()
+    };
+    async move {
+        #[cfg(unix)]
+        if let Some(mut term) = term {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term.recv() => {}
             }
             return;
         }
+        let _ = tokio::signal::ctrl_c().await;
     }
-    let _ = tokio::signal::ctrl_c().await;
 }

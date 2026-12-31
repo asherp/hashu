@@ -1018,10 +1018,53 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
         // those open, so its ETA is about
         // max(start_in_s + min_run_s, (queue + amount) / hashrate).
         "min_run_s": hashu_proxy::router::TARGET_RUN.as_secs(),
+        // [[tih, seconds], ...]: when a redemption of that many TiH opened
+        // now should be filled, alongside the open ones and if no other
+        // comes in, under the router's rules (whole rigs, turns, shares
+        // by size). Amounts double from the smallest redemption; it stops where there is no estimate. Read an amount's ETA off it by interpolating. Empty
+        // without a router or rigs.
+        "finish_curve": s.router.get().map(|r| finish_curve(r, s.min_redeem_tih, CURVE_MAX_TIH)).unwrap_or_default(),
         // Unix ms since every rig has been offline past DOWN_AFTER: the
         // mine refuses new redemptions until one reconnects. Null while up.
         "rigs_down_since_ms": s.rigs.as_ref().and_then(|r| r.down_since(None)),
     })
+}
+
+/// Where [`finish_curve`] stops at the latest: 2^40 TiH (a wallet may
+/// hold more than one purchase's worth; points past ~90 days' work drop
+/// out anyway).
+const CURVE_MAX_TIH: u64 = 1 << 40;
+
+/// `[tih, seconds]` points for [`delivery_json`]'s `finish_curve`: from
+/// `min_tih` (at least 1) doubling up to `max_tih`, which ends it, as far
+/// as there are estimates. Log-spaced like the wallet's amount slider.
+fn finish_curve(router: &hashu_proxy::router::Router, min_tih: u64, max_tih: u64) -> Vec<[f64; 2]> {
+    curve_points(min_tih, max_tih, |h| router.new_order_finishes(None, h))
+}
+
+/// [`finish_curve`] with `finishes` (seconds per amount in hashes).
+fn curve_points(
+    min_tih: u64,
+    max_tih: u64,
+    finishes: impl FnOnce(&[f64]) -> Vec<Option<f64>>,
+) -> Vec<[f64; 2]> {
+    let min_tih = min_tih.max(1);
+    let mut amounts = Vec::new();
+    let mut a = min_tih;
+    while a < max_tih {
+        amounts.push(a);
+        a = a.saturating_mul(2);
+    }
+    amounts.push(max_tih.max(min_tih));
+    let hashes: Vec<f64> = amounts
+        .iter()
+        .map(|a| *a as f64 * HASHES_PER_TIH as f64)
+        .collect();
+    amounts
+        .iter()
+        .zip(finishes(&hashes))
+        .map_while(|(a, f)| Some([*a as f64, f?]))
+        .collect()
 }
 
 async fn buy(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
@@ -2525,6 +2568,11 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
             "waiting_for_rig": start.as_ref().is_some_and(|o| o.rigs == 0),
             "start_in_s": start.as_ref().and_then(|o| (o.rigs == 0).then_some(o.start_s).flatten()),
             "rigs_hashrate_hs": rigs_hashrate_hs,
+            // Seconds until it should be filled, sharing the rigs with the
+            // other open orders as the router does (a new order slows it,
+            // a finished one speeds it up); null while paused, finished,
+            // or without an estimate.
+            "finish_in_s": start.as_ref().and_then(|o| o.finish_s),
             // Why a stop now would be refused; null when it would go
             // through (or the redemption has ended).
             "stop_refusal": (!r.is_finished()).then(|| stop_refusal(&r, s.stop_waived(&r))).flatten(),
@@ -3296,6 +3344,37 @@ mod tests {
             assert_eq!(v["delivery"]["window_s"], 300);
             assert!(v["delivery"]["rigs_down_since_ms"].is_null(), "{v}");
             assert_eq!(v["delivery"]["min_run_s"], 300);
+            // No router: no finish table.
+            assert_eq!(v["delivery"]["finish_curve"], json!([]));
+            let r = Arc::new(hashu_proxy::router::Router::new(
+                "pool:3333",
+                s.ledger.clone(),
+            ));
+            // No rigs: none either.
+            assert!(finish_curve(&r, 1024, 1 << 40).is_empty());
+        }
+
+        #[test]
+        fn the_finish_table_doubles_from_the_floor_and_stops_without_an_estimate() {
+            let pts = curve_points(1024, 5000, |h| {
+                h.iter().map(|x| Some(x / HASHES_PER_TIH as f64)).collect()
+            });
+            assert_eq!(
+                pts,
+                vec![
+                    [1024.0, 1024.0],
+                    [2048.0, 2048.0],
+                    [4096.0, 4096.0],
+                    [5000.0, 5000.0]
+                ]
+            );
+            let pts = curve_points(0, 4, |h| {
+                vec![Some(1.0), None, Some(3.0)]
+                    .into_iter()
+                    .take(h.len())
+                    .collect()
+            });
+            assert_eq!(pts, vec![[1.0, 1.0]]);
         }
 
         #[tokio::test]

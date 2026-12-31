@@ -447,16 +447,27 @@ function fmtMinutes (secs) {
   const d = Math.floor(h / 24), rh = h % 24
   return rh ? `${d} d ${rh} h` : `${d} d`
 }
+// Seconds for n TiH off the mine's [[tih, seconds], ...] table, linear
+// between its points; null past its end or without one.
+function curveEta (curve, n) {
+  if (!Array.isArray(curve) || !curve.length) return null
+  if (n <= curve[0][0]) return curve[0][1]
+  for (let i = 1; i < curve.length; i++) {
+    const [a0, s0] = curve[i - 1], [a1, s1] = curve[i]
+    if (n <= a1) return s0 + (s1 - s0) * (n - a0) / (a1 - a0)
+  }
+  return null
+}
 function etaText (n) {
   const d = st.info && st.info.delivery
   if (!d) return ''
   const hs = d.hashrate_hs || 0
   if (!(hs > 0)) return 'No hashrate on the mine right now; delivery starts when its miners are back.'
-  // Rigs are shared by redemption size and a new one finishes last of
-  // those open, but none in under min_run_s after it starts.
+  // The mine's replay of its rules (finish_curve); older mines: rigs
+  // shared by size, a new one finishing last, none under min_run_s.
   const rate = hs
-  const total = Math.max((d.start_in_s || 0) + (d.min_run_s || 0), (d.queue_tih + n) * HASHES_PER_TIH / hs)
-  const ahead = d.queue_tih > 0.0005 ? `, after ${d.open_redemptions} earlier redemption${d.open_redemptions === 1 ? '' : 's'}` : ''
+  const total = curveEta(d.finish_curve, n) ?? Math.max((d.start_in_s || 0) + (d.min_run_s || 0), (d.queue_tih + n) * HASHES_PER_TIH / hs)
+  const ahead = d.queue_tih > 0.0005 ? `, sharing rigs with ${d.open_redemptions} open redemption${d.open_redemptions === 1 ? '' : 's'}` : ''
   const done = new Date(Date.now() + Math.round(total / 60) * 60000)
   const clock = done.toLocaleTimeString([], total > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
   let t = `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${fmtRate(rate)}${ahead}.`
@@ -1027,10 +1038,13 @@ async function pollRedemption () {
       const last = t.points[t.points.length - 1]
       const rate = end > base[0] ? (last[1] - base[1]) * 1000 / (end - base[0]) : 0
       const remaining = (r.amount_tih - r.filled_tih) * HASHES_PER_TIH
-      $('p-rate').textContent = r.state === 'settled' ? `stopped after ${fmtDur(((t.completed_ms || end) - t.opened_ms) / 1000)}` : r.state === 'completed' ? `done in ${fmtDur((t.completed_ms - t.opened_ms) / 1000)}` : `${fmtRate(rate)}${rate > 0 ? ` · about ${fmtDur(remaining / rate)} left` : ''}`
+      // The mine's finish estimate (sharing rigs with the other open
+      // redemptions); older mines: what is left at the recent rate.
+      const left = r.finish_in_s != null ? r.finish_in_s : rate > 0 ? remaining / rate : null
+      $('p-rate').textContent = r.state === 'settled' ? `stopped after ${fmtDur(((t.completed_ms || end) - t.opened_ms) / 1000)}` : r.state === 'completed' ? `done in ${fmtDur((t.completed_ms - t.opened_ms) / 1000)}` : `${fmtRate(rate)}${left != null && remaining > 0 ? ` · about ${fmtDur(left)} left` : ''}`
       let pj = null
-      if (r.state !== 'completed' && r.state !== 'settled' && rate > 0 && remaining > 0) {
-        const secs = remaining / rate, eta = end + secs * 1000
+      if (r.state !== 'completed' && r.state !== 'settled' && left != null && remaining > 0) {
+        const secs = left, eta = end + secs * 1000
         const clock = new Date(eta).toLocaleTimeString([], secs > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
         pj = { t: eta, v: r.amount_tih, label: `ETA ${clock} · ~${fmtDur(secs)} left` }
       }

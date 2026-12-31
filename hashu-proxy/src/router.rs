@@ -1862,8 +1862,78 @@ impl Router {
                 routable: redemption_route(r, &inner, now).is_some(),
             })
             .collect();
+        let (sim_orders, sim_rigs, turns) = sim_input(&active, &inner, &serves, now);
         drop(inner);
-        estimate_starts(&orders, &rigs)
+        let mut q = estimate_starts(&orders, &rigs);
+        let ids: Vec<RedemptionId> = active.iter().map(|r| r.id).collect();
+        let done = crate::eta::finish_times(sim_orders, sim_rigs, turns);
+        for (id, f) in ids.iter().zip(done) {
+            if let Some(o) = q.orders.get_mut(id) {
+                o.finish_s = f;
+            }
+        }
+        q
+    }
+
+    /// Seconds until each open (unpaused) order of every mint should be
+    /// filled; orders with no estimate are left out. See [`crate::eta`].
+    pub fn finish_times(&self) -> HashMap<RedemptionId, f64> {
+        let mut mints: Vec<Option<String>> = self
+            .routable_active()
+            .into_iter()
+            .map(|r| r.supplier)
+            .collect();
+        mints.sort();
+        mints.dedup();
+        let now = Instant::now();
+        mints
+            .iter()
+            .flat_map(|m| self.rig_queue_at(m.as_deref(), now).orders)
+            .filter_map(|(id, o)| Some((id, o.finish_s?)))
+            .collect()
+    }
+
+    /// Seconds until a redemption of each of `amounts` (hashes), opened
+    /// now on a mint (`None` = the operator's), should be filled,
+    /// alongside the open ones; `None` where there is no estimate. See
+    /// [`crate::eta`].
+    pub fn new_order_finishes(&self, mint: Option<&str>, amounts: &[f64]) -> Vec<Option<f64>> {
+        self.new_order_finishes_at(mint, amounts, Instant::now())
+    }
+
+    fn new_order_finishes_at(
+        &self,
+        mint: Option<&str>,
+        amounts: &[f64],
+        now: Instant,
+    ) -> Vec<Option<f64>> {
+        let want = Some(mint.map(str::to_string));
+        let serves = |b: &Binding| b.serves.mint() == want;
+        let active: Vec<Redemption> = self
+            .routable_active()
+            .into_iter()
+            .filter(|r| r.supplier.as_deref() == mint)
+            .collect();
+        let inner = self.lock();
+        let (orders, rigs, turns) = sim_input(&active, &inner, &serves, now);
+        drop(inner);
+        amounts
+            .iter()
+            .map(|a| {
+                let mut o = orders.clone();
+                o.push(crate::eta::SimOrder {
+                    size: *a,
+                    remaining: *a,
+                    rate_cap: None,
+                    deficit: 0.0,
+                    waited: 0.0,
+                    routable: true,
+                });
+                crate::eta::finish_times(o, rigs.clone(), turns.clone())
+                    .pop()
+                    .flatten()
+            })
+            .collect()
     }
 
     /// A connection that just switched to `route` asked the pool for
@@ -2602,6 +2672,10 @@ pub struct OrderStart {
     /// there is no estimate (no rigs, none rated, or every pool of it is
     /// down).
     pub start_s: Option<f64>,
+    /// Seconds until it should be filled under the router's rules, with
+    /// the other open orders (see [`crate::eta`]); `None` without an
+    /// estimate.
+    pub finish_s: Option<f64>,
 }
 
 /// An open order as [`estimate_starts`] sees it, oldest first.
@@ -2627,6 +2701,69 @@ struct Rig {
     turn: Duration,
 }
 
+/// One mint's open orders (`active`, oldest first) and rigs as
+/// [`crate::eta::finish_times`] takes them, with when its lone rigs were
+/// last handed on (seconds from now, negative). A rig with no rate yet
+/// counts at the others' average.
+fn sim_input(
+    active: &[Redemption],
+    inner: &Inner,
+    serves: &dyn Fn(&Binding) -> bool,
+    now: Instant,
+) -> (Vec<crate::eta::SimOrder>, Vec<crate::eta::SimRig>, Vec<f64>) {
+    let orders = active
+        .iter()
+        .map(|r| crate::eta::SimOrder {
+            size: r.target_hashes as f64,
+            remaining: r.target_hashes.saturating_sub(r.accumulated_hashes) as f64,
+            rate_cap: inner.rate_caps.get(&r.id).copied(),
+            deficit: inner.deficit.get(&r.id).copied().unwrap_or(0.0),
+            waited: inner
+                .unserved_since
+                .get(&r.id)
+                .map(|t| now.saturating_duration_since(*t).as_secs_f64())
+                .unwrap_or_default(),
+            routable: redemption_route(r, inner, now).is_some(),
+        })
+        .collect();
+    let mine: Vec<(&ConnectionId, &Binding)> =
+        inner.conns.iter().filter(|(_, b)| serves(b)).collect();
+    let rated: Vec<f64> = mine
+        .iter()
+        .filter_map(|(_, b)| b.rate.rate(now))
+        .filter(|h| *h > 0.0)
+        .collect();
+    let avg = if rated.is_empty() {
+        0.0
+    } else {
+        rated.iter().sum::<f64>() / rated.len() as f64
+    };
+    let rigs = mine
+        .iter()
+        .map(|(c, b)| crate::eta::SimRig {
+            on: b
+                .effective()
+                .redemption_id()
+                .and_then(|id| active.iter().position(|r| r.id == id)),
+            rate: b.rate.rate(now).filter(|h| *h > 0.0).unwrap_or(avg),
+            stint: inner.on_since.get(*c).map_or(0.0, |(_, t)| {
+                now.saturating_duration_since(*t).as_secs_f64()
+            }),
+            turn: inner.turn_of(**c).as_secs_f64(),
+        })
+        .collect();
+    let mint = active.first().map(|r| r.supplier.clone());
+    let turns = mint
+        .and_then(|m| inner.last_turn.get(&m))
+        .map(|v| {
+            v.iter()
+                .map(|t| -now.saturating_duration_since(*t).as_secs_f64())
+                .collect()
+        })
+        .unwrap_or_default();
+    (orders, rigs, turns)
+}
+
 /// Hand rigs to waiting orders in line.
 fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
     let mut out = RigQueue {
@@ -2647,6 +2784,7 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
                 OrderStart {
                     rigs: n,
                     start_s: (n > 0).then_some(0.0),
+                    finish_s: None,
                 },
             );
         }
@@ -2671,6 +2809,7 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
             OrderStart {
                 rigs: on.len(),
                 start_s: (!on.is_empty()).then_some(0.0),
+                finish_s: None,
             },
         );
         if !on.is_empty() {
@@ -4174,6 +4313,32 @@ mod tests {
         assert_eq!(q.orders[&rid(1)].rigs, 2);
         assert_eq!(q.orders[&rid(2)].rigs, 0);
         assert_eq!(q.orders[&rid(2)].start_s, Some(STARVE_AFTER.as_secs_f64()));
+    }
+
+    #[test]
+    fn finish_estimates_follow_the_sharing_rules() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        assert_eq!(router.new_order_finishes_at(None, &[1e15], t0), vec![None]);
+        open_thh(&ledger, 1, 10);
+        let a = router.assign(ConnectionId::next());
+        let b = router.assign(ConnectionId::next());
+        warm(&router, a.conn, 10.0, t0);
+        warm(&router, b.conn, 10.0, t0);
+        router.reconcile_at(t0);
+        let q = router.rig_queue_at(None, t0);
+        // 10 THh on 20 TH/s: half an hour.
+        let alone = q.orders[&rid(1)].finish_s.unwrap();
+        assert!((alone - 1800.0).abs() < 60.0, "{alone}");
+        // A new 5 THh order would take a rig after the starve wait and
+        // run on it: about 30 min; the first then ends later.
+        let new = router.new_order_finishes_at(None, &[5.0 * 3600.0 * TH], t0)[0].unwrap();
+        assert!((new - 1810.0).abs() < 60.0, "{new}");
+        open_thh(&ledger, 2, 5);
+        router.reconcile_at(t0);
+        let f = router.finish_times();
+        assert!(f[&rid(1)] > alone + 300.0, "{:?}", f);
     }
 
     #[test]
