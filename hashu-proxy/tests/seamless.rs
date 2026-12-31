@@ -1162,3 +1162,67 @@ async fn an_extranonce_change_that_cant_be_remapped_follows_the_miners_support()
         }
     }
 }
+
+/// Two sessions on one pool (Hashpool gives every session the same job
+/// ids): after the switch the miner sees the new session's job under an id
+/// it doesn't hold yet, so a rig that ignores a repeated id still takes the
+/// new work; its submits reach the pool under the pool's own id, and a late
+/// share on the old id still goes to the old session.
+#[tokio::test]
+async fn a_switch_to_a_pool_with_the_same_job_ids_gives_the_miner_new_ids() {
+    let mut rcfg = redeemer_cfg();
+    rcfg.job = "dj1";
+    let mut s = setup(rcfg).await;
+    let mut m = Miner::connect(&s.proxy, None, false).await;
+    assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
+    let old = (m.coinb1.clone(), m.coinb2.clone());
+
+    open_redemption(&s, &s.redeemer.clone());
+    // The redeemer's job, under a new id.
+    let job = loop {
+        let v = m.next().await.expect("connection closed");
+        if v["method"] == "mining.notify"
+            && v["params"][2]
+                .as_str()
+                .is_some_and(|c| c.starts_with("03cc"))
+        {
+            break v["params"][0].as_str().unwrap().to_string();
+        }
+    };
+    assert_ne!(job, "dj1");
+    assert!(job.starts_with("dj1"), "{job}");
+    assert_eq!(recv(&mut s.seen).await, auth("redeemer", "alice.rig"));
+
+    let cb = m.submit_on(None).await;
+    match recv(&mut s.seen).await {
+        Seen::Submit {
+            pool,
+            job,
+            coinbase,
+            ..
+        } => assert_eq!(
+            (pool, job.as_str(), hex::encode(coinbase)),
+            ("redeemer", "dj1", hex::encode(&cb))
+        ),
+        other => panic!("expected a submit, got {other:?}"),
+    }
+    assert_eq!(m.submit_result().await, true);
+
+    // A late share on the old session's job, under its old id.
+    let new = (m.coinb1.clone(), m.coinb2.clone());
+    (m.coinb1, m.coinb2) = old;
+    let cb = m.submit_on(Some("dj1")).await;
+    (m.coinb1, m.coinb2) = new;
+    expect_submit(&mut s.seen, "default", "miner.1", &cb).await;
+    assert_eq!(m.submit_result().await, true);
+}
+
+/// Different job ids keep the pool's own: nothing is tagged.
+#[tokio::test]
+async fn a_switch_to_a_pool_with_other_job_ids_keeps_them() {
+    let mut s = setup(redeemer_cfg()).await;
+    let mut m = Miner::connect(&s.proxy, None, false).await;
+    assert_eq!(recv(&mut s.seen).await, auth("default", "miner.1"));
+    open_redemption(&s, &s.redeemer.clone());
+    m.until_job("rj1").await;
+}

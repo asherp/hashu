@@ -300,6 +300,82 @@ td.num, th.num { text-align: right; }
       <dl class="kv" id="proxy"></dl>
     </section>
 
+    <section class="card" aria-labelledby="h-rigs" id="rigs-card">
+      <h2 id="h-rigs">Rigs</h2>
+      <dl class="kv" id="rigs"></dl>
+      <p class="note">Rate per rig over the last 5 min, from accepted shares.</p>
+      <h3 class="sub-h">Add worker</h3>
+      <div class="row">
+        <label for="aw-rig" style="min-width:5.5em">Rig name</label>
+        <input type="text" id="aw-rig" style="flex:1;min-width:0" placeholder="bitaxe2" maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
+      </div>
+      <div class="row" id="aw-account-row">
+        <label for="aw-account" style="min-width:5.5em">Account</label>
+        <input type="text" id="aw-account" style="flex:1;min-width:0" placeholder="optional: your default pool account" spellcheck="false" autocomplete="off" autocapitalize="off">
+      </div>
+      <div class="row">
+        <label for="aw-password" style="min-width:5.5em">Password</label>
+        <input type="text" id="aw-password" style="flex:1;min-width:0" placeholder="x" spellcheck="false" autocomplete="off" autocapitalize="off">
+      </div>
+      <div class="row" id="aw-secret-row" hidden>
+        <label for="aw-secret" style="min-width:5.5em">Rig secret</label>
+        <input type="password" id="aw-secret" style="flex:1;min-width:0" autocomplete="off" aria-describedby="aw-secret-note">
+      </div>
+      <p class="note" id="aw-secret-note" hidden>Fills the password below. Not saved or sent anywhere.</p>
+      <dl class="kv" id="aw-rows"></dl>
+      <div class="row">
+        <button class="act primary" id="btn-aw-copy" type="button" disabled>Copy all</button>
+      </div>
+      <p class="note" id="aw-note"></p>
+    </section>
+
+    <section class="card" aria-labelledby="h-rsec" id="rsec-card" hidden>
+      <div class="card-head">
+        <h2 id="h-rsec">Rig secret</h2>
+        <span class="pill rail" id="rsec-pill">none</span>
+      </div>
+      <p id="rsec-status"></p>
+      <div class="row" id="rsec-shown" hidden>
+        <span class="mono" id="rsec-value" style="flex:1;min-width:0;word-break:break-all"></span>
+        <button class="act" id="btn-rsec-copy" type="button">Copy</button>
+      </div>
+      <p class="note" id="rsec-shown-note" hidden>Shown once. Add it to each rig's password.</p>
+      <div class="row" id="rsec-prev" hidden>
+        <span id="rsec-prev-text" style="flex:1"></span>
+        <button class="act danger" id="btn-rsec-drop" type="button">Drop old secret</button>
+      </div>
+      <div class="row">
+        <input type="password" id="rsec-typed" style="flex:1;min-width:0" placeholder="New secret (12 to 128 characters)" aria-label="New rig secret" autocomplete="off" spellcheck="false">
+        <button class="act" id="btn-rsec-save" type="button">Save</button>
+      </div>
+      <div class="row">
+        <button class="act primary" id="btn-rsec-gen" type="button">Generate</button>
+        <button class="act" id="btn-rsec-clear" type="button" hidden>Use env</button>
+      </div>
+      <p class="note" id="rsec-note"></p>
+    </section>
+
+    <section class="card" aria-labelledby="h-dpool" id="dpool-card" hidden>
+      <div class="card-head">
+        <h2 id="h-dpool">Default pool</h2>
+        <span class="pill rail" id="dpool-pill"></span>
+      </div>
+      <div class="row">
+        <label for="dpool-url" style="min-width:5.5em">Pool</label>
+        <input type="text" id="dpool-url" style="flex:1;min-width:0" placeholder="stratum+ssl://host:port" spellcheck="false" autocomplete="off">
+      </div>
+      <div class="row">
+        <label for="dpool-account" style="min-width:5.5em">Account</label>
+        <input type="text" id="dpool-account" style="flex:1;min-width:0" placeholder="Rig's own" spellcheck="false" autocomplete="off">
+      </div>
+      <p class="note" id="dpool-hint"></p>
+      <div class="row">
+        <button class="act primary" id="btn-dpool-save" type="button" disabled>Save</button>
+        <button class="act" id="btn-dpool-reset" type="button" hidden>Reset</button>
+      </div>
+      <p class="note">Rigs stay as they are. Idle rigs move at once.</p>
+    </section>
+
     <section class="card" aria-labelledby="h-rigrec" id="rigrec-card">
       <div class="card-head">
         <h2 id="h-rigrec">Rig records</h2>
@@ -688,6 +764,27 @@ td.num, th.num { text-align: right; }
       </div>
       <textarea id="ehash-token" class="mono" rows="3" readonly hidden placeholder="withdrawn token" style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;resize:vertical"></textarea>
       <p class="note" id="ehash-note"></p>
+    </section>
+
+    <section class="card" aria-labelledby="h-satm" id="satm-card">
+      <h2 id="h-satm">Sats from other mints</h2>
+      <p class="note">Buyers can pay with sats from these mints. Only add mints you trust.</p>
+      <div id="satm-list"></div>
+      <div class="row">
+        <input type="text" id="satm-add" style="flex:1;min-width:0" placeholder="https://mint.example.com" aria-label="Mint URL" spellcheck="false" autocomplete="off">
+        <button class="act primary" id="btn-satm-add" type="button">Add</button>
+      </div>
+      <p class="note">It must pay Lightning invoices with sats.</p>
+      <div id="satm-batch" hidden>
+        <h3 class="sub-h">Batch melts</h3>
+        <p class="note" id="satm-batch-note"></p>
+        <p class="note" style="color:var(--brand)">Held sats are that mint's IOU until melted. If the mint fails, they're lost.</p>
+        <div class="row">
+          <label for="satm-at">Melt at</label>
+          <input type="number" id="satm-at" min="1" step="1" placeholder="each payment"> <span>sats</span>
+          <button class="act" id="btn-satm-at" type="button">Save</button>
+        </div>
+      </div>
     </section>
 
     <section class="card" aria-labelledby="h-xp" id="xp-card" hidden>
@@ -1551,7 +1648,7 @@ async function poll () {
   } finally {
     state.polling = false
   }
-  render(); drawRate(); drawRedemption()
+  render(); drawRate(); drawRedemption(); renderRigs()
   pollHist(false)
   if (state.pollAgain) { state.pollAgain = false; poll() }
 }
@@ -2619,6 +2716,266 @@ $('ar-props').addEventListener('click', (e) => {
 })
 pollAutorent()
 setInterval(pollAutorent, 30000)
+
+// ---- rigs + add worker (as in the operator app) ------------------------
+// Each rig's state from its sessions, and its rate over the last 5 min
+// from the cumulative work in the samples.
+function rigStatus (samples, sessions, windowMs = 5 * 60000) {
+  const byRig = new Map()
+  for (const s of sessions || []) {
+    const name = rigName(s.rig), cur = byRig.get(name), online = s.end_ms == null
+    if (!cur) byRig.set(name, { name, online, since: online ? s.start_ms : s.end_ms })
+    else if (online && !cur.online) byRig.set(name, { name, online: true, since: s.start_ms })
+    else if (!online && !cur.online && (s.end_ms || 0) > (cur.since || 0)) cur.since = s.end_ms
+  }
+  const last = samples[samples.length - 1]
+  if (last && last.rigs) {
+    const first = samples.find((s) => s.t_ms >= last.t_ms - windowMs) || samples[0]
+    const dt = (last.t_ms - first.t_ms) / 1000
+    const totals = new Map()
+    for (const [user, cum] of Object.entries(last.rigs)) {
+      const n = rigName(user)
+      totals.set(n, (totals.get(n) || 0) + Math.max(0, cum - ((first.rigs || {})[user] || 0)))
+    }
+    for (const [name, work] of totals) {
+      const base = byRig.get(name.replace(/ #\d+$/, ''))
+      const r = byRig.get(name) || (base ? { ...base, name } : { name, online: true })
+      r.hs = dt > 0 ? work / dt : undefined
+      byRig.set(name, r)
+    }
+  }
+  return [...byRig.values()].sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name))
+}
+function renderRigs () {
+  const op = state.op
+  if (!op) return
+  const now = op.now_ms
+  const ago = (ms) => ms ? `${fmtDur(Math.max(0, now - ms) / 1000)} ago` : ''
+  const rental = rentalsByRig()
+  const serving = new Set()
+  for (const r of op.redemptions || []) {
+    if (['completed', 'settled'].includes(r.state)) continue
+    for (const g of r.rigs || []) serving.add(rigName(g.rig))
+  }
+  const rigs = rigStatus(state.samples, state.sessions)
+  const stratum = op.proxy && op.proxy.stratum && op.proxy.stratum.url
+  $('rigs').innerHTML = rigs.length ? kv(rigs.map((r) => [
+    `<span class="live${r.online ? ' on' : ''}" style="display:inline-block;margin-right:6px"></span>${esc((rental[r.name] && rental[r.name].label) || r.name)}<br><span class="sub">${r.online ? `Connected ${ago(r.since)}` : `Offline since ${ago(r.since)}`}${serving.has(r.name) ? ' · mining for a redemption' : ''}</span>`,
+    r.online ? fmtRate(r.hs) + (rental[r.name] ? `<br><span class="sub">of ${fmtRate(rental[r.name].ths * 1e12)}</span>` : '') : '–'
+  ])) : `<dt>No rigs in the last hour.${stratum ? ` Point them at <span class="mono">${esc(stratum)}</span>.` : ''}</dt><dd></dd>`
+  renderAddWorker()
+}
+const cleanRigName = (raw) => raw.trim().replace(/\s+/g, '-').replace(/[^A-Za-z0-9._-]/g, '').replace(/^\.+/, '').slice(0, 64)
+const workerName = (prefix, rig) => { const p = (prefix || '').trim().replace(/\.+$/, ''); return p ? `${p}.${rig}` : rig }
+// The rig's password: the pool's own (x when empty), then pw=<secret>
+// when the mine needs one; the mine takes pw= out before the pool sees it.
+function poolPasswordFor (typed, secret) {
+  const own = typed.trim()
+  if (secret === null) return { value: own || 'x', placeholder: false }
+  const s = secret.trim(), pw = s ? `pw=${s}` : 'pw=<rig secret>'
+  return { value: own ? `${own},${pw}` : pw, placeholder: !s }
+}
+function addWorker () {
+  const op = state.op || {}
+  const w = (op.proxy && op.proxy.workers) || {}
+  const prefix = (w.worker_prefix || '').trim()
+  const rig = cleanRigName($('aw-rig').value)
+  const worker = workerName(prefix || $('aw-account').value, rig || '<rig>')
+  const password = poolPasswordFor($('aw-password').value, w.secret ? $('aw-secret').value : null)
+  const stratum = (op.proxy && op.proxy.stratum && op.proxy.stratum.url) || ''
+  return { w, prefix, rig, worker, password, stratum }
+}
+function renderAddWorker () {
+  const a = addWorker()
+  $('aw-account-row').hidden = !!a.prefix
+  $('aw-secret-row').hidden = $('aw-secret-note').hidden = !a.w.secret
+  const ph = (v, on) => `<span class="mono${on ? ' muted' : ''}" style="word-break:break-all">${esc(v)}</span>`
+  $('aw-rows').innerHTML = kv([
+    ['Stratum', ph(a.stratum || '–')],
+    ['Worker', ph(a.worker, !a.rig)],
+    ['Password', ph(a.password.value, a.password.placeholder)]
+  ])
+  $('btn-aw-copy').disabled = !a.rig
+  $('aw-note').textContent = a.w.secret
+    ? 'The pw= rig secret makes this one of the mine\'s own rigs. It shows up under Rigs once it sends shares.'
+    : a.prefix ? 'Set a rig secret first: without one, no rig fills orders.'
+      : 'Any rig on this Stratum mines for the mine. It shows up under Rigs once it sends shares.'
+}
+async function copyText (text, btn) {
+  const was = btn.textContent
+  try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied' } catch { btn.textContent = 'Could not copy' }
+  setTimeout(() => { btn.textContent = was }, 1500)
+}
+for (const id of ['aw-rig', 'aw-account', 'aw-password', 'aw-secret']) $(id).addEventListener('input', renderAddWorker)
+$('btn-aw-copy').addEventListener('click', (ev) => {
+  const a = addWorker()
+  copyText(`Stratum: ${a.stratum}\nWorker: ${a.worker}\nPassword: ${a.password.value}`, ev.target)
+})
+
+// ---- rig secret (pw= that makes a rig the mine's own) ------------------
+const rsec = { data: null, shown: '' }
+function rsecTypedError () {
+  const t = $('rsec-typed').value.trim()
+  if (!t) return ''
+  if (/[\s,]/.test(t)) return 'No spaces or commas'
+  if (t.length < 12 || t.length > 128) return '12 to 128 characters'
+  return ''
+}
+function renderRigSecret () {
+  const d = rsec.data
+  $('rsec-card').hidden = !d || !d.available
+  if (!d) return
+  $('rsec-pill').textContent = !d.set ? 'none' : d.source === 'env' ? 'env' : 'set here'
+  $('rsec-pill').className = `pill ${d.set ? 'on' : 'rail'}`
+  $('rsec-status').textContent = !d.set ? 'None: any rig may fill orders.' : d.source === 'env' ? 'Set by HASHU_OPERATOR_SECRET_SHA256.' : 'Set here.'
+  $('rsec-shown').hidden = $('rsec-shown-note').hidden = !rsec.shown
+  $('rsec-value').textContent = rsec.shown ? `pw=${rsec.shown}` : ''
+  const n = d.previous_secret_rigs || 0
+  $('rsec-prev').hidden = !(n > 0)
+  $('rsec-prev-text').textContent = `${n} rig${n === 1 ? '' : 's'} still on the old secret`
+  $('btn-rsec-clear').hidden = !(d.source === 'settings' && d.env)
+  $('btn-rsec-save').disabled = !$('rsec-typed').value.trim() || !!rsecTypedError()
+  $('rsec-note').textContent = rsecTypedError() || (d.set
+    ? 'Only rigs with pw=<secret> fill orders. Rigs on the old secret stay until they reconnect.'
+    : 'With a secret, only rigs with pw=<secret> fill orders.')
+}
+async function pollRigSecret () {
+  try { rsec.data = await api('api/rig-secret'); renderRigSecret() } catch (e) { /* a mine without a proxy router: no card */ }
+}
+async function rsecPost (body, btn) {
+  // Closing an open mine moves its rigs off at once: ask first.
+  if ((body.generate || body.secret) && !(rsec.data && rsec.data.set) &&
+    !confirm('Set a rig secret? Rigs without it stop filling orders now.')) return false
+  btn.disabled = true
+  try {
+    const { secret, ...rest } = await postJson('api/rig-secret', body)
+    rsec.data = rest
+    if (body.clear) rsec.shown = ''
+    if (secret) { rsec.shown = secret; $('aw-secret').value = secret; renderAddWorker() }
+    alertMsg('')
+    return true
+  } catch (e) { alertMsg(e.message); return false } finally { btn.disabled = false; renderRigSecret() }
+}
+$('rsec-typed').addEventListener('input', renderRigSecret)
+$('btn-rsec-gen').addEventListener('click', (ev) => rsecPost({ generate: true }, ev.target))
+$('btn-rsec-save').addEventListener('click', async (ev) => {
+  const secret = $('rsec-typed').value.trim()
+  if (!secret || rsecTypedError()) return
+  if (await rsecPost({ secret }, ev.target)) { $('rsec-typed').value = ''; renderRigSecret() }
+})
+$('btn-rsec-clear').addEventListener('click', (ev) => rsecPost({ clear: true }, ev.target))
+$('btn-rsec-drop').addEventListener('click', (ev) => rsecPost({ drop_previous: true }, ev.target))
+$('btn-rsec-copy').addEventListener('click', (ev) => copyText(`pw=${rsec.shown}`, ev.target))
+pollRigSecret()
+setInterval(pollRigSecret, 60000)
+
+// ---- default pool (where idle rigs mine) -------------------------------
+const dpool = { data: null, dirty: false }
+function dpoolChanged () {
+  const d = dpool.data
+  return !!d && ($('dpool-url').value.trim() !== (d.url || '') || $('dpool-account').value.trim() !== (d.account || ''))
+}
+function renderDefaultPool () {
+  const d = dpool.data
+  $('dpool-card').hidden = !d || !d.available
+  if (!d) return
+  if (!dpool.dirty) { $('dpool-url').value = d.url || ''; $('dpool-account').value = d.account || '' }
+  $('dpool-url').placeholder = (d.env && d.env.url) || 'stratum+ssl://host:port'
+  $('dpool-pill').textContent = d.source === 'env' ? 'HASHU_UPSTREAM' : d.source === 'settings' ? 'set here' : ''
+  $('dpool-pill').hidden = !d.source
+  const changed = dpoolChanged(), acct = $('dpool-account').value.trim()
+  $('dpool-hint').innerHTML = [
+    d.encrypted === false && !changed ? '<span style="color:var(--bad)">Not encrypted</span>' : '',
+    acct ? `Your rigs mine as <span class="mono">${esc(acct)}.&lt;rig&gt;</span>` : ''
+  ].filter(Boolean).join(' · ')
+  $('btn-dpool-save').disabled = !changed || !$('dpool-url').value.trim()
+  $('btn-dpool-reset').hidden = !(d.source === 'settings' && d.env)
+}
+async function pollDefaultPool () {
+  try { dpool.data = await api('api/default-pool'); renderDefaultPool() } catch (e) { /* the next poll retries */ }
+}
+async function dpoolPost (body, btn) {
+  btn.disabled = true
+  try { dpool.data = await postJson('api/default-pool', body); dpool.dirty = false; alertMsg('') } catch (e) { alertMsg(e.message) } finally { btn.disabled = false; renderDefaultPool() }
+}
+for (const id of ['dpool-url', 'dpool-account']) $(id).addEventListener('input', () => { dpool.dirty = true; renderDefaultPool() })
+$('btn-dpool-save').addEventListener('click', (ev) => {
+  if (!dpoolChanged()) return
+  const account = $('dpool-account').value.trim()
+  dpoolPost({ url: $('dpool-url').value.trim(), account: account || null }, ev.target)
+})
+$('btn-dpool-reset').addEventListener('click', (ev) => dpoolPost({ reset: true }, ev.target))
+pollDefaultPool()
+setInterval(pollDefaultPool, 60000)
+
+// ---- sats from other mints ---------------------------------------------
+const satm = { data: null, busy: false, atDirty: false }
+const fmtSat = (n) => `${Math.round(n).toLocaleString()} sat${Math.round(n) === 1 ? '' : 's'}`
+const mintHost = (u) => u.replace(/^https?:\/\//, '')
+function renderSatMints () {
+  const d = satm.data
+  if (!d) return
+  const mints = Array.isArray(d.mints) ? d.mints : []
+  const trusted = mints.filter((m) => m.trusted !== false).length
+  const max = typeof d.max === 'number' ? d.max : 20
+  $('satm-list').innerHTML = mints.length ? '<dl class="kv">' + kv(mints.map((m) => {
+    const held = m.balance_sats ? `${fmtSat(m.balance_sats)} held` : ''
+    const line = m.trusted === false ? (held ? `${held} · no longer taken` : 'No longer taken') : held
+    const b = m.last_melt
+    const melt = !b ? '' : b.error
+      ? `<br><span class="sub" style="color:var(--bad)">Last melt failed ${new Date(b.at_ms).toLocaleString()}: ${esc(b.error)}</span>`
+      : `<br><span class="sub">Last melt ${new Date(b.at_ms).toLocaleString()}: ${fmtSat(b.sats)} to your node, ${b.fee_sats} sat fee</span>`
+    return [
+      `<span class="mono" style="word-break:break-all">${esc(mintHost(m.url))}</span>${line ? `<br><span class="sub">${esc(line)}</span>` : ''}${melt}`,
+      `<span class="row" style="justify-content:flex-end;flex-wrap:nowrap">${m.balance_sats ? `<button class="act" data-satm="melt" data-mint="${esc(m.url)}">Melt now</button>` : ''}` +
+      (m.trusted !== false ? `<button class="act" data-satm="remove" data-mint="${esc(m.url)}" aria-label="Stop taking sats from ${esc(mintHost(m.url))}">Remove</button>` : '') + '</span>'
+    ]
+  })) + '</dl>' : '<p>None yet: buyers pay in TiH only.</p>'
+  $('satm-add').disabled = $('btn-satm-add').disabled = trusted >= max
+  const batchable = 'melt_at_sats' in d
+  $('satm-batch').hidden = !batchable
+  if (batchable) {
+    const at = typeof d.melt_at_sats === 'number' ? d.melt_at_sats : null
+    $('satm-batch-note').textContent = at == null
+      ? 'Off: each payment melts to your node at once, paying a Lightning fee each time.'
+      : `Payments are held per mint and melted to your node at ${fmtSat(at)}.`
+    if (typeof d.max_melt_at_sats === 'number') $('satm-at').max = d.max_melt_at_sats
+    if (!satm.atDirty && document.activeElement !== $('satm-at')) $('satm-at').value = at == null ? '' : at
+  }
+}
+async function pollSatMints () {
+  try { satm.data = await api('api/sat-mints'); renderSatMints() } catch (e) { /* an older mine: none */ }
+}
+async function satmPost (body, btn) {
+  if (satm.busy) return false
+  satm.busy = true
+  if (btn) btn.disabled = true
+  try { satm.data = await postJson('api/sat-mints', body); alertMsg(''); return true } catch (e) {
+    alertMsg(e.message)
+    // A failed melt shows on its row.
+    if (body.melt) await pollSatMints()
+    return false
+  } finally { satm.busy = false; if (btn) btn.disabled = false; renderSatMints() }
+}
+$('btn-satm-add').addEventListener('click', async (ev) => {
+  const url = $('satm-add').value.trim()
+  if (!url) return alertMsg('Enter the mint URL.')
+  if (await satmPost({ add: url }, ev.target)) $('satm-add').value = ''
+})
+$('satm-list').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-satm]'); if (!b) return
+  const url = b.dataset.mint
+  if (b.dataset.satm === 'melt') return satmPost({ melt: url }, b)
+  if (confirm(`Stop taking sats from ${mintHost(url)}? Payments already asked for are refused from now on. Sats held there stay listed until melted.`)) satmPost({ remove: url }, b)
+})
+$('satm-at').addEventListener('input', () => { satm.atDirty = true })
+$('btn-satm-at').addEventListener('click', async (ev) => {
+  const v = $('satm-at').value.trim(), n = v === '' ? null : Number(v)
+  if (n !== null && !(Number.isInteger(n) && n >= 1)) return alertMsg('Enter a whole number of sats, or leave it empty to melt each payment.')
+  if (await satmPost({ melt_at_sats: n }, ev.target)) satm.atDirty = false
+})
+pollSatMints()
+setInterval(pollSatMints, 30000)
 
 // ---- rig records (how long rig sessions with IPs are kept) --------------
 const rigRec = { data: null }

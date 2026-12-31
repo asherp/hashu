@@ -133,6 +133,11 @@ struct Miner {
     r: BufReader<OwnedReadHalf>,
     w: OwnedWriteHalf,
     user: String,
+    /// The latest job id the proxy sent: shares are submitted on it, as a
+    /// rig does.
+    job: String,
+    /// Lines read ahead (by `submit`) and not yet returned.
+    buf: std::collections::VecDeque<String>,
 }
 
 impl Miner {
@@ -141,26 +146,52 @@ impl Miner {
     }
 
     async fn line(&mut self) -> Option<String> {
+        if let Some(l) = self.buf.pop_front() {
+            return Some(l);
+        }
         let mut s = String::new();
         let n = timeout(T, self.r.read_line(&mut s))
             .await
             .expect("timed out reading from proxy")
             .unwrap_or(0);
-        (n > 0).then_some(s)
+        (n > 0).then(|| self.seen(s))
     }
 
     async fn try_line(&mut self, wait: Duration) -> Option<String> {
+        if let Some(l) = self.buf.pop_front() {
+            return Some(l);
+        }
+        self.read_ahead(wait).await
+    }
+
+    async fn read_ahead(&mut self, wait: Duration) -> Option<String> {
         let mut s = String::new();
         match timeout(wait, self.r.read_line(&mut s)).await {
-            Ok(Ok(n)) if n > 0 => Some(s),
+            Ok(Ok(n)) if n > 0 => Some(self.seen(s)),
             _ => None,
         }
     }
 
+    /// Note a line's job id, if it is a notify.
+    fn seen(&mut self, l: String) -> String {
+        if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
+            if v["method"] == "mining.notify" {
+                if let Some(j) = v["params"][0].as_str() {
+                    self.job = j.to_string();
+                }
+            }
+        }
+        l
+    }
+
     async fn submit(&mut self, id: u32) {
-        let user = self.user.clone();
+        // Take in any job the proxy already sent, as a rig would have.
+        while let Some(l) = self.read_ahead(Duration::from_millis(50)).await {
+            self.buf.push_back(l);
+        }
+        let (user, job) = (self.user.clone(), self.job.clone());
         self.send(&format!(
-            r#"{{"id":{id},"method":"mining.submit","params":["{user}","job1","00000000","60000000","{id:08x}"]}}"#
+            r#"{{"id":{id},"method":"mining.submit","params":["{user}","{job}","00000000","60000000","{id:08x}"]}}"#
         ))
         .await;
     }
@@ -616,6 +647,8 @@ async fn two_mines_reselling_to_each_other_loop() {
         r: BufReader::new(r),
         w,
         user: "asherp.bitaxe".into(),
+        job: "job1".into(),
+        buf: Default::default(),
     };
     rig.send(r#"{"id":1,"method":"mining.subscribe","params":["test/1.0"]}"#)
         .await;
@@ -653,6 +686,8 @@ impl Miner {
             r: BufReader::new(r),
             w,
             user: user.into(),
+            job: "job1".into(),
+            buf: Default::default(),
         };
         m.send(r#"{"id":1,"method":"mining.subscribe","params":["test/1.0"]}"#)
             .await;

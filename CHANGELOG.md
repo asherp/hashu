@@ -7,6 +7,13 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #344 Operator dashboard gets the app's rigs, add worker, rig secret, default pool and sat mints
+  - Overview: rig list with Add worker, rig secret, default pool
+  - Prices: sats from other mints with melts and batch threshold
+- #342 Switching between two sessions on one pool gives the rig new job ids
+  - Hashpool repeats job ids across sessions; rigs ignored the new job and had shares rejected
+  - Late shares on the old ids still go to the old session
+
 ## 2026.1231.3
 
 - #338 Mine tells every pool it follows extranonce changes
