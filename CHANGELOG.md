@@ -7,7 +7,12 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #331 Redeem box reads voucher words in any language the wallet offers
+  - Czech, German, Korean, Latin, Sindarin as well as English
 - #330 Glossia 0.8 (voucher words unchanged)
+- #326 Operator: rentals sharing a worker get spell names; chart bands show the rental
+  - Stock tab button; needs the MRR key's rent permission
+  - Names carry no rental id, so the default pool can't see it
 - #328 The mine proposes MRR rentals; you tap Rent to confirm
   - Stock tab card: base hashrate and rigs, 3-hourly backlog check, caps in sats
   - Auto purchase switch (off by default) rents within the caps without asking
