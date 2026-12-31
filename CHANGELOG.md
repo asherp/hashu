@@ -7,7 +7,7 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-- #PR With more redemptions than rigs, new ones wait in line
+- #336 With more redemptions than rigs, new ones wait in line
   - A running redemption keeps a rig until it is filled (no more turns)
   - Waiting ones go oldest first; spare rigs still shared after 10 s
   - ETAs follow the line
