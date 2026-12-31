@@ -29,6 +29,9 @@ const SHOWN: usize = 60;
 pub const PAUSE_MS: u64 = 30 * 60_000;
 /// Finished rentals read from MRR per pass.
 const HISTORY: u32 = 25;
+/// Sizes read one doubling band at a time, up to this many TH/s (1, 2, 4 …
+/// 2,048: 12 small queries a pass, well under MRR's rate limits).
+const SIZED_TO_THS: f64 = 2_048.0;
 /// Slack on the price cap sent to MRR, for rounding between units.
 const PRICE_SLACK: f64 = 1.01;
 
@@ -111,6 +114,9 @@ struct Inner {
     paused_until: Option<u64>,
     /// The account's rentals on MRR, running and finished, as last read.
     rentals: Vec<RentalRecord>,
+    /// The last pass's inputs and listing, to plan again when settings
+    /// change.
+    last: Option<(autorent::Inputs, Vec<ListedRig>)>,
 }
 
 pub struct AutoRent {
@@ -214,10 +220,17 @@ impl AutoRent {
         if new.auto {
             g.paused_until = None;
         }
+        let changed = new != g.saved.settings;
         g.saved.settings = new;
         g.saved.pool = pool;
         self.save(&g.saved).map_err(|e| e.to_string())?;
+        // Plan again now, so "To rent" follows the new settings without
+        // waiting for the next pass.
+        let last = g.last.clone().filter(|_| changed);
         drop(g);
+        if let Some((inp, listing)) = last {
+            self.tick(now_ms(), &inp, &listing);
+        }
         Ok(self.status(now_ms()))
     }
 
@@ -228,6 +241,7 @@ impl AutoRent {
         let mut namer = worker_name;
         let out = autorent::step(&s, &mut g.saved.state, now, inp, listing, &mut namer);
         g.listing = Some((now, listing.len()));
+        g.last = Some((inp.clone(), listing.to_vec()));
         g.error = None;
         if let Err(e) = self.save(&g.saved) {
             tracing::warn!(error = %e, "could not save autorent.json");
@@ -331,6 +345,8 @@ impl AutoRent {
             "running": running,
             "running_ths": running.iter().map(|r| r.ths).sum::<f64>(),
             "spent_24h_sats": st.spent_24h(now),
+            "base_ths": st.base_ths,
+            "lane_ths": st.lane_ths,
             "last_check": st.last_check,
             "next_check_ms": st.next_check_ms(s),
             "listing": g.listing.map(|(at, n)| json!({ "at_ms": at, "rigs": n })),
@@ -415,8 +431,7 @@ impl AutoRent {
                 .map(|r| (r.pool_id.clone(), r.profile_id.clone()))
                 .collect()
         };
-        let max_min = s.lane_hours.max(s.finish_within_hours).floor() as u32;
-        match self.client.fetch_listing(max_min, PAGES).await {
+        match self.read_listing(&s).await {
             Ok(listing) => {
                 self.tick(now, &inp, &listing);
             }
@@ -433,6 +448,29 @@ impl AutoRent {
         if s.auto {
             self.auto_rent().await;
         }
+    }
+
+    /// The cheapest rigs overall, plus the cheapest of each doubling size up
+    /// to [`SIZED_TO_THS`]: big rigs are cheapest, so they fill the pages
+    /// read and smaller rigs would never show.
+    async fn read_listing(
+        &self,
+        s: &Settings,
+    ) -> Result<Vec<ListedRig>, hashu_mint::oracle::mrr::MrrError> {
+        let max_min = s.lane_hours.max(s.finish_within_hours).floor() as u32;
+        let mut out = self.client.fetch_listing(max_min, PAGES).await?;
+        let mut seen: HashSet<u64> = out.iter().map(|r| r.id).collect();
+        let mut hi = 1.0;
+        while hi <= SIZED_TO_THS {
+            let lo = if hi > 1.0 { hi / 2.0 } else { 0.0 };
+            let more = self
+                .client
+                .fetch_listing_sized(max_min, Some((lo, hi)), 1)
+                .await?;
+            out.extend(more.into_iter().filter(|r| seen.insert(r.id)));
+            hi *= 2.0;
+        }
+        Ok(out)
     }
 
     /// Rent every proposal, stopping (and pausing [`PAUSE_MS`]) at the first
@@ -545,6 +583,7 @@ mod tests {
         assert_eq!(s["pool"]["url"], "stratum+tcp://m:1");
         assert_eq!(s["pool"]["saved"], false);
         assert_eq!(s["has_key"], false);
+        a.set(&json!({ "lanes": 1 })).unwrap();
         let e = a.tick(1, &Inputs::default(), &[rig(1, 32.0, 60.0)]);
         assert_eq!(e.len(), 1);
         let s = a.status(1);
@@ -558,7 +597,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("autorent.json");
         let a = AutoRent::load(Some(p.clone()), MrrClient::new(), none(), None).unwrap();
-        assert!(a.set(&json!({ "lanes": 0 })).unwrap_err().contains("lanes"));
+        assert!(a
+            .set(&json!({ "lanes": 11 }))
+            .unwrap_err()
+            .contains("lanes"));
         assert!(a
             .set(&json!({ "nope": 1 }))
             .unwrap_err()
@@ -585,8 +627,7 @@ mod tests {
         assert!(!s.to_string().contains("\"pw\""), "password never shown");
         // No pass keeps the saved one.
         a.set(&json!({ "pool": { "user": "op" } })).unwrap();
-        a.set(&json!({ "auto": true, "base_ths": 0.0, "lanes": 2 }))
-            .unwrap();
+        a.set(&json!({ "auto": true, "lanes": 2 })).unwrap();
         let b = AutoRent::load(Some(p.clone()), MrrClient::new(), none(), None).unwrap();
         assert!(b.settings().auto);
         assert_eq!(b.settings().lanes, 2);
@@ -603,6 +644,72 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn saving_settings_plans_again_at_once() {
+        let a = AutoRent::load(None, MrrClient::new(), none(), None).unwrap();
+        let m: Vec<ListedRig> = (0..12)
+            .map(|i| rig(i, 16.0 * 2f64.powi((i % 3) as i32), 60.0))
+            .collect();
+        // Every lane already started.
+        a.inner.lock().unwrap().saved.state.origin_ms = Some(0);
+        a.tick(100 * 3_600_000, &Inputs::default(), &m);
+        let lanes = |v: &Value| {
+            v["proposals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "lane")
+                .count()
+        };
+        assert_eq!(lanes(&a.status(0)), 3);
+        let v = a.set(&json!({ "lanes": 2 })).unwrap();
+        assert_eq!(lanes(&v), 2, "{v}");
+        assert_eq!(v["lane_ths"].as_array().unwrap().len(), 2);
+        assert!(v["base_ths"].as_f64().unwrap() > 0.0);
+        // A pool change alone keeps the proposals.
+        let w = v["proposals"][0]["worker"].clone();
+        let v = a.set(&pool()).unwrap();
+        assert_eq!(v["proposals"][0]["worker"], w);
+    }
+
+    #[tokio::test]
+    async fn listing_reads_every_size_band() {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+        let seen = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().route(
+            "/rig",
+            axum::routing::get(move |Query(q): Query<HashMap<String, String>>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(q);
+                    axum::Json(json!({ "success": true, "data": { "records": [], "total": 0 } }))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let a = AutoRent::load(
+            None,
+            MrrClient::with_base(base, "sha256ab".into()),
+            none(),
+            None,
+        )
+        .unwrap();
+        a.read_listing(&a.settings()).await.unwrap();
+        let q = seen.lock().unwrap();
+        let bands: Vec<(&str, &str)> = q
+            .iter()
+            .filter_map(|q| Some((q.get("hash.min")?.as_str(), q.get("hash.max")?.as_str())))
+            .collect();
+        assert_eq!(q.len(), 13, "the overall page and 12 bands");
+        assert_eq!(bands[0], ("0", "0.001"));
+        assert_eq!(bands[5], ("0.016", "0.032"));
+        assert_eq!(bands[11], ("1.024", "2.048"));
     }
 
     #[test]
@@ -694,6 +801,7 @@ mod tests {
     async fn rent_confirms_one_proposal_and_records_it() {
         let mrr = fake_mrr(1).await;
         let a = AutoRent::load(None, MrrClient::new(), at(mrr.base.clone()), None).unwrap();
+        a.set(&json!({ "lanes": 1 })).unwrap();
         a.tick(now_ms(), &Inputs::default(), &[rig(1, 32.0, 60.0)]);
         let w = a.status(0)["proposals"][0]["worker"]
             .as_str()
@@ -755,7 +863,7 @@ mod tests {
         let mrr = fake_mrr(1).await;
         let a = AutoRent::load(None, MrrClient::new(), at(mrr.base.clone()), None).unwrap();
         a.set(&pool()).unwrap();
-        a.set(&json!({ "auto": true, "lanes": 2, "base_ths": 64.0, "lane_hours": 6.0 }))
+        a.set(&json!({ "auto": true, "lanes": 2, "lane_hours": 6.0 }))
             .unwrap();
         // Lane 0 only at the start: rig 1 is cheapest and is rented.
         a.tick(

@@ -516,12 +516,12 @@ td.num, th.num { text-align: right; }
       <p class="note">Rents MiningRigRentals rigs for the base and for waiting redemptions. Each rental waits for your OK unless Auto purchase is on.</p>
       <dl class="kv" id="ar-kv"></dl>
       <div class="row">
-        <label>Base <input type="number" id="ar-base" step="1" min="0" max="100000"> TH/s</label>
-        <label>on <input type="number" id="ar-lanes" step="1" min="1" max="10"> rigs</label>
-        <label>Per rental <input type="number" id="ar-rental" step="100" min="0"> sats</label>
-        <label>Per day <input type="number" id="ar-day" step="1000" min="0"> sats</label>
+        <label>Budget <input type="number" id="ar-day" step="1000" min="0"> sats a day</label>
+        <label>Base rigs <input type="number" id="ar-lanes" step="1" min="0" max="10"></label>
+        <label>At most <input type="number" id="ar-rental" step="100" min="0"> sats a rental</label>
         <button class="act" id="btn-ar-save" type="button">Save</button>
       </div>
+      <p class="note">Half the budget keeps the base rigs running, each twice the size of the one before. The other half rents for waiting redemptions.</p>
       <div class="row">
         <label>Pool <input type="text" id="ar-url" placeholder="stratum+tcp://host:port" spellcheck="false"></label>
         <label>Worker <input type="text" id="ar-user" placeholder="prefix" spellcheck="false" size="8"></label>
@@ -2525,15 +2525,21 @@ const AR_STOP = {
 function arFor (x) { return x.kind === 'lane' ? `Base rig ${x.lane + 1}` : 'Redemptions' }
 function arRig (x) { return `${fmtThs(x.ths)} TH/s · ${x.hours} h<br><span class="sub mono">${esc(x.worker)}</span>` }
 function arCost (x) { return `${x.cost_sats.toLocaleString()} sats<br><span class="sub">${Math.round(x.msat_per_pih)} msat/PiH${x.above_sale_price ? ', above sale price' : ''}</span>` }
-// Base cost a day at the going lane price (a proposal's, else a running rig's).
-function arBaseDay (d) {
-  const s = d.settings
-  if (!s.base_ths) return 'no base'
-  const lane = [...(d.proposals || []), ...(d.running || []).map((r) => ({ outcome: 'propose', ...r }))]
-    .find((x) => x.kind === 'lane' && x.sats_per_th_day)
-  if (!lane) return ''
-  const sats = s.base_ths * lane.sats_per_th_day * (1 + s.fee_bps / 10000)
-  return ` · about ${Math.round(sats).toLocaleString()} sats/day`
+// "8.9 + 18 + 35 TH/s, 6 h each": the base rigs half the budget buys.
+function arBase (d) {
+  const sizes = d.lane_ths || []
+  if (!d.settings.lanes) return 'No base'
+  if (!sizes.length) return 'Waiting for MRR prices'
+  const r = (x) => (x < 10 ? x.toFixed(1) : String(Math.round(x)))
+  return `${sizes.map(r).join(' + ')} TH/s, ${d.settings.lane_hours} h each`
+}
+// Every running rental on the account, and how many the mine made.
+function arRunning (d) {
+  const live = (d.rentals || []).filter((x) => !x.ended)
+  const ths = live.reduce((a, x) => a + (x.ths || 0), 0)
+  const mine = (d.running || []).length
+  return `${fmtThs(ths)} TH/s on ${live.length} rental${live.length === 1 ? '' : 's'}` +
+    (live.length ? `, ${mine} by the mine` : '')
 }
 function renderAutorent () {
   const d = arState.data
@@ -2543,19 +2549,19 @@ function renderAutorent () {
   $('ar-pill').textContent = !d.has_key ? 'no MRR key' : s.auto ? (paused ? 'auto paused' : 'auto purchase') : 'asks first'
   $('ar-auto').checked = s.auto
   if (!arState.dirty) {
-    $('ar-base').value = s.base_ths; $('ar-lanes').value = s.lanes
+    $('ar-lanes').value = s.lanes
     $('ar-rental').value = s.max_sats_per_rental; $('ar-day').value = s.max_sats_per_day
     $('ar-url').value = d.pool.url || ''; $('ar-user').value = d.pool.user || ''
     $('ar-pass').placeholder = d.pool.pass_set ? 'saved' : ''
   }
   const c = d.last_check
-  const base = s.base_ths ? `${fmtThs(s.base_ths)} TH/s on ${s.lanes} rig${s.lanes === 1 ? '' : 's'}, ${s.lane_hours} h each` : ''
   $('ar-kv').innerHTML = kv([
-    ['Base', base + arBaseDay(d)],
-    ['Running', `${fmtThs(d.running_ths)} TH/s on ${(d.running || []).length} rentals`],
+    ['Base', arBase(d)],
+    ['Running', arRunning(d)],
     ['Spent, 24 h', `${d.spent_24h_sats.toLocaleString()} of ${s.max_sats_per_day.toLocaleString()} sats`],
     ['Last check', !c ? '—' : `${HashuAmount.fmtHashes(c.backlog_tih)} waiting · needs ${fmtThs(c.need_ths)} TH/s, has ${fmtThs(c.have_ths)}` +
       (d.next_check_ms ? ` <span class="sub">next ${fmtHM(d.next_check_ms)}</span>` : '')],
+    ...(c && c.budget_for_gap_sats ? [['Redemptions', `<span style="color:var(--bad)">need a budget of about ${c.budget_for_gap_sats.toLocaleString()} sats a day</span>`]] : []),
     ...(!d.has_key ? [['MRR key', 'Connect one under Account']] : []),
     ...(!d.pool.saved ? [['Pool', 'Save the pool rentals mine into']] : []),
     ...(paused ? [['Auto purchase', `<span style="color:var(--bad)">paused after a refusal until ${fmtHM(paused)}</span>`]] : []),
@@ -2593,9 +2599,9 @@ async function setAutorent (body, btn) {
   if (btn) btn.disabled = true
   try { arState.data = await postJson('api/autorent', body); arState.dirty = false; renderAutorent(); alertMsg('') } catch (e) { alertMsg(e.message); renderAutorent() } finally { if (btn) btn.disabled = false }
 }
-for (const id of ['ar-base', 'ar-lanes', 'ar-rental', 'ar-day', 'ar-url', 'ar-user', 'ar-pass']) $(id).addEventListener('input', () => { arState.dirty = true })
+for (const id of ['ar-lanes', 'ar-rental', 'ar-day', 'ar-url', 'ar-user', 'ar-pass']) $(id).addEventListener('input', () => { arState.dirty = true })
 $('btn-ar-save').addEventListener('click', () => setAutorent({
-  base_ths: Number($('ar-base').value), lanes: Number($('ar-lanes').value),
+  lanes: Number($('ar-lanes').value),
   max_sats_per_rental: Number($('ar-rental').value), max_sats_per_day: Number($('ar-day').value),
 }, $('btn-ar-save')))
 $('btn-ar-pool').addEventListener('click', () => {

@@ -3,14 +3,19 @@
 //! Proposes rentals so the mine always has a small base of hashrate and
 //! clears waiting redemptions in time:
 //!
-//! - **Base lanes.** `lanes` staggered rentals of `lane_hours` each split one
-//!   base of `base_ths` between them, so they cost what one rental of the same
-//!   total would. When a lane's rental is about to end, its next one starts.
-//!   With nothing to redeem the base mines into the default pool.
+//! - **Base lanes.** `lanes` staggered rentals of `lane_hours` each. Half
+//!   the daily budget (`max_sats_per_day`) sets the base: the most TH/s
+//!   whose rigs, at today's listing, cost no more than that a day
+//!   ([`size_base`]); the other half is left for the backlog check. It is split over the lanes in doubling sizes
+//!   ([`lane_sizes`]: 96 TH/s on 3 rigs is about 14 + 27 + 55). When a
+//!   lane's rental is about to end, its next one starts. With nothing to
+//!   redeem the base mines into the default pool.
 //! - **Backlog check.** Every `check_every_hours` it compares the hashrate
 //!   needed to finish the waiting redeemed work within `finish_within_hours`
 //!   with what is there, and rents the gap for that long, in doubling sizes
-//!   over at most `max_extra_rigs` rigs.
+//!   over at most `max_extra_rigs` rigs, within what the budget has left.
+//!   When its half can't cover the gap, the check says roughly what daily
+//!   budget would; the mine never raises the budget itself.
 //! - **Limits.** A price cap per TH/s per day, a cost cap per rental and a cost
 //!   cap per rolling 24 h. A rental a limit stops is logged as stopped, with the
 //!   limit that stopped it.
@@ -51,8 +56,7 @@ pub struct Settings {
     /// Rent proposals without asking. Off by default: each rental waits for
     /// the operator to confirm it.
     pub auto: bool,
-    /// Base hashrate kept rented in total, TH/s, split over the lanes.
-    pub base_ths: f64,
+    /// Base rigs; 0 = no base. Sized from half of `max_sats_per_day`.
     pub lanes: u32,
     pub lane_hours: f64,
     pub check_every_hours: f64,
@@ -72,7 +76,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             auto: false,
-            base_ths: 96.0,
             lanes: 3,
             lane_hours: 6.0,
             check_every_hours: 3.0,
@@ -97,11 +100,8 @@ impl Settings {
                 Err(format!("{name} must be over 0 and at most 24 hours"))
             }
         };
-        if !(self.base_ths.is_finite() && self.base_ths >= 0.0) {
-            return Err("base_ths must be 0 or more".into());
-        }
-        if !(1..=10).contains(&self.lanes) {
-            return Err("lanes must be 1 to 10".into());
+        if self.lanes > 10 {
+            return Err("lanes must be 0 to 10".into());
         }
         hours("lane_hours", self.lane_hours)?;
         hours("check_every_hours", self.check_every_hours)?;
@@ -278,6 +278,11 @@ pub struct Check {
     /// Delivered hashrate expected over that time, TH/s.
     pub have_ths: f64,
     pub gap_ths: f64,
+    /// Roughly the daily budget whose half for redemptions would cover the
+    /// gap (at the cheapest delivered price listed, for
+    /// `finish_within_hours`), when that is more than the budget now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_for_gap_sats: Option<u64>,
 }
 
 /// What the planner remembers.
@@ -287,6 +292,10 @@ pub struct State {
     /// When lane 0 first started; lane i starts `i/lanes` of a lane later.
     pub origin_ms: Option<u64>,
     pub last_check: Option<Check>,
+    /// The base the budget bought at the last pass, TH/s in total and per
+    /// lane.
+    pub base_ths: f64,
+    pub lane_ths: Vec<f64>,
     /// Rentals made, kept a day past their end for the daily spend.
     pub rentals: Vec<Rental>,
     /// The last pass's proposals and stops. Extras stay until the next
@@ -411,6 +420,18 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     /// Cheapest fitting rig with `lo < ths <= hi`, under every limit.
     fn pick(&self, lo: f64, hi: f64, hours: f64) -> Result<(ListedRig, u64), Stop> {
+        let (rig, cost) = self.pick_capped(lo, hi, hours)?;
+        if self.spent + cost > self.s.max_sats_per_day {
+            return Err(Stop::DailyCap {
+                spent_sats: self.spent,
+                cost_sats: cost,
+            });
+        }
+        Ok((rig, cost))
+    }
+
+    /// [`Self::pick`] without the daily cap.
+    fn pick_capped(&self, lo: f64, hi: f64, hours: f64) -> Result<(ListedRig, u64), Stop> {
         let mut fit: Vec<&ListedRig> = self
             .listing
             .iter()
@@ -454,12 +475,6 @@ impl Ctx<'_> {
                 cheapest_cost_sats: cheapest,
             });
         };
-        if self.spent + cost > self.s.max_sats_per_day {
-            return Err(Stop::DailyCap {
-                spent_sats: self.spent,
-                cost_sats: cost,
-            });
-        }
         Ok((rig.clone(), cost))
     }
 
@@ -508,6 +523,82 @@ impl Ctx<'_> {
             profile_id: None,
         }
     }
+}
+
+/// Base rig sizes, TH/s: `lanes` sizes, each twice the one before, adding
+/// up to `total`. Empty with no base.
+pub fn lane_sizes(total: f64, lanes: u32) -> Vec<f64> {
+    if total.is_nan() || total <= 0.0 || lanes == 0 {
+        return Vec::new();
+    }
+    let first = total / (2f64.powi(lanes as i32) - 1.0);
+    (0..lanes).map(|i| first * 2f64.powi(i as i32)).collect()
+}
+
+/// Share of the daily budget for the base; the rest is for redemptions.
+pub const BASE_SHARE: f64 = 0.5;
+
+/// The base the daily budget buys: the most TH/s in total whose lanes'
+/// rigs, as [`step`] would pick them from `listing`, fit [`BASE_SHARE`] of
+/// `max_sats_per_day` in any rolling 24 h. 0 with no lanes or no rigs.
+pub fn size_base(s: &Settings, listing: &[ListedRig]) -> f64 {
+    let cx = Ctx {
+        s,
+        listing,
+        sale: None,
+        used: HashSet::new(),
+        spent: 0,
+    };
+    // A lane renews HANDOVER_MS early, so a rolling 24 h can hold one more
+    // of its rentals than 24 / lane_hours; count that many so the base
+    // never trips the daily cap.
+    let lane_ms = s.lane_hours * HOUR_MS as f64 - HANDOVER_MS as f64;
+    let per_day = (DAY_MS as f64 / lane_ms.max(1.0)).ceil();
+    let cheapest = listing
+        .iter()
+        .filter(|r| r.ths > 0.0 && r.sats_per_th_day > 0.0)
+        .map(|r| s.with_fee(r.sats_per_th_day))
+        .fold(f64::INFINITY, f64::min);
+    let budget = s.max_sats_per_day as f64 * BASE_SHARE;
+    if s.lanes == 0 || budget <= 0.0 || !cheapest.is_finite() {
+        return 0.0;
+    }
+    // Daily cost of the lanes' rigs for `total`; `None` if a lane has no rig
+    // to pick.
+    let cost = |total: f64| -> Option<f64> {
+        let mut sum = 0.0;
+        for ths in lane_sizes(total, s.lanes) {
+            let (lo, hi) = lane_range(ths);
+            sum += cx.pick_capped(lo, hi, s.lane_hours).ok()?.1 as f64;
+        }
+        Some(sum * per_day)
+    };
+    let fits = |t: f64| cost(t).is_some_and(|c| c <= budget);
+    // A lane's rig is at least its size / √2, at no less than the cheapest
+    // price, so past this total the lanes cost more than the budget.
+    let top = budget / (cheapest * per_day * s.lane_hours / 24.0) * std::f64::consts::SQRT_2;
+    // Listings leave gaps, so cost jumps with the total: walk totals down
+    // in 2 % steps and take the first that every lane can rent in budget.
+    let mut t = top;
+    while t >= 1.0 {
+        if fits(t) {
+            // Whole TH/s, rounded down, so the sizes read cleanly.
+            return if fits(t.floor()) { t.floor() } else { t };
+        }
+        t /= 1.02;
+    }
+    // Nothing fits: what the budget would buy at the cheapest price, so
+    // the card says which size is missing or which limit stops it.
+    (budget / (cheapest * per_day * s.lane_hours / 24.0)).floor()
+}
+
+/// Rig sizes taken for a base rig of `ths`: `ths/√2 < size <= ths·√2`, so
+/// the ranges of doubling neighbours meet without overlapping.
+pub fn lane_range(ths: f64) -> (f64, f64) {
+    (
+        ths / std::f64::consts::SQRT_2,
+        ths * std::f64::consts::SQRT_2,
+    )
 }
 
 /// Smallest power of two TH/s at or above `ths` (at least 1).
@@ -582,10 +673,13 @@ pub fn step(
     };
 
     // Base lanes.
-    let lane_ths = s.base_ths / s.lanes as f64;
-    if lane_ths > 0.0 {
+    st.base_ths = size_base(s, listing);
+    let sizes = lane_sizes(st.base_ths, s.lanes);
+    st.lane_ths = sizes.clone();
+    if !sizes.is_empty() {
         let stagger = s.lane_hours * HOUR_MS as f64 / s.lanes as f64;
         for lane in 0..s.lanes {
+            let lane_ths = sizes[lane as usize];
             if now < origin + (lane as f64 * stagger) as u64 {
                 continue;
             }
@@ -599,13 +693,12 @@ pub fn step(
             if last_end.is_some_and(|end| end > now + HANDOVER_MS) {
                 continue;
             }
-            let got = cx
-                .pick(lane_ths / 2.0, lane_ths * 2.0, s.lane_hours)
-                .map(|(rig, cost)| {
-                    let w = namer(&names);
-                    names.insert(w.clone());
-                    cx.rental(purpose.clone(), &rig, cost, s.lane_hours, now, w)
-                });
+            let (lo, hi) = lane_range(lane_ths);
+            let got = cx.pick(lo, hi, s.lane_hours).map(|(rig, cost)| {
+                let w = namer(&names);
+                names.insert(w.clone());
+                cx.rental(purpose.clone(), &rig, cost, s.lane_hours, now, w)
+            });
             add(purpose, lane_ths, got, &mut out);
         }
     }
@@ -634,12 +727,26 @@ pub fn step(
                 })
                 .sum::<f64>();
         let gap = need - have;
+        // Cheapest delivered price with the fee, sats per TH/s per day.
+        let going = listing
+            .iter()
+            .filter(|r| r.ths > 0.0 && r.sats_per_th_day > 0.0)
+            .filter(|r| r.sats_per_th_day <= s.max_sats_per_th_day)
+            .map(|r| s.with_fee(r.effective_price(s)))
+            .fold(f64::INFINITY, f64::min);
+        let budget_for_gap_sats = (gap > 0.01 && going.is_finite())
+            .then(|| {
+                let sats = gap * going * s.finish_within_hours / 24.0;
+                (sats / (1.0 - BASE_SHARE)).ceil() as u64
+            })
+            .filter(|b| *b > s.max_sats_per_day);
         st.last_check = Some(Check {
             at_ms: now,
             backlog_tih: inp.backlog_tih,
             need_ths: need,
             have_ths: have,
             gap_ths: gap.max(0.0),
+            budget_for_gap_sats,
         });
         let mut left = gap;
         let mut n = 0;
@@ -751,11 +858,10 @@ mod tests {
             f(&mut s);
             s.validate().unwrap_err()
         };
-        assert!(bad(|s| s.lanes = 0).contains("lanes"));
         assert!(bad(|s| s.lane_hours = 0.0).contains("lane_hours"));
         assert!(bad(|s| s.check_every_hours = 30.0).contains("check_every"));
         assert!(bad(|s| s.finish_within_hours = f64::NAN).contains("finish_within"));
-        assert!(bad(|s| s.base_ths = -1.0).contains("base_ths"));
+        assert!(bad(|s| s.lanes = 11).contains("lanes"));
         assert!(bad(|s| s.max_extra_rigs = 51).contains("max_extra_rigs"));
         assert!(bad(|s| s.max_sats_per_th_day = 0.0).contains("max_sats_per_th_day"));
         assert!(bad(|s| s.fee_bps = 10_001).contains("fee_bps"));
@@ -861,9 +967,15 @@ mod tests {
 
     #[test]
     fn lanes_start_staggered_and_hand_over() {
-        let s = on();
+        let s = Settings {
+            max_sats_per_day: 18_000,
+            ..on()
+        };
         let mut st = State::default();
-        let m = market();
+        // Rigs of the three base sizes, 16, 32 and 64 TH/s.
+        let m: Vec<ListedRig> = (0..15)
+            .map(|i| rig(400 + i, 16.0 * 2f64.powi((i % 3) as i32), 60.0))
+            .collect();
         let mut n = namer();
         let t0 = 1_000 * HOUR_MS;
         let e = step(&s, &mut st, t0, &Inputs::default(), &m, &mut n);
@@ -871,8 +983,9 @@ mod tests {
         let r = rents(&e);
         assert_eq!(r.len(), 1, "only lane 0 at the start");
         assert_eq!(r[0].purpose, Purpose::Lane { lane: 0 });
-        assert_eq!(r[0].ths, 32.0);
+        assert_eq!(r[0].ths, 16.0, "lane 0 is the smallest");
         assert_eq!(r[0].hours, 6.0);
+        assert_eq!(st.lane_ths.len(), 3);
         // Lane 1 starts 2 h later, lane 2 after 4 h.
         let e = step(
             &s,
@@ -883,6 +996,7 @@ mod tests {
             &mut n,
         );
         assert_eq!(rents(&e)[0].purpose, Purpose::Lane { lane: 1 });
+        assert_eq!(rents(&e)[0].ths, 32.0);
         rent_all(&mut st, t0 + 2 * HOUR_MS, &e);
         let e = step(
             &s,
@@ -893,6 +1007,7 @@ mod tests {
             &mut n,
         );
         assert_eq!(rents(&e)[0].purpose, Purpose::Lane { lane: 2 });
+        assert_eq!(rents(&e)[0].ths, 64.0);
         rent_all(&mut st, t0 + 4 * HOUR_MS, &e);
         // Nothing new mid-rental.
         let e = step(
@@ -938,10 +1053,7 @@ mod tests {
 
     #[test]
     fn backlog_check_rents_the_gap_in_doubling_sizes() {
-        let s = Settings {
-            base_ths: 0.0,
-            ..on()
-        };
+        let s = Settings { lanes: 0, ..on() };
         let mut st = State::default();
         let mut m: Vec<ListedRig> = (0..20).map(|i| rig(200 + i, 16.0, 95.0)).collect();
         m.push(rig(300, 190.0, 51.9));
@@ -982,10 +1094,7 @@ mod tests {
 
     #[test]
     fn no_backlog_rents_no_extras() {
-        let s = Settings {
-            base_ths: 0.0,
-            ..on()
-        };
+        let s = Settings { lanes: 0, ..on() };
         let mut st = State::default();
         let e = step(&s, &mut st, 0, &Inputs::default(), &market(), &mut namer());
         assert!(e.is_empty());
@@ -993,9 +1102,59 @@ mod tests {
     }
 
     #[test]
+    fn redemption_rentals_lapse_and_spend_falls_back_to_the_base() {
+        let s = Settings {
+            lanes: 1,
+            max_sats_per_day: 18_000,
+            ..on()
+        };
+        let mut m: Vec<ListedRig> = (0..20).map(|i| rig(200 + i, 16.0, 60.0)).collect();
+        m.push(rig(300, 100.0, 55.0));
+        let mut st = State::default();
+        let mut n = namer();
+        let t0 = 1_000 * HOUR_MS;
+        let busy = Inputs {
+            backlog_tih: 200e12 * 6.0 * 3_600.0 / TIH,
+            ..Inputs::default()
+        };
+        let e = step(&s, &mut st, t0, &busy, &m, &mut n);
+        rent_all(&mut st, t0, &e);
+        let extra = |st: &State, now| {
+            st.running(now)
+                .filter(|r| r.purpose == Purpose::Extra)
+                .count()
+        };
+        assert!(extra(&st, t0) > 0, "{e:?}");
+        // Work done: every pass after only renews the base lane.
+        let mut now = t0;
+        while now < t0 + 2 * DAY_MS {
+            now += 30 * 60_000;
+            let e = step(&s, &mut st, now, &Inputs::default(), &m, &mut n);
+            assert!(
+                rents(&e)
+                    .iter()
+                    .all(|r| r.purpose == Purpose::Lane { lane: 0 }),
+                "{e:?}"
+            );
+            rent_all(&mut st, now, &e);
+        }
+        assert_eq!(extra(&st, now), 0, "extras ran out, not renewed");
+        // A day on, only base rentals count against the budget.
+        let base: u64 = st
+            .rentals
+            .iter()
+            .filter(|r| r.start_ms + DAY_MS > now)
+            .inspect(|r| assert_eq!(r.purpose, Purpose::Lane { lane: 0 }))
+            .map(|r| r.cost_sats)
+            .sum();
+        assert_eq!(st.spent_24h(now), base);
+        assert!(base as f64 <= s.max_sats_per_day as f64 * BASE_SHARE);
+    }
+
+    #[test]
     fn daily_cap_stops_and_says_so() {
         let s = Settings {
-            base_ths: 0.0,
+            lanes: 0,
             max_sats_per_day: 2_000,
             ..on()
         };
@@ -1016,9 +1175,10 @@ mod tests {
 
     #[test]
     fn rental_and_price_caps_stop_and_say_so() {
+        // Half the budget keeps 5 rentals of 2,540 sats in a rolling day.
         let s = Settings {
             lanes: 1,
-            base_ths: 190.0,
+            max_sats_per_day: 26_000,
             ..on()
         };
         // Only a 190 TH/s rig for the lane: 6 h is 2,540 sats, under 3,000.
@@ -1066,10 +1226,7 @@ mod tests {
 
     #[test]
     fn extras_fall_back_to_any_size() {
-        let s = Settings {
-            base_ths: 0.0,
-            ..on()
-        };
+        let s = Settings { lanes: 0, ..on() };
         let m = vec![rig(1, 190.0, 51.9)];
         let mut st = State::default();
         let inp = Inputs {
@@ -1107,6 +1264,111 @@ mod tests {
             rent_all(&mut st, i * 7 * HOUR_MS, &e);
         }
         assert_eq!(st.log.len(), LOG_KEEP);
+    }
+
+    #[test]
+    fn lane_sizes_double_and_add_up() {
+        assert_eq!(lane_sizes(96.0, 2), vec![32.0, 64.0]);
+        let three = lane_sizes(96.0, 3);
+        assert!((three.iter().sum::<f64>() - 96.0).abs() < 1e-9);
+        assert!((three[1] / three[0] - 2.0).abs() < 1e-9);
+        assert!((three[2] / three[1] - 2.0).abs() < 1e-9);
+        assert_eq!(lane_sizes(96.0, 1), vec![96.0]);
+        assert!(lane_sizes(0.0, 3).is_empty());
+        assert!(lane_sizes(96.0, 0).is_empty());
+        // Neighbours' ranges meet: 32's top is 64's bottom.
+        assert!((lane_range(32.0).1 - lane_range(64.0).0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn base_is_what_the_budget_buys() {
+        let m: Vec<ListedRig> = (0..15)
+            .map(|i| rig(400 + i, 16.0 * 2f64.powi((i % 3) as i32), 60.0))
+            .collect();
+        // 16 + 32 + 64 TH/s at 60 is 1,730 sats per 6 h; 5 a rolling day
+        // is 8,650, half of an 18,000 budget.
+        let s = Settings {
+            max_sats_per_day: 18_000,
+            ..on()
+        };
+        let base = size_base(&s, &m);
+        let sizes = lane_sizes(base, 3);
+        for (size, want) in sizes.iter().zip([16.0, 32.0, 64.0]) {
+            let (lo, hi) = lane_range(*size);
+            assert!(lo < want && want <= hi, "{sizes:?}");
+        }
+        assert_eq!(base, base.floor(), "whole TH/s");
+        // Too small a budget buys no base rigs of those sizes.
+        let poor = Settings {
+            max_sats_per_day: 100,
+            ..on()
+        };
+        assert!(size_base(&poor, &m) < 16.0);
+        // No lanes, no budget or no rigs: no base.
+        assert_eq!(
+            size_base(
+                &Settings {
+                    lanes: 0,
+                    ..s.clone()
+                },
+                &m
+            ),
+            0.0
+        );
+        assert_eq!(
+            size_base(
+                &Settings {
+                    max_sats_per_day: 0,
+                    ..s.clone()
+                },
+                &m
+            ),
+            0.0
+        );
+        assert_eq!(size_base(&s, &[]), 0.0);
+        // The base renews through a whole day without the daily cap.
+        let mut st = State::default();
+        let mut n = namer();
+        let t0 = 1_000 * HOUR_MS;
+        for k in 0..60 {
+            let now = t0 + k * 30 * 60_000;
+            let e = step(&s, &mut st, now, &Inputs::default(), &m, &mut n);
+            assert!(stops(&e).is_empty(), "{k}: {e:?}");
+            rent_all(&mut st, now, &e);
+        }
+    }
+
+    #[test]
+    fn a_gap_says_what_budget_covers_it() {
+        let s = Settings {
+            lanes: 0,
+            max_sats_per_day: 1_000,
+            ..on()
+        };
+        let m = vec![rig(1, 100.0, 100.0)];
+        let mut st = State::default();
+        // 100 TH/s for 6 h.
+        let inp = Inputs {
+            backlog_tih: 100e12 * 6.0 * 3_600.0 / TIH,
+            ..Inputs::default()
+        };
+        let e = step(&s, &mut st, 0, &inp, &m, &mut namer());
+        assert!(matches!(stops(&e)[..], [Stop::DailyCap { .. }]), "{e:?}");
+        let c = st.last_check.clone().unwrap();
+        assert!((c.gap_ths - 100.0).abs() < 1e-6);
+        // 100 TH/s at 100 sats with the fee for 6 h is 2,575; twice that.
+        assert_eq!(c.budget_for_gap_sats, Some(5_150));
+        // No gap, no estimate.
+        let e = step(
+            &s,
+            &mut st,
+            10 * HOUR_MS,
+            &Inputs::default(),
+            &m,
+            &mut namer(),
+        );
+        assert!(e.is_empty());
+        assert_eq!(st.last_check.unwrap().budget_for_gap_sats, None);
     }
 
     #[test]
