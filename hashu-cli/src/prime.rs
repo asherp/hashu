@@ -126,6 +126,27 @@ pub fn info_json(cfg: Option<&expired::Config>, budget_tih: u64) -> Value {
     })
 }
 
+/// A primed redemption's priming, for its status: `started_ms` when the
+/// key's gate started (null before its first share), `primed_ms` once its
+/// work counts (null until then), `mine_tih` the work the pool didn't pay
+/// (the mine's cost), `max_hs` the priming rate and `cap_hs` the most the
+/// redemption takes now.
+pub fn status_json(p: &Prime) -> Value {
+    let started = p.trial.as_ref().map(|t| t.start_ms);
+    let primed = p
+        .proven
+        .as_ref()
+        .map(|q| q.at_ms + hashu_core::prime::GATE_MARGIN_MS);
+    json!({
+        "gate_s": GATE_MS / 1000,
+        "started_ms": started.or_else(|| primed.map(|t| t.saturating_sub(GATE_MS + hashu_core::prime::GATE_MARGIN_MS))),
+        "primed_ms": primed,
+        "mine_tih": p.unpaid_hashes as f64 / HASHES_PER_TIH as f64,
+        "max_hs": p.max_hps,
+        "cap_hs": p.cap_hps(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +173,25 @@ mod tests {
         // 2 PiH over 5 minutes: about 7.5 TH/s.
         assert_eq!(max_hps(DEFAULT_BUDGET_TIH), 7_505_999_378_950);
         assert_eq!(max_hps(0), 0);
+    }
+
+    #[test]
+    fn status_shows_the_gate_and_the_mines_cost() {
+        let mut p = Prime::new("p".into(), "w".into(), 8);
+        let v = status_json(&p);
+        assert!(v["started_ms"].is_null() && v["primed_ms"].is_null());
+        let h = HASHES_PER_TIH * 60;
+        p.judge(1_000, h);
+        assert_eq!(status_json(&p)["started_ms"], 1_000);
+        p.judge(1_000 + GATE_MS, h);
+        let v = status_json(&p);
+        assert_eq!(
+            v["primed_ms"],
+            1_000 + GATE_MS + hashu_core::prime::GATE_MARGIN_MS
+        );
+        assert_eq!(v["started_ms"], 1_000);
+        assert_eq!(v["mine_tih"], 120.0);
+        assert_eq!(v["gate_s"], 300);
     }
 
     #[test]

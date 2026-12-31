@@ -2537,6 +2537,9 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
             // far, from the efficiency stated for each share's rig; null
             // unless every share's rig had one.
             "delivered_efficiency": delivered_efficiency_json(s, rid, filled),
+            // The mine priming its new key at an ehash pool: null unless it
+            // is (see `crate::prime::status_json`).
+            "priming": r.prime.as_ref().map(crate::prime::status_json),
             "now_ms": now_ms(),
     }))
 }

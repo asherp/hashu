@@ -982,6 +982,70 @@ mod tests {
         assert!(next_event(&mut alice_events).await.is_none());
     }
 
+    fn signed(amount_tih: u64, sig: &str) -> String {
+        serde_json::json!({
+            "pool_url": POOL,
+            "worker_name": "rig1",
+            "amount_tih": amount_tih,
+            "pool_key_signature": sig,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_pool_key_signature_must_be_128_hex_characters() {
+        assert!(HashrateRequest::parse(&signed(1, &"ab".repeat(64))).is_ok());
+        for bad in ["ab", &"zz".repeat(64)] {
+            let e = HashrateRequest::parse(&signed(1, bad)).unwrap_err();
+            assert!(e.to_string().contains("pool_key_signature"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redemption_is_primed_only_when_the_check_says_so() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let check: PrimeCheck = Arc::new(move |ask: PrimeAsk| {
+            seen.lock().unwrap().push(ask.clone());
+            Box::pin(async move {
+                (ask.signature.starts_with("ab"))
+                    .then(|| Prime::new(ask.pool_url, ask.worker_name, 7))
+            })
+        });
+        let (m, ledger) = melter();
+        let m = m.with_primer(check);
+        assert!(format!("{m:?}").contains("Primer"));
+        let primed = signed(2, &"ab".repeat(64));
+        let paid = m
+            .make_payment(&HashrateMelter::unit(), custom(primed))
+            .await
+            .unwrap();
+        let id = parse_lookup_id(&paid.payment_lookup_id).unwrap();
+        let p = ledger.get(&id).unwrap().prime.unwrap();
+        assert_eq!(
+            (p.pool_url.as_str(), p.worker_name.as_str(), p.max_hps),
+            (POOL, "rig1", 7)
+        );
+        // Refused, or no signature: not primed, and no check without one.
+        for r in [signed(3, &"cd".repeat(64)), request(4)] {
+            let paid = m
+                .make_payment(&HashrateMelter::unit(), custom(r))
+                .await
+                .unwrap();
+            let id = parse_lookup_id(&paid.payment_lookup_id).unwrap();
+            assert!(ledger.get(&id).unwrap().prime.is_none());
+        }
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        // Without a primer a signature changes nothing.
+        let (plain, ledger) = melter();
+        let paid = plain
+            .make_payment(&HashrateMelter::unit(), custom(signed(5, &"ab".repeat(64))))
+            .await
+            .unwrap();
+        let id = parse_lookup_id(&paid.payment_lookup_id).unwrap();
+        assert!(ledger.get(&id).unwrap().prime.is_none());
+    }
+
     fn request(amount_tih: u64) -> String {
         serde_json::json!({
             "pool_url": POOL,

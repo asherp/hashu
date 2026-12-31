@@ -37,6 +37,7 @@ Standard Cashu NUT endpoints, so any Cashu wallet that handles a custom unit can
 - `POST /checkout/api/redeem-request`: for wallets without the `hashrate` melt. Send `{pool_url, worker_name, amount_tih, outputs?, stop_hash?}`, get a NUT-18 payment request (`creqA…`); paying it from any Cashu wallet opens the redemption
 - `POST /api/redeem` `{pool_url, worker_name, amount_tih?}`: the same redemption paid over HTTP 402 (NUT-24) with a `cashuB` token in the `X-Cashu` header
 - `GET /checkout/api/redemption/{id}`: a redemption's progress and delivered work; `/shares` and `/shares/rejected` list the shares mined for it, `/shares/ws` streams them as they happen
+- New key at an ehash pool (Hashpool), which pays a new key nothing for its first five minutes: when `/checkout/api/info` `prime_pool_keys.pools` lists the pool, add `pool_key_signature` (the key's quote-lookup signature at the pool's mint) to the `hashrate` melt request. If the pool's mint has no quotes for the key, the mine mines those five minutes itself; the redemption's `priming` shows it
 - [Reliability record API]({{ORIGIN}}/v1/hashu/reliability) and [NIP-05]({{ORIGIN}}/.well-known/nostr.json)
 {{#EPOCHS}}
 ## Epochs

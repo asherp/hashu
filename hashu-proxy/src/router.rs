@@ -2832,7 +2832,7 @@ fn pick_route(
             // rig too big (or not yet measured) would cost the mine more
             // than priming should, or send work its pool doesn't pay.
             let prime = prime_cap(r, &route);
-            let fits = match (inner.rate_caps.get(&r.id).is_some() || prime.is_some(), rig) {
+            let fits = match (inner.rate_caps.contains_key(&r.id) || prime.is_some(), rig) {
                 (true, Some(h)) => (load == 0 && prime.is_none_or(|c| h <= c)) || h <= room,
                 (true, None) => prime.is_none(),
                 _ => true,

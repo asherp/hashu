@@ -780,6 +780,25 @@ mod tests {
     }
 
     #[test]
+    fn keys_and_lookup_signatures_are_checked() {
+        let key = derive_key(&seed(), "https://mint.hashpool.dev", 0).unwrap();
+        let pk = pubkey_hex(&key);
+        let sig = lookup_signature(&key, MINT_PUB).unwrap();
+        assert!(lookup_signature_valid(&pk, MINT_PUB, &sig));
+        assert!(!lookup_signature_valid(&pk, "02aa", &sig));
+        assert!(!lookup_signature_valid(&pk, MINT_PUB, "zz"));
+        assert!(!lookup_signature_valid("02zz", MINT_PUB, &sig));
+        assert_eq!(
+            username_key(&format!("{}.hashu", pk.to_uppercase())),
+            Some(pk.clone())
+        );
+        assert_eq!(username_key(&pk), Some(pk.clone()));
+        assert_eq!(username_key("bob.rig"), None);
+        assert_eq!(username_key(&format!("04{}", &pk[2..])), None);
+        assert_eq!(username_key(&format!("{}zz", &pk[..64])), None);
+    }
+
+    #[test]
     fn lookup_signature_verifies() {
         let key = derive_key(&seed(), "https://mint.hashpool.dev", 0).unwrap();
         let sig = lookup_signature(&key, MINT_PUB).unwrap();
