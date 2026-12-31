@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+## 2026.1231.3
+
 - #338 Mine tells every pool it follows extranonce changes
   - Sends mining.extranonce.subscribe after authorize; Hashpool closed sessions without it
   - A change the rig can't follow ends the session instead of failing its shares
