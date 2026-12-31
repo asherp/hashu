@@ -91,6 +91,7 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 .panel { display: flex; flex-direction: column; gap: 16px; }
 .panel[hidden], .card[hidden] { display: none; }
 .panel > .cols { margin-bottom: -16px; }
+.group-h { font-size: 15px; color: var(--ink); text-transform: none; letter-spacing: 0; margin: 4px 0 -4px; }
 @media (max-width: 600px) { .tiles { gap: 8px; } .tile { padding: 8px 10px; } .tile b { font-size: 19px; } .tile small { font-size: 12px; } }
 .chart { position: relative; width: 100%; height: 240px; }
 .chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
@@ -257,6 +258,7 @@ td.num, th.num { text-align: right; }
     <button type="button" role="tab" id="tabbtn-redemptions" data-tab="redemptions">Redemptions <span class="count" id="tab-red-count" hidden></span></button>
     <button type="button" role="tab" id="tabbtn-sales" data-tab="sales">Sales</button>
     <button type="button" role="tab" id="tabbtn-stock" data-tab="stock">Stock</button>
+    <button type="button" role="tab" id="tabbtn-rentals" data-tab="rentals">Rentals</button>
     <button type="button" role="tab" id="tabbtn-planner" data-tab="planner" data-card="plan-card" hidden>Planner</button>
     <button type="button" role="tab" id="tabbtn-messages" data-tab="messages" data-card="inbox-card" hidden>Messages <span class="count" id="tab-inbox-unread" hidden></span></button>
     <button type="button" role="tab" id="tabbtn-prices" data-tab="prices">Prices</button>
@@ -470,9 +472,15 @@ td.num, th.num { text-align: right; }
       <p class="note">Rigs mining on this proxy for this mine (your own rigs, e.g. a Bitaxe) back a stock of TiH, the same rule supplier mines sell by. Every hour it is topped up to what the rigs produce within the horizon: their average hashrate (EWMA, half-life = horizon ÷ 2) × the horizon, less what the mine owes beyond its rentals. In between, only sales take it down, so the quantity on sale holds still while the hashrate moves; the checkout's delivery ETA moves instead. A top-up never takes away stock already listed; changing the horizon starts a new batch. Hashrate rented rigs already declare is not counted twice. Rigs that only mine to their home pool, or serve a supplier's mine, are not counted.</p>
     </section>
 
+  </div>
+</div>
+
+<div class="panel" id="tab-rentals" role="tabpanel" aria-labelledby="tabbtn-rentals" hidden>
+  <h2 class="group-h" id="h-grp-mrr">MiningRigRentals</h2>
+  <div class="cols" aria-labelledby="h-grp-mrr">
     <section class="card" aria-labelledby="h-mrr" id="mrr-card">
       <div class="card-head">
-        <h2 id="h-mrr">MiningRigRentals</h2>
+        <h2 id="h-mrr">Account</h2>
         <span class="pill rail" id="mrr-pill">not connected</span>
       </div>
       <dl class="kv" id="mrr"></dl>
@@ -548,9 +556,12 @@ td.num, th.num { text-align: right; }
       </div>
     </section>
 
+  </div>
+  <h2 class="group-h" id="h-grp-nh">NiceHash</h2>
+  <div class="cols" aria-labelledby="h-grp-nh">
     <section class="card" aria-labelledby="h-nh" id="nh-card">
       <div class="card-head">
-        <h2 id="h-nh">NiceHash</h2>
+        <h2 id="h-nh">Account</h2>
         <span class="pill rail" id="nh-pill">not set</span>
       </div>
       <dl class="kv" id="nh"></dl>
@@ -2545,7 +2556,7 @@ function renderAutorent () {
     ['Spent, 24 h', `${d.spent_24h_sats.toLocaleString()} of ${s.max_sats_per_day.toLocaleString()} sats`],
     ['Last check', !c ? '—' : `${HashuAmount.fmtHashes(c.backlog_tih)} waiting · needs ${fmtThs(c.need_ths)} TH/s, has ${fmtThs(c.have_ths)}` +
       (d.next_check_ms ? ` <span class="sub">next ${fmtHM(d.next_check_ms)}</span>` : '')],
-    ...(!d.has_key ? [['MRR key', 'Connect one in the MiningRigRentals card']] : []),
+    ...(!d.has_key ? [['MRR key', 'Connect one under Account']] : []),
     ...(!d.pool.saved ? [['Pool', 'Save the pool rentals mine into']] : []),
     ...(paused ? [['Auto purchase', `<span style="color:var(--bad)">paused after a refusal until ${fmtHM(paused)}</span>`]] : []),
     ...(d.error ? [['Error', `<span style="color:var(--bad)">${esc(d.error)}</span>`]] : []),
@@ -2831,7 +2842,7 @@ pollInbox()
 liveInbox()
 setInterval(pollInbox, 120000)
 window.addEventListener('resize', () => { drawRate(); drawRedemption(); drawPlan() })
-// Tabs, laid out like the operator app's (Overview, Redemptions, Sales, Stock, Planner,
+// Tabs, laid out like the operator app's (Overview, Redemptions, Sales, Stock, Rentals, Planner,
 // Messages, Prices). The tab lives in the URL hash so a reload or a
 // shared link keeps it. Planner and Messages only show while their card does.
 ;(function tabs () {
