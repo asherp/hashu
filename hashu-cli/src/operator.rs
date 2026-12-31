@@ -10,6 +10,8 @@
 //!   progress, proxy counters and the current hashrate.
 //! - `GET /api/hashrate?since=<unix ms>`: the hashrate series, and when
 //!   each rig was connected (`sessions`, recorded since `sessions_since_ms`).
+//! - `GET /api/hashrate/history?from=<unix ms>&step=<s>`: the same over a
+//!   longer span (up to 30 days, from the ops database), one sample per step.
 //! - `GET /api/track?id=<redemption id>`: one redemption's delivered work
 //!   over time (the current redemption without `id`).
 //! - `POST /api/controls`: `{ "issuance_paused": bool, "markup_bps": int,
@@ -1385,6 +1387,8 @@ pub struct OperatorState {
     pub waitlist: Option<Arc<crate::waitlist::Waitlist>>,
     /// MRR rental sync, whose credentials the GUI can change.
     pub mrr: Arc<crate::mrr_sync::MrrSync>,
+    /// Automatic MRR renting (`/api/autorent`).
+    pub autorent: Option<Arc<crate::autorent::AutoRent>>,
     /// NiceHash API key, which the GUI can set, check and clear.
     pub nicehash: Arc<crate::nicehash_settings::NiceHashSettings>,
     /// Operator login and cross-site request checks.
@@ -1395,6 +1399,10 @@ pub struct OperatorState {
     pub reliability: Option<Arc<crate::reliability::Reliability>>,
     /// Hourly supply rows for the dashboard's supply charts.
     pub supply: Option<Arc<crate::supply::SupplyHistory>>,
+    /// The ops database feed, for the hashrate chart's longer spans
+    /// (`/api/hashrate/history`). `None` without a database: only the
+    /// meter's last hour.
+    pub telemetry: Option<Arc<crate::telemetry::Telemetry>>,
 }
 
 /// Largest test mint in one go: 2^22 TiH (≈ 1,281 THH).
@@ -1416,12 +1424,14 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/scan.js", get(crate::checkout::scan_js))
         .route("/api/operator", get(operator))
         .route("/api/hashrate", get(hashrate))
+        .route("/api/hashrate/history", get(hashrate_history))
         .route("/api/track", get(track))
         .route("/api/controls", post(set_controls))
         .route("/api/test-mint", post(test_mint))
         .route("/api/test-redeem", post(test_redeem))
         .route("/api/capacity", get(capacity).post(set_capacity))
         .route("/api/mrr", get(mrr_status).post(set_mrr))
+        .route("/api/autorent", get(autorent_status).post(set_autorent))
         .route("/api/nicehash", get(nicehash_status).post(set_nicehash))
         .route("/api/plan", get(plan_status).post(set_plan))
         .route("/api/supply", get(supply_status))
@@ -1560,6 +1570,77 @@ async fn hashrate(State(s): State<Arc<OperatorState>>, uri: Uri) -> Json<Value> 
         "sessions": sessions,
         "sessions_since_ms": sessions_since,
     }))
+}
+
+/// Longest span `/api/hashrate/history` serves: what the ops database
+/// keeps ([`crate::telemetry::KEEP_DAYS`]).
+const HISTORY_SPAN_MS: u64 = crate::telemetry::KEEP_DAYS * 86_400_000;
+/// Fewest milliseconds between two history samples, so a span is at
+/// most a few thousand points.
+const HISTORY_MIN_STEP_MS: u64 = 1_000;
+const HISTORY_MAX_POINTS: u64 = 3_000;
+
+/// `GET /api/hashrate/history?from=<unix ms>&step=<s>`: the samples from
+/// `from` on, one per `step` seconds (raised so the span is at most
+/// [`HISTORY_MAX_POINTS`]), and the rig sessions in that span, for the
+/// hashrate chart's spans past the last hour. From the ops database;
+/// without one, the meter's last hour, thinned the same way.
+async fn hashrate_history(State(s): State<Arc<OperatorState>>, uri: Uri) -> Response {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+    let from = query_param(&uri, "from")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .max(now.saturating_sub(HISTORY_SPAN_MS));
+    let step_ms = query_param(&uri, "step")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * 1000.0) as u64)
+        .unwrap_or(60_000)
+        .max(HISTORY_MIN_STEP_MS)
+        .max(now.saturating_sub(from) / HISTORY_MAX_POINTS);
+    let h = match &s.telemetry {
+        Some(t) => match t.history(from, step_ms).await {
+            Ok(h) => h,
+            Err(e) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("ops database: {e:#}") })),
+                )
+                    .into_response()
+            }
+        },
+        None => {
+            let mut samples = s.meter.samples_since(from.saturating_sub(1));
+            // The first sample of each step, as the database query does.
+            samples.dedup_by_key(|x| x.t_ms / step_ms);
+            let (sessions, since) = match &s.control.router {
+                Some(r) => r.rig_sessions(from),
+                None => (Vec::new(), now),
+            };
+            crate::telemetry::History {
+                samples,
+                sessions: sessions
+                    .into_iter()
+                    .map(|mut x| {
+                        x.ip = None;
+                        x
+                    })
+                    .collect(),
+                sessions_since: since,
+            }
+        }
+    };
+    Json(json!({
+        "from_ms": from,
+        "step_s": step_ms as f64 / 1000.0,
+        "samples": h.samples,
+        "sessions": h.sessions,
+        "sessions_since_ms": h.sessions_since,
+    }))
+    .into_response()
 }
 
 async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
@@ -2876,6 +2957,41 @@ async fn set_capacity(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
     Json(json!(snap)).into_response()
 }
 
+async fn autorent_status(State(s): State<Arc<OperatorState>>) -> Response {
+    match &s.autorent {
+        Some(a) => Json(a.status(now_ms())).into_response(),
+        None => (StatusCode::NOT_FOUND, "automatic renting is not set up").into_response(),
+    }
+}
+
+/// `{ "rent": "<proposal>" }` rents that proposal now (the operator's OK);
+/// anything else is settings to change, e.g. `{ "auto": true }`.
+async fn set_autorent(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let Some(a) = &s.autorent else {
+        return (StatusCode::NOT_FOUND, "automatic renting is not set up").into_response();
+    };
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    if let Some(w) = v.get("rent") {
+        let Some(w) = w.as_str() else {
+            return bad("rent must be a proposal's name".into());
+        };
+        return match a.rent(w).await {
+            Ok(st) => Json(st).into_response(),
+            Err(e) => (StatusCode::CONFLICT, e).into_response(),
+        };
+    }
+    match a.set(&v) {
+        Ok(st) => {
+            tracing::info!(settings = %st["settings"], "operator changed automatic renting");
+            Json(st).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
 async fn mrr_status(State(s): State<Arc<OperatorState>>) -> Json<Value> {
     Json(json!(s.mrr.status()))
 }
@@ -3650,6 +3766,7 @@ mod tests {
         for tab in [
             "overview",
             "redemptions",
+            "sales",
             "stock",
             "planner",
             "messages",
@@ -3668,8 +3785,9 @@ mod tests {
         let body = &page
             [page.find("<nav class=\"tabs\"").expect("tab bar")..page.find("</main>").unwrap()];
         for card in [
-            "h-rate", "h-red", "h-list", "h-inbox", "h-plan", "h-supply", "h-ctl", "h-ehash",
-            "h-cap", "h-live", "h-mrr", "h-nh", "h-heat", "h-eff", "h-test", "h-obl", "h-proxy",
+            "h-rate", "h-red", "h-list", "h-sales", "h-inbox", "h-plan", "h-supply", "h-ctl",
+            "h-ehash", "h-cap", "h-live", "h-mrr", "h-nh", "h-heat", "h-eff", "h-test", "h-obl",
+            "h-proxy",
         ] {
             assert_eq!(
                 body.matches(&format!("aria-labelledby=\"{card}\"")).count(),

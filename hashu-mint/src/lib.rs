@@ -4,6 +4,7 @@
 //! See ARCHITECTURE.md §4.1, §5, §7.
 
 pub mod attestation;
+pub mod autorent;
 pub mod capacity;
 pub mod cbf;
 pub mod detail;

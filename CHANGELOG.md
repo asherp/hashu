@@ -7,6 +7,26 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #328 The mine proposes MRR rentals; you tap Rent to confirm
+  - Stock tab card: base hashrate and rigs, 3-hourly backlog check, caps in sats
+  - Auto purchase switch (off by default) rents within the caps without asking
+- #324 With more redemptions than rigs, they take turns
+  - A lone rig moves after 1 min to the order furthest behind schedule
+  - 5 min on pools that ignore our starting difficulty, or rigs that must reconnect to move
+  - SV2 pools hear the rig's real hashrate (was half)
+
+## 2026.1230.4
+
+- #325 Operator hashrate chart: a band per connection, spans up to 30 days
+  - Rentals sharing a worker show as mrr, mrr #2, mrr #3…
+  - Spans 6 h / 24 h / 7 d / 30 d from the saved history
+- #323 Operator dashboard: Sales has its own tab
+  - "Sales on" switch and epoch stop-selling moved there
+- #321 Rigs split between redemptions by size, slowest first
+  - Each order's share of hashrate ∝ its size, at most 5 min to finish
+  - Free rigs placed slowest first; replaces the half-done rule
+  - Checkout ETA: max(start + 5 min, amount ÷ hashrate); `delivery.min_run_s`
+
 ## 2026.1230.2
 
 - #318 Operator dashboard lists sales

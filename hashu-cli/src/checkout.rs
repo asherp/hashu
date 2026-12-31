@@ -1012,7 +1012,12 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
         // Seconds until a redemption opened now gets its first rig: 0 when
         // one is free, more when every rig is busy with earlier orders,
         // null when there is no estimate (no rigs, or no router).
-        "start_in_s": rig_queue.and_then(|q| q.new_order_start_s),
+        "start_in_s": rig_queue.as_ref().and_then(|q| q.new_order_start_s),
+        // The shortest a redemption runs: rigs are shared by redemption
+        // size, none faster than this. A new redemption finishes last of
+        // those open, so its ETA is about
+        // max(start_in_s + min_run_s, (queue + amount) / hashrate).
+        "min_run_s": hashu_proxy::router::TARGET_RUN.as_secs(),
         // Unix ms since every rig has been offline past DOWN_AFTER: the
         // mine refuses new redemptions until one reconnects. Null while up.
         "rigs_down_since_ms": s.rigs.as_ref().and_then(|r| r.down_since(None)),
@@ -3287,6 +3292,7 @@ mod tests {
             assert_eq!(v["delivery"]["hashrate_hs"], 1.5e12);
             assert_eq!(v["delivery"]["window_s"], 300);
             assert!(v["delivery"]["rigs_down_since_ms"].is_null(), "{v}");
+            assert_eq!(v["delivery"]["min_run_s"], 300);
         }
 
         #[tokio::test]
