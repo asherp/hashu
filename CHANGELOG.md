@@ -10,6 +10,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+- #338 Mine tells every pool it follows extranonce changes
+  - Sends mining.extranonce.subscribe after authorize; Hashpool closed sessions without it
+  - A change the rig can't follow ends the session instead of failing its shares
 
 ## 2026.1231.2
 

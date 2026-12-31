@@ -57,6 +57,14 @@ async fn proxy_passes_messages_and_commits_accepted_share() {
             .await
             .unwrap();
 
+        // The proxy announces it can follow a changed extranonce, for a
+        // miner that didn't. Refused, as a pool that doesn't know it would.
+        let xsub = read_line(&mut br).await;
+        pool_received.lock().await.push(xsub);
+        w.write_all(b"{\"id\":734000005,\"result\":null,\"error\":[20,\"Unknown method\",null]}\n")
+            .await
+            .unwrap();
+
         // pool-initiated set_difficulty + notify (no response expected)
         w.write_all(b"{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[1.0]}\n")
             .await
@@ -150,8 +158,9 @@ async fn proxy_passes_messages_and_commits_accepted_share() {
     let pool_lines = received_at_pool.lock().await;
     assert!(pool_lines[0].contains("mining.subscribe"));
     assert!(pool_lines[1].contains("mining.authorize"));
-    assert!(pool_lines[2].contains("mining.submit"));
+    assert!(pool_lines[2].contains("mining.extranonce.subscribe"));
     assert!(pool_lines[3].contains("mining.submit"));
+    assert!(pool_lines[4].contains("mining.submit"));
 
     proxy_handle.abort();
     let _ = metrics.connections_accepted.load(Ordering::Relaxed);
