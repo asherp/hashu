@@ -7,6 +7,17 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #337 Operator dashboard: Rentals tab
+  - MiningRigRentals (key, automatic renting) and NiceHash sections, moved off Stock
+- #336 With more redemptions than rigs, new ones wait in line
+  - A running redemption keeps a rig until it is filled (no more turns)
+  - Waiting ones go oldest first; spare rigs still shared after 10 s
+  - ETAs follow the line
+- #335 Rental card lists running and finished MRR rentals
+  - Includes rentals made by hand; the mine's own show their spell name
+- #334 Operator summary tiles scale hashes to TiH, PiH or EiH
+  - Available, Owed, Redemption remaining and Sold (per rail too)
+
 ## 2026.1231.1
 
 - #329 ETAs replay the mine's rig-sharing rules

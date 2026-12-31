@@ -3813,6 +3813,7 @@ mod tests {
             "redemptions",
             "sales",
             "stock",
+            "rentals",
             "planner",
             "messages",
             "prices",
@@ -3832,7 +3833,7 @@ mod tests {
         for card in [
             "h-rate", "h-red", "h-list", "h-sales", "h-inbox", "h-plan", "h-supply", "h-ctl",
             "h-ehash", "h-cap", "h-live", "h-mrr", "h-nh", "h-heat", "h-eff", "h-test", "h-obl",
-            "h-proxy",
+            "h-proxy", "h-ar",
         ] {
             assert_eq!(
                 body.matches(&format!("aria-labelledby=\"{card}\"")).count(),
@@ -3841,6 +3842,38 @@ mod tests {
             );
         }
         assert!(!page.contains("/*HASHU_AMOUNT_JS*/"));
+    }
+
+    /// MRR (key + automatic renting) and NiceHash live on the Rentals tab,
+    /// each under its own heading, not on Stock.
+    #[test]
+    fn rental_cards_sit_on_the_rentals_tab() {
+        let page = PAGE_HTML.as_str();
+        let panel = |tab: &str| {
+            let start = page.find(&format!("id=\"tab-{tab}\"")).expect(tab);
+            let rest = &page[start..];
+            &rest[..rest[1..]
+                .find("<div class=\"panel\"")
+                .map_or(rest.len(), |i| i + 1)]
+        };
+        let rentals = panel("rentals");
+        let mrr = rentals.find(">MiningRigRentals</h2>").expect("MRR heading");
+        let nh = rentals.find(">NiceHash</h2>").expect("NiceHash heading");
+        assert!(mrr < nh);
+        for card in ["h-mrr", "h-ar"] {
+            let at = rentals
+                .find(&format!("aria-labelledby=\"{card}\""))
+                .unwrap();
+            assert!(mrr < at && at < nh, "{card} under MiningRigRentals");
+        }
+        assert!(rentals.find("aria-labelledby=\"h-nh\"").unwrap() > nh);
+        let stock = panel("stock");
+        for card in ["h-mrr", "h-ar", "h-nh"] {
+            assert!(
+                !stock.contains(&format!("aria-labelledby=\"{card}\"")),
+                "{card} off Stock"
+            );
+        }
     }
 
     #[test]

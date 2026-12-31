@@ -829,7 +829,7 @@ async fn a_switch_without_a_hint_never_marks_the_pool() {
 }
 
 #[tokio::test]
-async fn a_pool_that_starts_below_the_hint_is_marked_for_longer_turns() {
+async fn a_pool_that_starts_below_the_hint_is_marked() {
     for (pool_diff, ignored) in [(1.0, true), ((1u64 << 19) as f64, false)] {
         let mut s = setup(PoolCfg {
             difficulty: pool_diff,
