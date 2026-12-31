@@ -55,7 +55,8 @@
 //! - `POST /api/backup-now`: ask the backup job to back up now.
 //! - `GET /api/mrr`: whether MRR rental sync is connected, from env or the
 //!   GUI, the key's last 4 characters and the rental filter (never the
-//!   secret). `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
+//!   secret). `POST /api/mrr/name-workers` gives rentals sharing a worker
+//!   on this mine spell names of their own. `POST /api/mrr`: `{ "key", "secret", "rental_ids"? }`
 //!   connects after one test call to MRR, `{ "rental_ids" }` changes the
 //!   filter, `{ "disconnect": true }` stops. Saved to `mrr.json` (0600) and
 //!   preferred over `MRR_API_KEY` on restart (see `crate::mrr_sync`).
@@ -1387,6 +1388,8 @@ pub struct OperatorState {
     pub waitlist: Option<Arc<crate::waitlist::Waitlist>>,
     /// MRR rental sync, whose credentials the GUI can change.
     pub mrr: Arc<crate::mrr_sync::MrrSync>,
+    /// Automatic MRR renting (`/api/autorent`).
+    pub autorent: Option<Arc<crate::autorent::AutoRent>>,
     /// NiceHash API key, which the GUI can set, check and clear.
     pub nicehash: Arc<crate::nicehash_settings::NiceHashSettings>,
     /// Operator login and cross-site request checks.
@@ -1429,6 +1432,8 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         .route("/api/test-redeem", post(test_redeem))
         .route("/api/capacity", get(capacity).post(set_capacity))
         .route("/api/mrr", get(mrr_status).post(set_mrr))
+        .route("/api/mrr/name-workers", post(name_mrr_workers))
+        .route("/api/autorent", get(autorent_status).post(set_autorent))
         .route("/api/nicehash", get(nicehash_status).post(set_nicehash))
         .route("/api/plan", get(plan_status).post(set_plan))
         .route("/api/supply", get(supply_status))
@@ -2954,6 +2959,41 @@ async fn set_capacity(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
     Json(json!(snap)).into_response()
 }
 
+async fn autorent_status(State(s): State<Arc<OperatorState>>) -> Response {
+    match &s.autorent {
+        Some(a) => Json(a.status(now_ms())).into_response(),
+        None => (StatusCode::NOT_FOUND, "automatic renting is not set up").into_response(),
+    }
+}
+
+/// `{ "rent": "<proposal>" }` rents that proposal now (the operator's OK);
+/// anything else is settings to change, e.g. `{ "auto": true }`.
+async fn set_autorent(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
+    let Some(a) = &s.autorent else {
+        return (StatusCode::NOT_FOUND, "automatic renting is not set up").into_response();
+    };
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")),
+    };
+    if let Some(w) = v.get("rent") {
+        let Some(w) = w.as_str() else {
+            return bad("rent must be a proposal's name".into());
+        };
+        return match a.rent(w).await {
+            Ok(st) => Json(st).into_response(),
+            Err(e) => (StatusCode::CONFLICT, e).into_response(),
+        };
+    }
+    match a.set(&v) {
+        Ok(st) => {
+            tracing::info!(settings = %st["settings"], "operator changed automatic renting");
+            Json(st).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
 async fn mrr_status(State(s): State<Arc<OperatorState>>) -> Json<Value> {
     Json(json!(s.mrr.status()))
 }
@@ -3026,6 +3066,38 @@ async fn set_mrr(State(s): State<Arc<OperatorState>>, body: Bytes) -> Response {
     let st = s.mrr.status();
     tracing::info!(key = ?st.key_hint, rental_ids = ?st.rental_ids, "operator set MRR credentials");
     Json(json!(st)).into_response()
+}
+
+/// `POST /api/mrr/name-workers`: give each followed rental sharing a
+/// worker on this mine a spell name of its own (see [`crate::mrr_sync::MrrSync::name_workers`]),
+/// so the hashrate chart can tell the rentals apart. Changes the rentals on
+/// MRR; the operator presses it.
+async fn name_mrr_workers(State(s): State<Arc<OperatorState>>) -> Response {
+    let host = s.info.stratum.as_ref().map(|a| a.host.clone());
+    // Stratum users seen here in the last hour: a pool with one of these
+    // workers is this mine's, whatever host the rental names.
+    let users: std::collections::HashSet<String> = match &s.control.router {
+        Some(r) => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default();
+            r.rig_sessions(now.saturating_sub(3_600_000))
+                .0
+                .into_iter()
+                .map(|x| x.rig)
+                .collect()
+        }
+        None => Default::default(),
+    };
+    match s
+        .mrr
+        .name_workers(host.as_deref(), &users, crate::rig_names::pick)
+        .await
+    {
+        Ok(named) => Json(json!({ "rentals": named, "mrr": s.mrr.status() })).into_response(),
+        Err(e) => bad(e),
+    }
 }
 
 async fn nicehash_status(State(s): State<Arc<OperatorState>>) -> Json<Value> {
@@ -3456,6 +3528,13 @@ async fn operator_json(s: &OperatorState) -> anyhow::Result<Value> {
         .as_ref()
         .map(|r| r.rigs_by_redemption())
         .unwrap_or_default();
+    // When each open one should be filled under the router's rules.
+    let finish_in = s
+        .control
+        .router
+        .as_ref()
+        .map(|r| r.finish_times())
+        .unwrap_or_default();
     let redemptions: Vec<Value> = s
         .control
         .ledger
@@ -3491,6 +3570,10 @@ async fn operator_json(s: &OperatorState) -> anyhow::Result<Value> {
                 "change_tih": r.is_finished().then(|| r.change_tih()),
                 "opened_ms": t.map(|t| t.opened_ms),
                 "completed_ms": t.and_then(|t| t.completed_ms),
+                // Seconds until it should be filled, sharing the rigs with
+                // the other open orders as the router does; null while
+                // paused, finished or without an estimate.
+                "finish_in_s": finish_in.get(&r.id),
                 // Rigs routed to it now, with their hashrate estimate
                 // (null until a rig has enough shares).
                 "rigs": rigs_on.get(&r.id).map(|v| v.iter().map(|(rig, hs)| json!({

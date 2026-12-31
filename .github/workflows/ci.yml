@@ -47,21 +47,19 @@ jobs:
     runs-on: ubuntu-latest
     # The ops-database tests (hashu-cli telemetry) run against this; they
     # skip themselves when HASHU_TEST_OPS_DB is unset, as on a laptop.
-    # Docker's official image via AWS's mirror: Docker Hub refuses
-    # unauthenticated pulls when it rate-limits runners.
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd pg_isready --health-interval 5s
-          --health-timeout 5s --health-retries 10
+    # The runner's own PostgreSQL (preinstalled on ubuntu-latest), so no
+    # registry pull: AWS's mirror and Docker Hub both refuse pulls when
+    # rate-limited ("Data limit exceeded").
     env:
       HASHU_TEST_OPS_DB: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
+
+      - name: Start PostgreSQL
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres';"
+          pg_isready -h localhost
 
       - name: Install protoc (cdk-signatory build script)
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler

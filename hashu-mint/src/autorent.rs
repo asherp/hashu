@@ -1,0 +1,1133 @@
+//! Automatic MiningRigRentals renting: what the mine should rent.
+//!
+//! Proposes rentals so the mine always has a small base of hashrate and
+//! clears waiting redemptions in time:
+//!
+//! - **Base lanes.** `lanes` staggered rentals of `lane_hours` each split one
+//!   base of `base_ths` between them, so they cost what one rental of the same
+//!   total would. When a lane's rental is about to end, its next one starts.
+//!   With nothing to redeem the base mines into the default pool.
+//! - **Backlog check.** Every `check_every_hours` it compares the hashrate
+//!   needed to finish the waiting redeemed work within `finish_within_hours`
+//!   with what is there, and rents the gap for that long, in doubling sizes
+//!   over at most `max_extra_rigs` rigs.
+//! - **Limits.** A price cap per TH/s per day, a cost cap per rental and a cost
+//!   cap per rolling 24 h. A rental a limit stops is logged as stopped, with the
+//!   limit that stopped it.
+//!
+//! Rigs are ranked by effective price: asking price over the share of the
+//! advertised hashrate a rig is expected to deliver (its RPI score, or
+//! `new_rig_delivery` for a rig with no score yet).
+//!
+//! Nothing here talks to MRR. [`step`] proposes; the caller rents a proposal
+//! (after the operator confirms it, or by itself with [`Settings::auto`]) and
+//! records it with [`State::rented`], so lanes renew and spend adds up.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+/// Hashes in one TiH.
+const TIH: f64 = (1u64 << 40) as f64;
+/// Hashes in one PiH.
+const PIH: f64 = (1u64 << 50) as f64;
+const HOUR_MS: u64 = 3_600_000;
+const DAY_MS: u64 = 24 * HOUR_MS;
+/// A lane's next rental is planned this long before the running one ends.
+pub const HANDOVER_MS: u64 = 10 * 60_000;
+/// MRR's smallest charge for a rental: 0.000001 BTC.
+pub const MIN_RENTAL_SATS: f64 = 100.0;
+/// Log entries kept.
+pub const LOG_KEEP: usize = 500;
+
+/// A rental started this recently may not be mining yet, so the backlog
+/// check counts it on top of the live hashrate.
+pub const CONNECT_MS: u64 = 15 * 60_000;
+
+/// The operator's settings. Every number is a setting.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Rent proposals without asking. Off by default: each rental waits for
+    /// the operator to confirm it.
+    pub auto: bool,
+    /// Base hashrate kept rented in total, TH/s, split over the lanes.
+    pub base_ths: f64,
+    pub lanes: u32,
+    pub lane_hours: f64,
+    pub check_every_hours: f64,
+    pub finish_within_hours: f64,
+    pub max_extra_rigs: u32,
+    /// Highest asking price taken, sats per TH/s per day.
+    pub max_sats_per_th_day: f64,
+    pub max_sats_per_rental: u64,
+    pub max_sats_per_day: u64,
+    /// MRR's renter fee on top of the price, basis points.
+    pub fee_bps: u32,
+    /// Share of advertised hashrate assumed for a rig with no RPI score.
+    pub new_rig_delivery: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto: false,
+            base_ths: 96.0,
+            lanes: 3,
+            lane_hours: 6.0,
+            check_every_hours: 3.0,
+            finish_within_hours: 6.0,
+            max_extra_rigs: 10,
+            max_sats_per_th_day: 120.0,
+            max_sats_per_rental: 3_000,
+            max_sats_per_day: 15_000,
+            fee_bps: 300,
+            new_rig_delivery: 0.8,
+        }
+    }
+}
+
+impl Settings {
+    /// `Err` names the first setting out of range.
+    pub fn validate(&self) -> Result<(), String> {
+        let hours = |name: &str, h: f64| {
+            if h.is_finite() && h > 0.0 && h <= 24.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be over 0 and at most 24 hours"))
+            }
+        };
+        if !(self.base_ths.is_finite() && self.base_ths >= 0.0) {
+            return Err("base_ths must be 0 or more".into());
+        }
+        if !(1..=10).contains(&self.lanes) {
+            return Err("lanes must be 1 to 10".into());
+        }
+        hours("lane_hours", self.lane_hours)?;
+        hours("check_every_hours", self.check_every_hours)?;
+        hours("finish_within_hours", self.finish_within_hours)?;
+        if self.max_extra_rigs > 50 {
+            return Err("max_extra_rigs must be at most 50".into());
+        }
+        if !(self.max_sats_per_th_day.is_finite() && self.max_sats_per_th_day > 0.0) {
+            return Err("max_sats_per_th_day must be over 0".into());
+        }
+        if self.fee_bps > 10_000 {
+            return Err("fee_bps must be at most 10000".into());
+        }
+        if !(self.new_rig_delivery > 0.0 && self.new_rig_delivery <= 1.0) {
+            return Err("new_rig_delivery must be over 0 and at most 1".into());
+        }
+        Ok(())
+    }
+
+    /// Price with MRR's fee, sats per TH/s per day.
+    fn with_fee(&self, sats_per_th_day: f64) -> f64 {
+        sats_per_th_day * (1.0 + self.fee_bps as f64 / 10_000.0)
+    }
+}
+
+/// One rig from MRR's public listing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ListedRig {
+    pub id: u64,
+    pub ths: f64,
+    pub sats_per_th_day: f64,
+    pub min_hours: f64,
+    pub max_hours: f64,
+    /// MRR's reliability score, 0–100; `None` for a rig with no history.
+    pub rpi: Option<f64>,
+}
+
+impl ListedRig {
+    /// Share of advertised hashrate expected.
+    pub fn delivery(&self, s: &Settings) -> f64 {
+        match self.rpi {
+            Some(r) if r.is_finite() => (r / 100.0).clamp(0.5, 1.0),
+            _ => s.new_rig_delivery,
+        }
+    }
+
+    /// Asking price per delivered TH/s per day.
+    pub fn effective_price(&self, s: &Settings) -> f64 {
+        self.sats_per_th_day / self.delivery(s)
+    }
+
+    /// Whole sats for `hours`, with the fee and MRR's minimum charge.
+    pub fn cost_sats(&self, hours: f64, s: &Settings) -> u64 {
+        let base = (self.ths * self.sats_per_th_day * hours / 24.0).max(MIN_RENTAL_SATS);
+        (base * (1.0 + s.fee_bps as f64 / 10_000.0)).ceil() as u64
+    }
+
+    fn fits(&self, hours: f64) -> bool {
+        self.min_hours <= hours + 1e-9 && hours <= self.max_hours + 1e-9
+    }
+}
+
+/// msat per PiH of a rig's asking price with the fee, per delivered hash.
+pub fn msat_per_pih(sats_per_th_day_with_fee: f64) -> f64 {
+    // 1 TH/s for a day is 86,400e12 hashes.
+    sats_per_th_day_with_fee * 1_000.0 / (86_400e12 / PIH)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Purpose {
+    Lane { lane: u32 },
+    Extra,
+}
+
+/// A proposed or made rental.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rental {
+    #[serde(flatten)]
+    pub purpose: Purpose,
+    pub rig_id: u64,
+    pub ths: f64,
+    pub delivery: f64,
+    pub hours: f64,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub cost_sats: u64,
+    pub sats_per_th_day: f64,
+    /// Delivered cost with fee, msat per PiH.
+    pub msat_per_pih: f64,
+    /// Costs more per hash than the mine sells for.
+    pub above_sale_price: bool,
+    /// Rig part of the worker name, e.g. `mrr-accio-lumos`. Also names the
+    /// proposal.
+    pub worker: String,
+    /// MRR's rental id, once rented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrr_id: Option<String>,
+    /// The saved pool and pool profile made for it on MRR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+}
+
+impl Rental {
+    fn running(&self, now: u64) -> bool {
+        self.start_ms <= now && now < self.end_ms
+    }
+}
+
+/// Why a wanted rental was not proposed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Stop {
+    /// No listed rig of a fitting size and length.
+    NoRig,
+    /// Every fitting rig asks more than the price cap.
+    PriceCap { cheapest_sats_per_th_day: f64 },
+    /// Every fitting rig under the price cap costs more than one rental may.
+    RentalCap { cheapest_cost_sats: u64 },
+    /// The rental would take the last 24 h over the daily cap.
+    DailyCap { spent_sats: u64, cost_sats: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Outcome {
+    /// Waiting to be rented.
+    Propose(Rental),
+    /// A limit stopped it.
+    Stopped {
+        #[serde(flatten)]
+        purpose: Purpose,
+        wanted_ths: f64,
+        #[serde(flatten)]
+        stop: Stop,
+    },
+    /// Rented on MRR (log only).
+    Rented(Rental),
+    /// MRR refused it (log only).
+    Failed {
+        #[serde(flatten)]
+        purpose: Purpose,
+        worker: String,
+        ths: f64,
+        error: String,
+    },
+}
+
+impl Outcome {
+    pub fn purpose(&self) -> &Purpose {
+        match self {
+            Outcome::Propose(r) | Outcome::Rented(r) => &r.purpose,
+            Outcome::Stopped { purpose, .. } | Outcome::Failed { purpose, .. } => purpose,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub at_ms: u64,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+/// The last backlog check's numbers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub at_ms: u64,
+    pub backlog_tih: f64,
+    /// Hashrate that finishes the backlog in time, TH/s.
+    pub need_ths: f64,
+    /// Delivered hashrate expected over that time, TH/s.
+    pub have_ths: f64,
+    pub gap_ths: f64,
+}
+
+/// What the planner remembers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    /// When lane 0 first started; lane i starts `i/lanes` of a lane later.
+    pub origin_ms: Option<u64>,
+    pub last_check: Option<Check>,
+    /// Rentals made, kept a day past their end for the daily spend.
+    pub rentals: Vec<Rental>,
+    /// The last pass's proposals and stops. Extras stay until the next
+    /// backlog check; lanes are worked out again every pass.
+    pub proposals: Vec<Entry>,
+    /// Rentals made and refused, newest last.
+    pub log: Vec<Entry>,
+}
+
+impl State {
+    /// Sats of rentals started in the 24 h before `now`.
+    pub fn spent_24h(&self, now: u64) -> u64 {
+        self.rentals
+            .iter()
+            .filter(|r| r.start_ms + DAY_MS > now)
+            .map(|r| r.cost_sats)
+            .sum()
+    }
+
+    pub fn running(&self, now: u64) -> impl Iterator<Item = &Rental> {
+        self.rentals.iter().filter(move |r| r.running(now))
+    }
+
+    /// When the next backlog check is due.
+    pub fn next_check_ms(&self, s: &Settings) -> Option<u64> {
+        self.last_check
+            .as_ref()
+            .map(|c| c.at_ms + (s.check_every_hours * HOUR_MS as f64) as u64)
+    }
+
+    /// The proposal named `worker`, if it may still be rented at `now`:
+    /// under the per-rental and daily caps, on a rig not already rented.
+    pub fn rentable(&self, s: &Settings, now: u64, worker: &str) -> Result<Rental, String> {
+        let r = self
+            .proposals
+            .iter()
+            .find_map(|e| match &e.outcome {
+                Outcome::Propose(r) if r.worker == worker => Some(r.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| format!("no proposal {worker}"))?;
+        if r.cost_sats > s.max_sats_per_rental {
+            return Err(format!(
+                "{} sats is over the per-rental cap of {}",
+                r.cost_sats, s.max_sats_per_rental
+            ));
+        }
+        let spent = self.spent_24h(now);
+        if spent + r.cost_sats > s.max_sats_per_day {
+            return Err(format!(
+                "{} sats would take the last 24 h over the daily cap of {} ({spent} spent)",
+                r.cost_sats, s.max_sats_per_day
+            ));
+        }
+        if self.running(now).any(|x| x.rig_id == r.rig_id) {
+            return Err(format!("rig {} is already rented", r.rig_id));
+        }
+        Ok(r)
+    }
+
+    /// Record proposal `r` as rented at `now`: it leaves the proposals and
+    /// counts as running and spent.
+    pub fn rented(&mut self, now: u64, mut r: Rental) -> Rental {
+        self.proposals
+            .retain(|e| !matches!(&e.outcome, Outcome::Propose(p) if p.worker == r.worker));
+        r.end_ms = now + (r.hours * HOUR_MS as f64) as u64;
+        r.start_ms = now;
+        self.rentals.push(r.clone());
+        self.push_log(Entry {
+            at_ms: now,
+            outcome: Outcome::Rented(r.clone()),
+        });
+        r
+    }
+
+    /// Record that MRR refused proposal `r`; it leaves the proposals.
+    pub fn failed(&mut self, now: u64, r: &Rental, error: String) {
+        self.proposals
+            .retain(|e| !matches!(&e.outcome, Outcome::Propose(p) if p.worker == r.worker));
+        self.push_log(Entry {
+            at_ms: now,
+            outcome: Outcome::Failed {
+                purpose: r.purpose.clone(),
+                worker: r.worker.clone(),
+                ths: r.ths,
+                error,
+            },
+        });
+    }
+
+    fn push_log(&mut self, e: Entry) {
+        self.log.push(e);
+        if self.log.len() > LOG_KEEP {
+            let drop = self.log.len() - LOG_KEEP;
+            self.log.drain(..drop);
+        }
+    }
+}
+
+/// What the mine knows right now.
+#[derive(Clone, Debug, Default)]
+pub struct Inputs {
+    /// Redeemed work not yet delivered, TiH.
+    pub backlog_tih: f64,
+    /// Hashrate on the mine's own orders now, TH/s.
+    pub live_ths: f64,
+    /// The mine's sale price, msat per PiH, if known.
+    pub sale_msat_per_pih: Option<f64>,
+}
+
+/// Picks a worker name not in the set it is given.
+pub type Namer<'a> = dyn FnMut(&HashSet<String>) -> String + 'a;
+
+struct Ctx<'a> {
+    s: &'a Settings,
+    listing: &'a [ListedRig],
+    sale: Option<f64>,
+    used: HashSet<u64>,
+    spent: u64,
+}
+
+impl Ctx<'_> {
+    /// Cheapest fitting rig with `lo < ths <= hi`, under every limit.
+    fn pick(&self, lo: f64, hi: f64, hours: f64) -> Result<(ListedRig, u64), Stop> {
+        let mut fit: Vec<&ListedRig> = self
+            .listing
+            .iter()
+            .filter(|r| !self.used.contains(&r.id))
+            .filter(|r| r.ths > lo && r.ths <= hi && r.fits(hours))
+            .filter(|r| r.ths > 0.0 && r.sats_per_th_day > 0.0)
+            .collect();
+        if fit.is_empty() {
+            return Err(Stop::NoRig);
+        }
+        fit.sort_by(|a, b| {
+            a.effective_price(self.s)
+                .total_cmp(&b.effective_price(self.s))
+                .then(a.id.cmp(&b.id))
+        });
+        let priced: Vec<&ListedRig> = fit
+            .iter()
+            .copied()
+            .filter(|r| r.sats_per_th_day <= self.s.max_sats_per_th_day)
+            .collect();
+        if priced.is_empty() {
+            let cheapest = fit
+                .iter()
+                .map(|r| r.sats_per_th_day)
+                .fold(f64::INFINITY, f64::min);
+            return Err(Stop::PriceCap {
+                cheapest_sats_per_th_day: cheapest,
+            });
+        }
+        let Some((rig, cost)) = priced
+            .iter()
+            .map(|r| (*r, r.cost_sats(hours, self.s)))
+            .find(|(_, c)| *c <= self.s.max_sats_per_rental)
+        else {
+            let cheapest = priced
+                .iter()
+                .map(|r| r.cost_sats(hours, self.s))
+                .min()
+                .unwrap_or(0);
+            return Err(Stop::RentalCap {
+                cheapest_cost_sats: cheapest,
+            });
+        };
+        if self.spent + cost > self.s.max_sats_per_day {
+            return Err(Stop::DailyCap {
+                spent_sats: self.spent,
+                cost_sats: cost,
+            });
+        }
+        Ok((rig.clone(), cost))
+    }
+
+    /// A rig in size class `class` (`class/2 < ths <= class`); if none is
+    /// listed, the next class up, and so on; then any smaller rig. A limit
+    /// that stops the first class found is the answer.
+    fn pick_sized(&self, class: f64, hours: f64) -> Result<(ListedRig, u64), Stop> {
+        let biggest = self.listing.iter().map(|r| r.ths).fold(0.0, f64::max);
+        let mut c = class;
+        while c / 2.0 < biggest {
+            match self.pick(c / 2.0, c, hours) {
+                Err(Stop::NoRig) => c *= 2.0,
+                other => return other,
+            }
+        }
+        self.pick(0.0, class, hours)
+    }
+
+    fn rental(
+        &mut self,
+        purpose: Purpose,
+        rig: &ListedRig,
+        cost: u64,
+        hours: f64,
+        start: u64,
+        worker: String,
+    ) -> Rental {
+        self.used.insert(rig.id);
+        self.spent += cost;
+        let price = msat_per_pih(self.s.with_fee(rig.sats_per_th_day)) / rig.delivery(self.s);
+        Rental {
+            purpose,
+            rig_id: rig.id,
+            ths: rig.ths,
+            delivery: rig.delivery(self.s),
+            hours,
+            start_ms: start,
+            end_ms: start + (hours * HOUR_MS as f64) as u64,
+            cost_sats: cost,
+            sats_per_th_day: rig.sats_per_th_day,
+            msat_per_pih: price,
+            above_sale_price: self.sale.is_some_and(|p| price > p),
+            worker,
+            mrr_id: None,
+            pool_id: None,
+            profile_id: None,
+        }
+    }
+}
+
+/// Smallest power of two TH/s at or above `ths` (at least 1).
+pub fn size_class(ths: f64) -> f64 {
+    if ths <= 1.0 {
+        1.0
+    } else {
+        2f64.powi(ths.log2().ceil() as i32)
+    }
+}
+
+/// One planning pass at `now`: replaces [`State::proposals`] and returns
+/// them. Lanes whose rental ends within [`HANDOVER_MS`] (or that have none)
+/// get a proposal; a due backlog check proposes extras for the gap.
+pub fn step(
+    s: &Settings,
+    st: &mut State,
+    now: u64,
+    inp: &Inputs,
+    listing: &[ListedRig],
+    namer: &mut Namer<'_>,
+) -> Vec<Entry> {
+    st.rentals.retain(|r| r.end_ms + DAY_MS > now);
+    let origin = *st.origin_ms.get_or_insert(now);
+    let due = st.next_check_ms(s).is_none_or(|t| now >= t);
+    // Extras from the last check stay until the next one.
+    let kept: Vec<Entry> = if due {
+        Vec::new()
+    } else {
+        st.proposals
+            .iter()
+            .filter(|e| *e.outcome.purpose() == Purpose::Extra)
+            .cloned()
+            .collect()
+    };
+    let kept_rentals = || {
+        kept.iter().filter_map(|e| match &e.outcome {
+            Outcome::Propose(r) => Some(r),
+            _ => None,
+        })
+    };
+    let mut cx = Ctx {
+        s,
+        listing,
+        sale: inp.sale_msat_per_pih,
+        used: st
+            .running(now)
+            .map(|r| r.rig_id)
+            .chain(kept_rentals().map(|r| r.rig_id))
+            .collect(),
+        spent: st.spent_24h(now) + kept_rentals().map(|r| r.cost_sats).sum::<u64>(),
+    };
+    let mut names: HashSet<String> = st
+        .rentals
+        .iter()
+        .map(|r| r.worker.clone())
+        .chain(kept_rentals().map(|r| r.worker.clone()))
+        .collect();
+    let mut out = Vec::new();
+    let add = |purpose: Purpose, wanted: f64, got: Result<Rental, Stop>, out: &mut Vec<Entry>| {
+        out.push(Entry {
+            at_ms: now,
+            outcome: match got {
+                Ok(r) => Outcome::Propose(r),
+                Err(stop) => Outcome::Stopped {
+                    purpose,
+                    wanted_ths: wanted,
+                    stop,
+                },
+            },
+        });
+    };
+
+    // Base lanes.
+    let lane_ths = s.base_ths / s.lanes as f64;
+    if lane_ths > 0.0 {
+        let stagger = s.lane_hours * HOUR_MS as f64 / s.lanes as f64;
+        for lane in 0..s.lanes {
+            if now < origin + (lane as f64 * stagger) as u64 {
+                continue;
+            }
+            let purpose = Purpose::Lane { lane };
+            let last_end = st
+                .rentals
+                .iter()
+                .filter(|r| r.purpose == purpose)
+                .map(|r| r.end_ms)
+                .max();
+            if last_end.is_some_and(|end| end > now + HANDOVER_MS) {
+                continue;
+            }
+            let got = cx
+                .pick(lane_ths / 2.0, lane_ths * 2.0, s.lane_hours)
+                .map(|(rig, cost)| {
+                    let w = namer(&names);
+                    names.insert(w.clone());
+                    cx.rental(purpose.clone(), &rig, cost, s.lane_hours, now, w)
+                });
+            add(purpose, lane_ths, got, &mut out);
+        }
+    }
+    let mut extras = Vec::new();
+
+    // Backlog check.
+    if due {
+        let window_ms = s.finish_within_hours * HOUR_MS as f64;
+        let need = inp.backlog_tih * TIH / (window_ms / 1_000.0) / 1e12;
+        let share = |r: &Rental, from: u64, end: u64| {
+            let span = end.saturating_sub(from) as f64;
+            r.ths * r.delivery * (span / window_ms).min(1.0)
+        };
+        // Live hashrate, rentals too new to be mining yet, and this pass's
+        // lane proposals.
+        let have = inp.live_ths
+            + st.running(now)
+                .filter(|r| r.start_ms + CONNECT_MS > now)
+                .map(|r| share(r, now, r.end_ms))
+                .sum::<f64>()
+            + out
+                .iter()
+                .filter_map(|e| match &e.outcome {
+                    Outcome::Propose(r) => Some(share(r, r.start_ms, r.end_ms)),
+                    _ => None,
+                })
+                .sum::<f64>();
+        let gap = need - have;
+        st.last_check = Some(Check {
+            at_ms: now,
+            backlog_tih: inp.backlog_tih,
+            need_ths: need,
+            have_ths: have,
+            gap_ths: gap.max(0.0),
+        });
+        let mut left = gap;
+        let mut n = 0;
+        while left > 0.01 && n < s.max_extra_rigs {
+            let per = left / (s.max_extra_rigs - n) as f64;
+            let class = size_class(per);
+            let hours = s.finish_within_hours;
+            let got = cx.pick_sized(class, hours).map(|(rig, cost)| {
+                let w = namer(&names);
+                names.insert(w.clone());
+                cx.rental(Purpose::Extra, &rig, cost, hours, now, w)
+            });
+            match got {
+                Ok(r) => {
+                    left -= r.ths * r.delivery;
+                    add(Purpose::Extra, class, Ok(r), &mut extras);
+                    n += 1;
+                }
+                Err(stop) => {
+                    add(Purpose::Extra, left, Err(stop), &mut extras);
+                    break;
+                }
+            }
+        }
+    }
+
+    out.extend(kept);
+    out.extend(extras);
+    st.proposals = out.clone();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rig(id: u64, ths: f64, price: f64) -> ListedRig {
+        ListedRig {
+            id,
+            ths,
+            sats_per_th_day: price,
+            min_hours: 3.0,
+            max_hours: 24.0,
+            rpi: Some(100.0),
+        }
+    }
+
+    fn on() -> Settings {
+        Settings::default()
+    }
+
+    /// Rent every proposal of a pass, as the operator would.
+    fn rent_all(st: &mut State, now: u64, e: &[Entry]) {
+        for r in rents(e) {
+            st.rented(now, r.clone());
+        }
+    }
+
+    fn namer() -> impl FnMut(&HashSet<String>) -> String {
+        let mut i = 0;
+        move |taken: &HashSet<String>| loop {
+            i += 1;
+            let w = format!("mrr-w{i}");
+            if !taken.contains(&w) {
+                return w;
+            }
+        }
+    }
+
+    fn rents(e: &[Entry]) -> Vec<&Rental> {
+        e.iter()
+            .filter_map(|e| match &e.outcome {
+                Outcome::Propose(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn stops(e: &[Entry]) -> Vec<&Stop> {
+        e.iter()
+            .filter_map(|e| match &e.outcome {
+                Outcome::Stopped { stop, .. } => Some(stop),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn market() -> Vec<ListedRig> {
+        let mut v: Vec<ListedRig> = (0..20).map(|i| rig(100 + i, 32.0, 62.8)).collect();
+        v.extend((0..20).map(|i| rig(200 + i, 8.0 * (1 + i % 4) as f64, 95.0)));
+        v.push(rig(300, 190.0, 51.9));
+        v
+    }
+
+    #[test]
+    fn defaults_are_asher_s_limits_and_ask_first() {
+        let s = Settings::default();
+        assert!(!s.auto);
+        assert_eq!(s.max_sats_per_day, 15_000);
+        assert_eq!(s.max_sats_per_rental, 3_000);
+        assert_eq!(s.lanes, 3);
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_names_the_bad_setting() {
+        let bad = |f: fn(&mut Settings)| {
+            let mut s = Settings::default();
+            f(&mut s);
+            s.validate().unwrap_err()
+        };
+        assert!(bad(|s| s.lanes = 0).contains("lanes"));
+        assert!(bad(|s| s.lane_hours = 0.0).contains("lane_hours"));
+        assert!(bad(|s| s.check_every_hours = 30.0).contains("check_every"));
+        assert!(bad(|s| s.finish_within_hours = f64::NAN).contains("finish_within"));
+        assert!(bad(|s| s.base_ths = -1.0).contains("base_ths"));
+        assert!(bad(|s| s.max_extra_rigs = 51).contains("max_extra_rigs"));
+        assert!(bad(|s| s.max_sats_per_th_day = 0.0).contains("max_sats_per_th_day"));
+        assert!(bad(|s| s.fee_bps = 10_001).contains("fee_bps"));
+        assert!(bad(|s| s.new_rig_delivery = 0.0).contains("new_rig_delivery"));
+    }
+
+    #[test]
+    fn proposals_wait_until_rented() {
+        let s = Settings { lanes: 1, ..on() };
+        let mut st = State::default();
+        let m = market();
+        let mut n = namer();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut n);
+        assert_eq!(rents(&e).len(), 1);
+        assert!(st.rentals.is_empty() && st.log.is_empty());
+        assert_eq!(st.spent_24h(1), 0);
+        // Not rented: proposed again next pass, under a new name.
+        let e2 = step(&s, &mut st, HOUR_MS, &Inputs::default(), &m, &mut n);
+        assert_eq!(rents(&e2).len(), 1);
+        let w = rents(&e2)[0].worker.clone();
+        let r = st.rentable(&s, HOUR_MS, &w).unwrap();
+        let got = st.rented(2 * HOUR_MS, r);
+        assert_eq!((got.start_ms, got.end_ms), (2 * HOUR_MS, 8 * HOUR_MS));
+        assert!(st.proposals.is_empty());
+        assert!(matches!(st.log[0].outcome, Outcome::Rented(_)));
+        assert!(st.spent_24h(2 * HOUR_MS) > 0);
+        assert!(st.rentable(&s, 0, &w).unwrap_err().contains("no proposal"));
+        // Running: no lane proposal until it is about to end.
+        let e = step(&s, &mut st, 3 * HOUR_MS, &Inputs::default(), &m, &mut n);
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn rentable_rechecks_caps_and_rig() {
+        let s = Settings { lanes: 1, ..on() };
+        let mut st = State::default();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &market(), &mut namer());
+        let w = rents(&e)[0].worker.clone();
+        let tight = Settings {
+            max_sats_per_rental: 10,
+            ..s.clone()
+        };
+        assert!(st
+            .rentable(&tight, 0, &w)
+            .unwrap_err()
+            .contains("per-rental"));
+        let day = Settings {
+            max_sats_per_day: 10,
+            ..s.clone()
+        };
+        assert!(st.rentable(&day, 0, &w).unwrap_err().contains("daily"));
+        let mut same = rents(&e)[0].clone();
+        same.worker = "other".into();
+        st.rentals.push(Rental {
+            end_ms: HOUR_MS,
+            ..same
+        });
+        assert!(st
+            .rentable(&s, 0, &w)
+            .unwrap_err()
+            .contains("already rented"));
+        // A refusal is logged and drops the proposal.
+        let r = rents(&e)[0].clone();
+        st.failed(1, &r, "rig busy".into());
+        assert!(st.proposals.is_empty());
+        assert!(matches!(&st.log[0].outcome, Outcome::Failed { error, .. } if error == "rig busy"));
+    }
+
+    #[test]
+    fn cost_has_fee_and_mrr_minimum() {
+        let s = Settings::default();
+        // 60 TH/s at 60 for 6 h = 900 sats + 3%.
+        assert_eq!(rig(1, 60.0, 60.0).cost_sats(6.0, &s), 927);
+        // Tiny rig: MRR charges at least 100 sats.
+        assert_eq!(rig(1, 0.5, 50.0).cost_sats(3.0, &s), 103);
+    }
+
+    #[test]
+    fn no_history_rig_is_priced_at_assumed_delivery() {
+        let s = Settings::default();
+        let mut r = rig(1, 32.0, 80.0);
+        r.rpi = None;
+        assert_eq!(r.delivery(&s), 0.8);
+        assert_eq!(r.effective_price(&s), 100.0);
+        r.rpi = Some(20.0);
+        assert_eq!(r.delivery(&s), 0.5);
+    }
+
+    #[test]
+    fn msat_per_pih_matches_plan_numbers() {
+        // 51.9 sats/TH/s/day + 3% ≈ 697 msat/PiH.
+        let m = msat_per_pih(51.9 * 1.03);
+        assert!((m - 696.6).abs() < 1.0, "{m}");
+    }
+
+    #[test]
+    fn size_classes_double() {
+        assert_eq!(size_class(0.2), 1.0);
+        assert_eq!(size_class(3.0), 4.0);
+        assert_eq!(size_class(8.0), 8.0);
+        assert_eq!(size_class(9.0), 16.0);
+    }
+
+    #[test]
+    fn lanes_start_staggered_and_hand_over() {
+        let s = on();
+        let mut st = State::default();
+        let m = market();
+        let mut n = namer();
+        let t0 = 1_000 * HOUR_MS;
+        let e = step(&s, &mut st, t0, &Inputs::default(), &m, &mut n);
+        rent_all(&mut st, t0, &e);
+        let r = rents(&e);
+        assert_eq!(r.len(), 1, "only lane 0 at the start");
+        assert_eq!(r[0].purpose, Purpose::Lane { lane: 0 });
+        assert_eq!(r[0].ths, 32.0);
+        assert_eq!(r[0].hours, 6.0);
+        // Lane 1 starts 2 h later, lane 2 after 4 h.
+        let e = step(
+            &s,
+            &mut st,
+            t0 + 2 * HOUR_MS,
+            &Inputs::default(),
+            &m,
+            &mut n,
+        );
+        assert_eq!(rents(&e)[0].purpose, Purpose::Lane { lane: 1 });
+        rent_all(&mut st, t0 + 2 * HOUR_MS, &e);
+        let e = step(
+            &s,
+            &mut st,
+            t0 + 4 * HOUR_MS,
+            &Inputs::default(),
+            &m,
+            &mut n,
+        );
+        assert_eq!(rents(&e)[0].purpose, Purpose::Lane { lane: 2 });
+        rent_all(&mut st, t0 + 4 * HOUR_MS, &e);
+        // Nothing new mid-rental.
+        let e = step(
+            &s,
+            &mut st,
+            t0 + 5 * HOUR_MS,
+            &Inputs::default(),
+            &m,
+            &mut n,
+        );
+        assert!(rents(&e).is_empty());
+        // 5 min before lane 0 ends, its next rental is proposed.
+        let e = step(
+            &s,
+            &mut st,
+            t0 + 6 * HOUR_MS - 5 * 60_000,
+            &Inputs::default(),
+            &m,
+            &mut n,
+        );
+        let r = rents(&e);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].purpose, Purpose::Lane { lane: 0 });
+        rent_all(&mut st, t0 + 6 * HOUR_MS - 5 * 60_000, &e);
+        // Every lane has its own rig and name.
+        let ids: HashSet<u64> = st.rentals.iter().map(|r| r.rig_id).collect();
+        let names: HashSet<&String> = st.rentals.iter().map(|r| &r.worker).collect();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(names.len(), 4);
+    }
+
+    #[test]
+    fn a_lane_that_ran_out_restarts_now() {
+        let s = Settings { lanes: 1, ..on() };
+        let mut st = State::default();
+        let m = market();
+        let mut n = namer();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut n);
+        rent_all(&mut st, 0, &e);
+        let e = step(&s, &mut st, 7 * HOUR_MS, &Inputs::default(), &m, &mut n);
+        assert_eq!(rents(&e)[0].start_ms, 7 * HOUR_MS);
+    }
+
+    #[test]
+    fn backlog_check_rents_the_gap_in_doubling_sizes() {
+        let s = Settings {
+            base_ths: 0.0,
+            ..on()
+        };
+        let mut st = State::default();
+        let mut m: Vec<ListedRig> = (0..20).map(|i| rig(200 + i, 16.0, 95.0)).collect();
+        m.push(rig(300, 190.0, 51.9));
+        // Enough work for ~100 TH/s over 6 h.
+        let tih = 100e12 * 6.0 * 3600.0 / TIH;
+        let inp = Inputs {
+            backlog_tih: tih,
+            live_ths: 4.0,
+            sale_msat_per_pih: Some(848.0),
+        };
+        let e = step(&s, &mut st, 0, &inp, &m, &mut namer());
+        let r = rents(&e);
+        assert_eq!(r.len(), 6, "{r:?}");
+        let got: f64 = r.iter().map(|r| r.ths * r.delivery).sum();
+        assert!(got + 4.0 >= 99.0, "{got}");
+        // 96 TH/s over 10 rigs is 9.6 each → the 16 TH/s class, not the big rig.
+        assert!(r.iter().all(|r| r.ths == 16.0), "{r:?}");
+        assert!(r
+            .iter()
+            .all(|r| r.purpose == Purpose::Extra && r.hours == 6.0));
+        // Small rigs at 95 cost more per hash than 848 msat/PiH.
+        assert!(r.iter().all(|r| r.above_sale_price));
+        let c = st.last_check.clone().unwrap();
+        assert!((c.need_ths - 100.0).abs() < 0.01);
+        assert_eq!(c.have_ths, 4.0);
+        // Not again until 3 h later: the same proposals stay.
+        let e2 = step(&s, &mut st, HOUR_MS, &inp, &m, &mut namer());
+        assert_eq!(e2, e);
+        // Rented: new rentals count until they are mining.
+        rent_all(&mut st, HOUR_MS, &e);
+        let e3 = step(&s, &mut st, HOUR_MS + 3 * HOUR_MS, &inp, &m, &mut namer());
+        assert!(
+            st.last_check.as_ref().unwrap().have_ths == 4.0,
+            "15 min passed"
+        );
+        assert!(!rents(&e3).is_empty());
+    }
+
+    #[test]
+    fn no_backlog_rents_no_extras() {
+        let s = Settings {
+            base_ths: 0.0,
+            ..on()
+        };
+        let mut st = State::default();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &market(), &mut namer());
+        assert!(e.is_empty());
+        assert_eq!(st.last_check.unwrap().gap_ths, 0.0);
+    }
+
+    #[test]
+    fn daily_cap_stops_and_says_so() {
+        let s = Settings {
+            base_ths: 0.0,
+            max_sats_per_day: 2_000,
+            ..on()
+        };
+        let mut st = State::default();
+        let tih = 400e12 * 6.0 * 3600.0 / TIH;
+        let inp = Inputs {
+            backlog_tih: tih,
+            ..Inputs::default()
+        };
+        let e = step(&s, &mut st, 0, &inp, &market(), &mut namer());
+        let planned: u64 = rents(&e).iter().map(|r| r.cost_sats).sum();
+        assert!(planned <= 2_000);
+        assert!(
+            matches!(stops(&e).last(), Some(Stop::DailyCap { .. })),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn rental_and_price_caps_stop_and_say_so() {
+        let s = Settings {
+            lanes: 1,
+            base_ths: 190.0,
+            ..on()
+        };
+        // Only a 190 TH/s rig for the lane: 6 h is 2,540 sats, under 3,000.
+        let m = vec![rig(1, 190.0, 51.9)];
+        let mut st = State::default();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut namer());
+        assert_eq!(rents(&e).len(), 1);
+        // A tighter per-rental cap stops it.
+        let s2 = Settings {
+            max_sats_per_rental: 2_000,
+            ..s.clone()
+        };
+        let mut st = State::default();
+        let e = step(&s2, &mut st, 0, &Inputs::default(), &m, &mut namer());
+        assert_eq!(
+            stops(&e),
+            vec![&Stop::RentalCap {
+                cheapest_cost_sats: 2_540
+            }]
+        );
+        // A lower price cap stops it too.
+        let s3 = Settings {
+            max_sats_per_th_day: 50.0,
+            ..s
+        };
+        let mut st = State::default();
+        let e = step(&s3, &mut st, 0, &Inputs::default(), &m, &mut namer());
+        assert_eq!(
+            stops(&e),
+            vec![&Stop::PriceCap {
+                cheapest_sats_per_th_day: 51.9
+            }]
+        );
+    }
+
+    #[test]
+    fn no_fitting_rig_is_logged() {
+        let s = Settings { lanes: 1, ..on() };
+        let mut long = rig(1, 96.0, 50.0);
+        long.min_hours = 12.0;
+        let mut st = State::default();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &[long], &mut namer());
+        assert_eq!(stops(&e), vec![&Stop::NoRig]);
+    }
+
+    #[test]
+    fn extras_fall_back_to_any_size() {
+        let s = Settings {
+            base_ths: 0.0,
+            ..on()
+        };
+        let m = vec![rig(1, 190.0, 51.9)];
+        let mut st = State::default();
+        let inp = Inputs {
+            backlog_tih: 2e12 * 6.0 * 3600.0 / TIH,
+            ..Inputs::default()
+        };
+        let e = step(&s, &mut st, 0, &inp, &m, &mut namer());
+        assert_eq!(rents(&e)[0].rig_id, 1);
+        assert!(!rents(&e)[0].above_sale_price);
+    }
+
+    #[test]
+    fn spend_and_rentals_roll_off_after_a_day() {
+        let s = Settings { lanes: 1, ..on() };
+        let mut st = State::default();
+        let m = market();
+        let mut n = namer();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut n);
+        rent_all(&mut st, 0, &e);
+        assert!(st.spent_24h(1) > 0);
+        assert_eq!(st.spent_24h(DAY_MS + 1), 0);
+        step(&s, &mut st, 2 * DAY_MS, &Inputs::default(), &m, &mut n);
+        assert!(st.rentals.is_empty());
+        assert!(!st.log.is_empty());
+    }
+
+    #[test]
+    fn log_is_capped() {
+        let s = Settings { lanes: 1, ..on() };
+        let mut st = State::default();
+        let mut n = namer();
+        let m = market();
+        for i in 0..(LOG_KEEP as u64 + 20) {
+            let e = step(&s, &mut st, i * 7 * HOUR_MS, &Inputs::default(), &m, &mut n);
+            rent_all(&mut st, i * 7 * HOUR_MS, &e);
+        }
+        assert_eq!(st.log.len(), LOG_KEEP);
+    }
+
+    #[test]
+    fn json_shape() {
+        let e = Entry {
+            at_ms: 5,
+            outcome: Outcome::Stopped {
+                purpose: Purpose::Lane { lane: 2 },
+                wanted_ths: 32.0,
+                stop: Stop::DailyCap {
+                    spent_sats: 1,
+                    cost_sats: 2,
+                },
+            },
+        };
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["outcome"], "stopped");
+        assert_eq!(v["kind"], "lane");
+        assert_eq!(v["lane"], 2);
+        assert_eq!(v["reason"], "daily_cap");
+        let back: Entry = serde_json::from_value(v).unwrap();
+        assert_eq!(back, e);
+    }
+}

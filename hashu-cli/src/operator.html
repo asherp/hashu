@@ -336,7 +336,7 @@ td.num, th.num { text-align: right; }
     <div class="row sub" id="red-meta">No redemption yet. A holder redeems by melting TiH with the <span class="mono">hashrate</span> method.</div>
     <div class="bar"><div id="red-bar" style="width:0%"></div></div>
     <div class="chart" id="c-red"></div>
-    <p class="note">Hashrate integrated since the redemption opened: the TiH the redeemer's pool has received (1 TiH = 2<sup>40</sup> hashes = 256 difficulty-1 shares). The dashed line is the amount redeemed. Its rate and ETA are the work over the trailing Average set on the hashrate chart (at least 1 min). Each connected rig serves one redemption at a time, so with two open they split the rigs between them, not each rig's hashrate: the rigs on this one are listed above.</p>
+    <p class="note">Hashrate integrated since the redemption opened: the TiH the redeemer's pool has received (1 TiH = 2<sup>40</sup> hashes = 256 difficulty-1 shares). The dashed line is the amount redeemed. Its rate is the work over the trailing Average set on the hashrate chart (at least 1 min); its ETA replays the rig-sharing rules with the open redemptions, if no more come in. Each connected rig serves one redemption at a time, so with two open they split the rigs between them, not each rig's hashrate: the rigs on this one are listed above.</p>
   </section>
 
   <section class="card" aria-labelledby="h-list">
@@ -493,7 +493,50 @@ td.num, th.num { text-align: right; }
           <button class="act primary" id="btn-mrr" type="button">Connect</button>
           <button class="act danger" id="btn-mrr-off" type="button" hidden>Disconnect</button>
         </div>
+        <div class="row" id="mrr-name-row" hidden>
+          <button class="act" id="btn-mrr-name" type="button" title="Give rentals sharing a worker name their own name on this mine, so the hashrate chart can tell them apart">Name workers by rental</button>
+          <span class="note" id="mrr-name-note"></span>
+        </div>
       </form>
+    </section>
+
+    <section class="card" aria-labelledby="h-ar" id="ar-card">
+      <div class="card-head">
+        <h2 id="h-ar">Automatic renting</h2>
+        <span class="pill rail" id="ar-pill">asks first</span>
+      </div>
+      <p class="note">Rents MiningRigRentals rigs for the base and for waiting redemptions. Each rental waits for your OK unless Auto purchase is on.</p>
+      <dl class="kv" id="ar-kv"></dl>
+      <div class="row">
+        <label>Base <input type="number" id="ar-base" step="1" min="0" max="100000"> TH/s</label>
+        <label>on <input type="number" id="ar-lanes" step="1" min="1" max="10"> rigs</label>
+        <label>Per rental <input type="number" id="ar-rental" step="100" min="0"> sats</label>
+        <label>Per day <input type="number" id="ar-day" step="1000" min="0"> sats</label>
+        <button class="act" id="btn-ar-save" type="button">Save</button>
+      </div>
+      <div class="row">
+        <label>Pool <input type="text" id="ar-url" placeholder="stratum+tcp://host:port" spellcheck="false"></label>
+        <label>Worker <input type="text" id="ar-user" placeholder="prefix" spellcheck="false" size="8"></label>
+        <label>Password <input type="password" id="ar-pass" autocomplete="off" size="8"></label>
+        <button class="act" id="btn-ar-pool" type="button">Save pool</button>
+      </div>
+      <div class="row">
+        <label class="switch"><input type="checkbox" id="ar-auto"><span class="knob"></span><span>Auto purchase</span></label>
+      </div>
+      <h3 class="sub-h">To rent</h3>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>For</th><th>Rig</th><th>Cost</th><th></th></tr></thead>
+          <tbody id="ar-props"></tbody>
+        </table>
+      </div>
+      <h3 class="sub-h">Rented</h3>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Time</th><th>Rig</th><th>Cost</th></tr></thead>
+          <tbody id="ar-rows"></tbody>
+        </table>
+      </div>
     </section>
 
     <section class="card" aria-labelledby="h-nh" id="nh-card">
@@ -1114,6 +1157,23 @@ async function pollHist (force) {
   }
 }
 
+// MRR rentals by the rig name of their worker here, when that worker is
+// one rental's alone (rentals still sharing a worker stay numbered).
+function rentalsByRig () {
+  const op = state.op || {}
+  const workers = (op.mrr && op.mrr.workers) || {}
+  const rentals = ((op.capacity && op.capacity.rentals) || []).filter((r) => r.source === 'mrr' && r.hours_left > 0)
+  const by = {}, seen = {}
+  for (const r of rentals) {
+    for (const w of new Set((workers[r.id] || []).map(rigName))) {
+      seen[w] = (seen[w] || 0) + 1
+      by[w] = r
+    }
+  }
+  for (const w in seen) if (seen[w] > 1) delete by[w]
+  return by
+}
+
 function drawRate () {
   const long = !!LONG_SPANS[state.span]
   const src = long ? ((state.hist && state.hist.span === state.span && state.hist.samples) || []) : state.samples
@@ -1132,7 +1192,9 @@ function drawRate () {
   const other = bySlot.filter((x) => x.k < 0).map((x) => x.n)
   // Offline: the rig has session records and none is open now.
   const hasSes = new Set((state.sessions || []).map((x) => rigName(x.rig)))
-  const series = own.map((x) => ({ name: x.n, color: `var(--s${x.k + 1})`, vals: rr.map((p) => p.rigs[x.n] || 0), off: rr.map((p) => !!p.off[x.n]), offline: hasSes.has(x.n) && !ew.live.has(x.n) }))
+  const rental = rentalsByRig()
+  const label = (n) => rental[n] ? rental[n].label || `MRR ${rental[n].id}` : n
+  const series = own.map((x) => ({ name: label(x.n), rented: rental[x.n] ? rental[x.n].ths * 1e12 : null, color: `var(--s${x.k + 1})`, vals: rr.map((p) => p.rigs[x.n] || 0), off: rr.map((p) => !!p.off[x.n]), offline: hasSes.has(x.n) && !ew.live.has(x.n) }))
   if (other.length) series.push({ name: `Other (${other.length} rigs)`, color: 'var(--s-other)', vals: rr.map((p) => other.reduce((a, n) => a + (p.rigs[n] || 0), 0)) })
   // Rates line up with the total only when both series have the same points.
   const stack = rr.length === pts.length ? { series } : null
@@ -1157,7 +1219,7 @@ function drawRate () {
   })
   // Legend: every rig in the span with its latest rate, or offline.
   $('rate-legend').innerHTML = stack && series.length
-    ? series.map((ser) => `<li><span class="sw" style="background:${ser.color}"></span><span class="nm" title="${esc(ser.name)}">${esc(ser.name)}</span><b>${ser.offline ? 'offline' : fmtRate(ser.vals[ser.vals.length - 1] || 0)}</b></li>`).join('')
+    ? series.map((ser) => `<li><span class="sw" style="background:${ser.color}"></span><span class="nm" title="${esc(ser.name)}">${esc(ser.name)}</span><b>${ser.offline ? 'offline' : fmtRate(ser.vals[ser.vals.length - 1] || 0)}</b>${ser.rented ? `<span class="sub">of ${fmtRate(ser.rented)}</span>` : ''}</li>`).join('')
     : ''
 }
 
@@ -1175,8 +1237,9 @@ function drawRedemption () {
   const done = pts.length ? pts[pts.length - 1][1] : 0
   // None while paused: it gets no hashrate until resumed.
   const sel = state.op && state.op.redemptions.find((r) => r.id === state.selected)
-  const projection = !t.completed_ms && !(sel && sel.paused_by) && rate > 0 && done < t.amount_tih
-    ? etaProjection(end, done, t.amount_tih, rate)
+  const left = sel ? sel.finish_in_s : null
+  const projection = !t.completed_ms && !(sel && sel.paused_by) && (rate > 0 || left != null) && done < t.amount_tih
+    ? etaProjection(end, done, t.amount_tih, rate, left)
     : null
   drawChart($('c-red'), {
     points: pts, xMin: t.opened_ms, xMax: Math.max(end, t.opened_ms + 60000), projection,
@@ -1190,8 +1253,9 @@ function drawRedemption () {
 
 // Where the TiH curve reaches the target at `rate` H/s: a point and a label
 // like "ETA 14:32 · ~5m left".
-function etaProjection (nowMs, doneTih, targetTih, rate) {
-  const secs = ((targetTih - doneTih) * HASHES_PER_TIH) / rate
+// `left` (the mine's finish estimate, seconds) wins over the rate.
+function etaProjection (nowMs, doneTih, targetTih, rate, left) {
+  const secs = left != null ? left : ((targetTih - doneTih) * HASHES_PER_TIH) / rate
   const t = nowMs + secs * 1000
   const clock = new Date(t).toLocaleTimeString([], secs > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
   return { t, v: targetTih, label: `ETA ${clock} · ~${fmtDur(secs)} left` }
@@ -1308,7 +1372,7 @@ function render () {
     for (const b of $('cap-limit').querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === mode)
     const rentalRow = (r, del) => `
       <tr style="cursor:default${r.hours_left <= 0 ? ';opacity:0.5' : ''}">
-        <td>${esc(r.label || r.id || 'rental')}${r.source === 'mrr' ? `<br><span class="sub">MRR ${esc(r.id)}</span>` : `<br><span class="sub">ends ${fmtEnd(r.end_ms)}</span>`}</td>
+        <td>${esc(r.label || r.id || 'rental')}${r.source === 'mrr' ? `<br><span class="sub">MRR ${esc(r.id)}${((op.mrr && op.mrr.workers) || {})[r.id] ? ` · <span class="mono">${esc(op.mrr.workers[r.id].join(', '))}</span>` : ''}</span>` : `<br><span class="sub">ends ${fmtEnd(r.end_ms)}</span>`}</td>
         <td>${fmtTih(r.ths, 2)}</td>
         <td>${r.hours_left > 0 ? fmtDur(r.hours_left * 3600) : 'ended'}</td>
         <td>${fmtTih(r.tih_left)}</td>
@@ -1358,10 +1422,11 @@ function render () {
     $('mrr-rows').innerHTML = mrr.length ? mrr.map((r) => rentalRow(r)).join('')
       : '<tr><td colspan="4" class="sub">No active rentals on the MRR account. Rent rigs pointed at this proxy and they appear here on the next sync.</td></tr>'
     $('mrr-note').innerHTML = cap.mrr_enabled
-      ? 'Active rentals come from the MRR API every minute. Paste a new key pair below to switch accounts.'
+      ? 'Active rentals come from the MRR API every minute. Paste a new key pair below to switch accounts. Rentals sharing one worker show on the hashrate chart as mrr, mrr #2…; <i>Name workers by rental</i> gives each its own spell name (needs the key\'s rent permission), so the chart shows each rental.'
       : 'Not connected. Paste an MRR API key and secret (MRR → Account → API Keys, read access to rentals) to count active rentals as capacity. They are checked with MRR, then saved on the mine (<span class="mono">mrr.json</span>), never shown again.'
     $('btn-mrr').textContent = acct.connected ? 'Save' : 'Connect'
     $('btn-mrr-off').hidden = !acct.connected
+    $('mrr-name-row').hidden = !acct.connected || !mrr.some((r) => r.hours_left > 0)
     if (!state.mrrDirty && document.activeElement !== $('mrr-ids')) $('mrr-ids').value = (acct.rental_ids || []).join(', ')
   }
   renderNicehash(op)
@@ -1410,7 +1475,7 @@ function render () {
   const sel = op.redemptions.find((r) => r.id === state.selected)
   if (sel) {
     const tr = trackRate(state.track)
-    const eta = sel.state === 'completed' ? 'done' : sel.state === 'settled' ? `settled: charged ${sel.spent_tih} TiH, ${sel.change_tih} TiH returned as change` : sel.paused_by ? `${pausedLabel(sel.paused_by).toLowerCase()}: no hashrate until resumed` : tr > 0 ? `ETA ${fmtDur((sel.remaining_tih * HASHES_PER_TIH) / tr)}` : 'waiting for shares'
+    const eta = sel.state === 'completed' ? 'done' : sel.state === 'settled' ? `settled: charged ${sel.spent_tih} TiH, ${sel.change_tih} TiH returned as change` : sel.paused_by ? `${pausedLabel(sel.paused_by).toLowerCase()}: no hashrate until resumed` : sel.finish_in_s != null ? `ETA ${fmtDur(sel.finish_in_s)}` : tr > 0 ? `ETA ${fmtDur((sel.remaining_tih * HASHES_PER_TIH) / tr)}` : 'waiting for shares'
     $('red-meta').innerHTML = `<span class="mono">${esc(shortId(sel.id))}</span> → <span class="mono">${esc(hostOf(sel.pool_url))}</span> as <b>${esc(sel.worker_name)}</b> · <b>${fmtTih(sel.filled_tih)}</b> of ${sel.amount_tih} TiH (${(sel.progress * 100).toFixed(1)}%) · ${fmtRate(tr)} <span class="sub">(${trackWindowS() / 60}-min avg)</span> · ${eta}`
       + (sel.state === 'completed' || sel.state === 'settled' ? '' : `<span class="sub" style="flex-basis:100%">${(sel.rigs || []).length ? `Rigs on it now: ${sel.rigs.map((g) => `${esc(rigName(g.rig))} ${g.hashrate_hs != null ? fmtRate(g.hashrate_hs) : '(rate pending)'}`).join(' · ')}` : 'No rig on it now'}</span>`)
       + ((sel.pool_tih || []).length > 1 ? `<br><span class="sub">By pool: ${sel.pool_tih.map((p) => `<span class="mono">${esc(hostOf(p.pool_url))}</span> as ${esc(p.worker_name)} ${p.tih} TiH`).join(' · ')}</span>` : '')
@@ -1758,6 +1823,18 @@ $('btn-mrr').addEventListener('click', () => {
   if (!key && !secret && !connected) return alertMsg('Enter the MRR API key and secret')
   if ((key && !secret) || (!key && secret)) return alertMsg('Enter both the MRR API key and secret')
   setMrr(key ? { key, secret, rental_ids: ids } : { rental_ids: ids }, $('btn-mrr'))
+})
+$('btn-mrr-name').addEventListener('click', async () => {
+  if (!confirm('On MRR, give each rental that shares a worker on this mine its own name (hashu.mrr → hashu.mrr-accio-lumos)? Password and other pools stay. MRR may reconnect those rigs.')) return
+  const btn = $('btn-mrr-name')
+  btn.disabled = true
+  try {
+    const r = await api('api/mrr/name-workers', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+    const n = (k) => r.rentals.filter((x) => x.result === k).length
+    const failed = r.rentals.filter((x) => x.result === 'failed')
+    $('mrr-name-note').textContent = [`${n('named')} named`, n('already') ? `${n('already')} kept` : '', n('no_pool_here') ? `${n('no_pool_here')} not on this mine` : '', failed.length ? `${failed.length} failed: ${failed[0].error}` : ''].filter(Boolean).join(' · ')
+    alertMsg('')
+  } catch (e) { alertMsg(e.message) } finally { btn.disabled = false; poll() }
 })
 $('btn-mrr-off').addEventListener('click', () => {
   if (!confirm('Stop syncing MRR rentals? Their capacity stops counting now, and stays off after a restart even if MRR_API_KEY is set.')) return
@@ -2414,6 +2491,105 @@ async function pollSales () {
 }
 pollSales()
 setInterval(pollSales, 30000)
+
+// ---- automatic renting ------------------------------------------------
+const arState = { data: null, dirty: false, armed: null }
+const AR_STOP = {
+  no_rig: () => 'No rig that size',
+  price_cap: (x) => `Price cap (cheapest ${x.cheapest_sats_per_th_day})`,
+  rental_cap: (x) => `Per-rental cap (cheapest ${x.cheapest_cost_sats.toLocaleString()} sats)`,
+  daily_cap: (x) => `Daily cap (needs ${x.cost_sats.toLocaleString()} sats)`,
+}
+function arFor (x) { return x.kind === 'lane' ? `Base rig ${x.lane + 1}` : 'Redemptions' }
+function arRig (x) { return `${fmtThs(x.ths)} TH/s · ${x.hours} h<br><span class="sub mono">${esc(x.worker)}</span>` }
+function arCost (x) { return `${x.cost_sats.toLocaleString()} sats<br><span class="sub">${Math.round(x.msat_per_pih)} msat/PiH${x.above_sale_price ? ', above sale price' : ''}</span>` }
+// Base cost a day at the going lane price (a proposal's, else a running rig's).
+function arBaseDay (d) {
+  const s = d.settings
+  if (!s.base_ths) return 'no base'
+  const lane = [...(d.proposals || []), ...(d.running || []).map((r) => ({ outcome: 'propose', ...r }))]
+    .find((x) => x.kind === 'lane' && x.sats_per_th_day)
+  if (!lane) return ''
+  const sats = s.base_ths * lane.sats_per_th_day * (1 + s.fee_bps / 10000)
+  return ` · about ${Math.round(sats).toLocaleString()} sats/day`
+}
+function renderAutorent () {
+  const d = arState.data
+  if (!d) return
+  const s = d.settings
+  const paused = d.paused_until_ms
+  $('ar-pill').textContent = !d.has_key ? 'no MRR key' : s.auto ? (paused ? 'auto paused' : 'auto purchase') : 'asks first'
+  $('ar-auto').checked = s.auto
+  if (!arState.dirty) {
+    $('ar-base').value = s.base_ths; $('ar-lanes').value = s.lanes
+    $('ar-rental').value = s.max_sats_per_rental; $('ar-day').value = s.max_sats_per_day
+    $('ar-url').value = d.pool.url || ''; $('ar-user').value = d.pool.user || ''
+    $('ar-pass').placeholder = d.pool.pass_set ? 'saved' : ''
+  }
+  const c = d.last_check
+  const base = s.base_ths ? `${fmtThs(s.base_ths)} TH/s on ${s.lanes} rig${s.lanes === 1 ? '' : 's'}, ${s.lane_hours} h each` : ''
+  $('ar-kv').innerHTML = kv([
+    ['Base', base + arBaseDay(d)],
+    ['Running', `${fmtThs(d.running_ths)} TH/s on ${(d.running || []).length} rentals`],
+    ['Spent, 24 h', `${d.spent_24h_sats.toLocaleString()} of ${s.max_sats_per_day.toLocaleString()} sats`],
+    ['Last check', !c ? '—' : `${HashuAmount.fmtHashes(c.backlog_tih)} waiting · needs ${fmtThs(c.need_ths)} TH/s, has ${fmtThs(c.have_ths)}` +
+      (d.next_check_ms ? ` <span class="sub">next ${fmtHM(d.next_check_ms)}</span>` : '')],
+    ...(!d.has_key ? [['MRR key', 'Connect one in the MiningRigRentals card']] : []),
+    ...(!d.pool.saved ? [['Pool', 'Save the pool rentals mine into']] : []),
+    ...(paused ? [['Auto purchase', `<span style="color:var(--bad)">paused after a refusal until ${fmtHM(paused)}</span>`]] : []),
+    ...(d.error ? [['Error', `<span style="color:var(--bad)">${esc(d.error)}</span>`]] : []),
+  ])
+  const busy = new Set(d.renting || [])
+  $('ar-props').innerHTML = (d.proposals || []).map((x) => {
+    if (x.outcome !== 'propose') {
+      return `<tr><td>${arFor(x)}</td><td>${fmtThs(x.wanted_ths)} TH/s wanted</td><td colspan="2"><span style="color:var(--bad)">${esc((AR_STOP[x.reason] || (() => x.reason))(x))}</span></td></tr>`
+    }
+    const armed = arState.armed === x.worker
+    const btn = busy.has(x.worker)
+      ? '<span class="sub">renting…</span>'
+      : `<button class="act${armed ? ' primary' : ''}" type="button" data-ar-rent="${esc(x.worker)}">${armed ? `Rent for ${x.cost_sats.toLocaleString()} sats?` : 'Rent'}</button>`
+    return `<tr><td>${arFor(x)}</td><td>${arRig(x)}</td><td>${arCost(x)}</td><td>${btn}</td></tr>`
+  }).join('') || '<tr><td colspan="4" class="sub">Nothing to rent.</td></tr>'
+  $('ar-rows').innerHTML = (d.log || []).map((x) => {
+    const ok = x.outcome === 'rented'
+    const cost = ok ? arCost(x) : `<span style="color:var(--bad)">${esc(x.error)}</span>`
+    const rig = ok ? arRig(x) : `${fmtThs(x.ths)} TH/s<br><span class="sub mono">${esc(x.worker)}</span>`
+    return `<tr><td style="white-space:nowrap">${fmtHM(x.at_ms)}<br><span class="sub">${arFor(x)}</span></td><td>${rig}</td><td>${cost}</td></tr>`
+  }).join('') || '<tr><td colspan="3" class="sub">Nothing yet.</td></tr>'
+}
+async function pollAutorent () {
+  try { arState.data = await api('api/autorent'); renderAutorent() } catch (e) { $('ar-card').hidden = true }
+}
+async function setAutorent (body, btn) {
+  if (btn) btn.disabled = true
+  try { arState.data = await postJson('api/autorent', body); arState.dirty = false; renderAutorent(); alertMsg('') } catch (e) { alertMsg(e.message); renderAutorent() } finally { if (btn) btn.disabled = false }
+}
+for (const id of ['ar-base', 'ar-lanes', 'ar-rental', 'ar-day', 'ar-url', 'ar-user', 'ar-pass']) $(id).addEventListener('input', () => { arState.dirty = true })
+$('btn-ar-save').addEventListener('click', () => setAutorent({
+  base_ths: Number($('ar-base').value), lanes: Number($('ar-lanes').value),
+  max_sats_per_rental: Number($('ar-rental').value), max_sats_per_day: Number($('ar-day').value),
+}, $('btn-ar-save')))
+$('btn-ar-pool').addEventListener('click', () => {
+  const pool = { url: $('ar-url').value, user: $('ar-user').value }
+  if ($('ar-pass').value) pool.pass = $('ar-pass').value
+  setAutorent({ pool }, $('btn-ar-pool')).then(() => { $('ar-pass').value = '' })
+})
+$('ar-auto').addEventListener('change', (e) => setAutorent({ auto: e.target.checked }))
+// Rent asks once more on the button itself, showing the cost.
+$('ar-props').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-ar-rent]')
+  if (!b) return
+  const w = b.dataset.arRent
+  if (arState.armed !== w) {
+    arState.armed = w; renderAutorent()
+    setTimeout(() => { if (arState.armed === w) { arState.armed = null; renderAutorent() } }, 6000)
+    return
+  }
+  arState.armed = null
+  setAutorent({ rent: w }, b)
+})
+pollAutorent()
+setInterval(pollAutorent, 30000)
 
 // ---- rig records (how long rig sessions with IPs are kept) --------------
 const rigRec = { data: null }

@@ -304,6 +304,15 @@ async fn start_core(
         checkout: checkout.clone(),
         waitlist: None,
         mrr,
+        autorent: Some(Arc::new(
+            hashu_cli::autorent::AutoRent::load(
+                None,
+                hashu_mint::oracle::mrr::MrrClient::with_base(mrr_base.into(), "sha256ab".into()),
+                Arc::new(|| None),
+                Some("stratum+tcp://mine.example:3335".into()),
+            )
+            .unwrap(),
+        )),
         nicehash: Arc::new(NiceHashSettings::load(mrr_base.into(), None, None).unwrap()),
         auth: Arc::new(auth),
         planner: None,
@@ -631,6 +640,11 @@ async fn mrr_plan_track_and_hashrate_answer_without_their_services() {
     let (code, v) = api.post("/api/mrr", json!({ "disconnect": true })).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(v["connected"], false);
+    assert!(v["workers"].as_object().unwrap().is_empty());
+    // Naming rental workers needs MRR connected.
+    let (code, v) = api.post("/api/mrr/name-workers", json!({})).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"], "MRR isn't connected.");
 
     // Epochs are off, so no planner.
     assert_eq!(api.get("/api/plan").await.0, StatusCode::NOT_FOUND);
@@ -2791,4 +2805,44 @@ async fn sales_list_paid_quotes_and_the_rentals_cost() {
     assert_eq!(v["all"]["tih"], 4, "{v}");
     assert_eq!(v["first_s"], sale["time_s"], "{v}");
     assert_eq!(v["rentals"]["sats_per_day"], 0.5 * 2.0 * 86_400.0, "{v}");
+}
+
+/// Automatic renting asks before each rental by default, takes its
+/// settings with checks, and is behind the operator login.
+#[tokio::test]
+async fn rental_settings_and_confirm() {
+    let mut api = start(true, None).await;
+    assert_eq!(api.get("/api/autorent").await.0, StatusCode::UNAUTHORIZED);
+    sign_in(&mut api).await;
+    let (code, v) = api.get("/api/autorent").await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["settings"]["auto"], false);
+    assert_eq!(v["settings"]["max_sats_per_day"], 15_000);
+    assert_eq!(v["settings"]["max_sats_per_rental"], 3_000);
+    assert_eq!(v["pool"]["url"], "stratum+tcp://mine.example:3335");
+    let (code, v) = api.post("/api/autorent", json!({ "lanes": 0 })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    let (code, _) = answer(api.req(reqwest::Method::POST, "/api/autorent").body("{")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    // Auto purchase needs the pool first.
+    let (code, _) = api.post("/api/autorent", json!({ "auto": true })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, v) = api
+        .post(
+            "/api/autorent",
+            json!({ "base_ths": 0.0, "lanes": 4,
+                    "pool": { "url": "stratum+tcp://mine.example:3335", "user": "hashu", "pass": "pw" } }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["settings"]["base_ths"], 0.0);
+    assert_eq!(v["settings"]["lanes"], 4);
+    assert_eq!(v["pool"]["pass_set"], true);
+    // Renting a proposal that isn't there is refused.
+    let (code, _) = api
+        .post("/api/autorent", json!({ "rent": "mrr-nope" }))
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, _) = api.post("/api/autorent", json!({ "rent": 5 })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
 }
