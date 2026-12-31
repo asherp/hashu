@@ -8,6 +8,9 @@ version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 - #330 Glossia 0.8 (voucher words unchanged)
+- #328 The mine proposes MRR rentals; you tap Rent to confirm
+  - Stock tab card: base hashrate and rigs, 3-hourly backlog check, caps in sats
+  - Auto purchase switch (off by default) rents within the caps without asking
 - #324 With more redemptions than rigs, they take turns
   - A lone rig moves after 1 min to the order furthest behind schedule
   - 5 min on pools that ignore our starting difficulty, or rigs that must reconnect to move
