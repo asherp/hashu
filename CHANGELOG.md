@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #329 ETAs replay the mine's rig-sharing rules
+  - Each running redemption gets its finish time from the mine
+  - Mine publishes an amount → ETA table for new ones
 - #331 Redeem box reads voucher words in any language the wallet offers
   - Czech, German, Korean, Latin, Sindarin as well as English
 - #330 Glossia 0.8 (voucher words unchanged)

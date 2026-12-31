@@ -336,7 +336,7 @@ td.num, th.num { text-align: right; }
     <div class="row sub" id="red-meta">No redemption yet. A holder redeems by melting TiH with the <span class="mono">hashrate</span> method.</div>
     <div class="bar"><div id="red-bar" style="width:0%"></div></div>
     <div class="chart" id="c-red"></div>
-    <p class="note">Hashrate integrated since the redemption opened: the TiH the redeemer's pool has received (1 TiH = 2<sup>40</sup> hashes = 256 difficulty-1 shares). The dashed line is the amount redeemed. Its rate and ETA are the work over the trailing Average set on the hashrate chart (at least 1 min). Each connected rig serves one redemption at a time, so with two open they split the rigs between them, not each rig's hashrate: the rigs on this one are listed above.</p>
+    <p class="note">Hashrate integrated since the redemption opened: the TiH the redeemer's pool has received (1 TiH = 2<sup>40</sup> hashes = 256 difficulty-1 shares). The dashed line is the amount redeemed. Its rate is the work over the trailing Average set on the hashrate chart (at least 1 min); its ETA replays the rig-sharing rules with the open redemptions, if no more come in. Each connected rig serves one redemption at a time, so with two open they split the rigs between them, not each rig's hashrate: the rigs on this one are listed above.</p>
   </section>
 
   <section class="card" aria-labelledby="h-list">
@@ -1237,8 +1237,9 @@ function drawRedemption () {
   const done = pts.length ? pts[pts.length - 1][1] : 0
   // None while paused: it gets no hashrate until resumed.
   const sel = state.op && state.op.redemptions.find((r) => r.id === state.selected)
-  const projection = !t.completed_ms && !(sel && sel.paused_by) && rate > 0 && done < t.amount_tih
-    ? etaProjection(end, done, t.amount_tih, rate)
+  const left = sel ? sel.finish_in_s : null
+  const projection = !t.completed_ms && !(sel && sel.paused_by) && (rate > 0 || left != null) && done < t.amount_tih
+    ? etaProjection(end, done, t.amount_tih, rate, left)
     : null
   drawChart($('c-red'), {
     points: pts, xMin: t.opened_ms, xMax: Math.max(end, t.opened_ms + 60000), projection,
@@ -1252,8 +1253,9 @@ function drawRedemption () {
 
 // Where the TiH curve reaches the target at `rate` H/s: a point and a label
 // like "ETA 14:32 · ~5m left".
-function etaProjection (nowMs, doneTih, targetTih, rate) {
-  const secs = ((targetTih - doneTih) * HASHES_PER_TIH) / rate
+// `left` (the mine's finish estimate, seconds) wins over the rate.
+function etaProjection (nowMs, doneTih, targetTih, rate, left) {
+  const secs = left != null ? left : ((targetTih - doneTih) * HASHES_PER_TIH) / rate
   const t = nowMs + secs * 1000
   const clock = new Date(t).toLocaleTimeString([], secs > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
   return { t, v: targetTih, label: `ETA ${clock} · ~${fmtDur(secs)} left` }
@@ -1473,7 +1475,7 @@ function render () {
   const sel = op.redemptions.find((r) => r.id === state.selected)
   if (sel) {
     const tr = trackRate(state.track)
-    const eta = sel.state === 'completed' ? 'done' : sel.state === 'settled' ? `settled: charged ${sel.spent_tih} TiH, ${sel.change_tih} TiH returned as change` : sel.paused_by ? `${pausedLabel(sel.paused_by).toLowerCase()}: no hashrate until resumed` : tr > 0 ? `ETA ${fmtDur((sel.remaining_tih * HASHES_PER_TIH) / tr)}` : 'waiting for shares'
+    const eta = sel.state === 'completed' ? 'done' : sel.state === 'settled' ? `settled: charged ${sel.spent_tih} TiH, ${sel.change_tih} TiH returned as change` : sel.paused_by ? `${pausedLabel(sel.paused_by).toLowerCase()}: no hashrate until resumed` : sel.finish_in_s != null ? `ETA ${fmtDur(sel.finish_in_s)}` : tr > 0 ? `ETA ${fmtDur((sel.remaining_tih * HASHES_PER_TIH) / tr)}` : 'waiting for shares'
     $('red-meta').innerHTML = `<span class="mono">${esc(shortId(sel.id))}</span> → <span class="mono">${esc(hostOf(sel.pool_url))}</span> as <b>${esc(sel.worker_name)}</b> · <b>${fmtTih(sel.filled_tih)}</b> of ${sel.amount_tih} TiH (${(sel.progress * 100).toFixed(1)}%) · ${fmtRate(tr)} <span class="sub">(${trackWindowS() / 60}-min avg)</span> · ${eta}`
       + (sel.state === 'completed' || sel.state === 'settled' ? '' : `<span class="sub" style="flex-basis:100%">${(sel.rigs || []).length ? `Rigs on it now: ${sel.rigs.map((g) => `${esc(rigName(g.rig))} ${g.hashrate_hs != null ? fmtRate(g.hashrate_hs) : '(rate pending)'}`).join(' · ')}` : 'No rig on it now'}</span>`)
       + ((sel.pool_tih || []).length > 1 ? `<br><span class="sub">By pool: ${sel.pool_tih.map((p) => `<span class="mono">${esc(hostOf(p.pool_url))}</span> as ${esc(p.worker_name)} ${p.tih} TiH`).join(' · ')}</span>` : '')
