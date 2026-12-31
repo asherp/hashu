@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #331 Redeem box reads voucher words in any language the wallet offers
+  - Czech, German, Korean, Latin, Sindarin as well as English
 - #330 Glossia 0.8 (voucher words unchanged)
 - #326 Operator: rentals sharing a worker get spell names; chart bands show the rental
   - Stock tab button; needs the MRR key's rent permission
