@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #332 The mine pays a new Hashpool key's first 5 minutes
+  - Wallet proves the key is new; only paid work counts
+  - Small rigs prime it (HASHU_PRIME_BUDGET_TIH, 2 PiH); then capped at 3x
 - #328 The mine proposes MRR rentals; you tap Rent to confirm
   - Stock tab card: base hashrate and rigs, 3-hourly backlog check, caps in sats
   - Auto purchase switch (off by default) rents within the caps without asking
