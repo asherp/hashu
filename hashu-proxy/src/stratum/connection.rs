@@ -472,6 +472,10 @@ struct Leg {
     /// When this session started or the pool last sent a clean job: for
     /// [`SETTLE_GRACE`] after it, late shares on old work don't count.
     settled_from: Instant,
+    /// Appended to this pool's job ids in what the miner sees (and taken
+    /// off its submits), when they would repeat ids the miner already
+    /// holds from the previous leg. Set in [`Conn::cut_over`].
+    job_tag: Option<String>,
 }
 
 impl Leg {
@@ -490,7 +494,23 @@ impl Leg {
             last_reject: None,
             accepted: std::collections::VecDeque::new(),
             settled_from: Instant::now(),
+            job_tag: None,
         }
+    }
+
+    /// This pool's job id for one the miner names, if it is one of this
+    /// leg's jobs.
+    fn pool_job<'a>(&self, miner_job: &'a str) -> Option<&'a str> {
+        let id = match &self.job_tag {
+            Some(t) => miner_job.strip_suffix(t.as_str())?,
+            None => miner_job,
+        };
+        self.session.jobs.contains_key(id).then_some(id)
+    }
+
+    /// A pool line as the miner should see it, as far as job ids go.
+    fn miner_job_line(&self, line: &str) -> Option<String> {
+        tag_job_id(line, self.job_tag.as_deref()?)
     }
 
     async fn send(&mut self, line: &str) -> io::Result<()> {
@@ -521,6 +541,11 @@ impl Leg {
             .route
             .rewrite_miner_line(line)
             .unwrap_or_else(|| line.to_string());
+        let line = self
+            .job_tag
+            .as_deref()
+            .and_then(|t| untag_job_id(&line, t))
+            .unwrap_or(line);
         match &self.map {
             Some(m) => m.patch_submit(&line).unwrap_or(line),
             None => line,
@@ -688,6 +713,29 @@ enum SetExtranonce {
     Unfollowable,
 }
 
+/// `line` (a `mining.notify`) with `tag` appended to its job id.
+fn tag_job_id(line: &str, tag: &str) -> Option<String> {
+    let mut v = parse(line)?;
+    if v.get("method").and_then(Value::as_str) != Some("mining.notify") {
+        return None;
+    }
+    let id = v.get_mut("params")?.as_array_mut()?.get_mut(0)?;
+    *id = Value::String(format!("{}{tag}", id.as_str()?));
+    Some(format!("{v}\n"))
+}
+
+/// `line` (a miner's `mining.submit`) with `tag` taken off its job id.
+fn untag_job_id(line: &str, tag: &str) -> Option<String> {
+    let mut v = parse(line)?;
+    if v.get("method").and_then(Value::as_str) != Some("mining.submit") {
+        return None;
+    }
+    let id = v.get_mut("params")?.as_array_mut()?.get_mut(1)?;
+    let bare = id.as_str()?.strip_suffix(tag)?.to_string();
+    *id = Value::String(bare);
+    Some(format!("{v}\n"))
+}
+
 /// `mining.extranonce.subscribe` with the proxy's own id. Sent to every
 /// pool once authorized: the proxy remaps a changed extranonce onto the
 /// miner's (or passes it on to a miner that asked, or ends the session),
@@ -796,6 +844,8 @@ struct Conn {
     /// The miner's hashrate, from accepted shares on any leg: sizes the
     /// starting difficulty asked of the next pool.
     work: WorkRate,
+    /// Job tags handed out so far (see [`Leg::job_tag`]).
+    job_tags: u16,
 }
 
 /// Forward lines between the miner and its current pool until either
@@ -824,6 +874,7 @@ async fn relay(
         pending: PendingSubmits::default(),
         mw,
         work: WorkRate::new(Instant::now()),
+        job_tags: 0,
     };
     let mut signal_live = true;
 
@@ -1106,9 +1157,7 @@ impl Conn {
                 .and_then(|p| p.get(1))
                 .and_then(Value::as_str);
             let to_old = match (&self.old, job) {
-                (Some(d), Some(j)) => {
-                    !self.cur.session.jobs.contains_key(j) && d.leg.session.jobs.contains_key(j)
-                }
+                (Some(d), Some(j)) => self.cur.pool_job(j).is_none() && d.leg.pool_job(j).is_some(),
                 _ => false,
             };
             if to_old {
@@ -1218,6 +1267,9 @@ impl Conn {
             },
             Some("mining.notify") => {
                 if let Some(l) = self.cur.map.as_ref().and_then(|m| m.patch_notify(line)) {
+                    out = l;
+                }
+                if let Some(l) = self.cur.miner_job_line(&out) {
                     out = l;
                 }
             }
@@ -1628,7 +1680,24 @@ impl Conn {
             lines.push(d);
         }
         let notify = hs.notify.take().expect("ready implies a job");
+        // Two sessions on one pool (Hashpool hands every session the same
+        // job ids) would give the miner the same job id twice; many rigs
+        // ignore a notify for a job id they hold and go on hashing the old
+        // session's work, which the new session rejects. Tag this leg's
+        // ids so the miner sees new ones, and late shares on the old ids
+        // still reach the old leg.
+        if hs
+            .leg
+            .session
+            .jobs
+            .keys()
+            .any(|j| self.cur.pool_job(j).is_some())
+        {
+            self.job_tags = self.job_tags.wrapping_add(1).max(1);
+            hs.leg.job_tag = Some(format!("{:04x}", self.job_tags));
+        }
         let notify = map.patch_notify(&notify).unwrap_or(notify);
+        let notify = hs.leg.miner_job_line(&notify).unwrap_or(notify);
         lines.push(force_clean(&notify).unwrap_or(notify));
 
         self.miner.downstream = Some(map.downstream().clone());
@@ -1732,6 +1801,25 @@ mod tests {
             r#"{"id":null,"method":"mining.notify","params":["j","p","c1","c2",[],"v","b","t",false]}"#
         ));
         assert!(!super::is_clean_notify(r#"{"id":1,"result":true}"#));
+    }
+
+    #[test]
+    fn job_tags_go_on_notifies_and_off_submits() {
+        use super::{tag_job_id, untag_job_id};
+        use serde_json::Value;
+        let n = r#"{"id":null,"method":"mining.notify","params":["j1","p","c1","c2",[],"v","b","t",true]}"#;
+        let tagged: Value = serde_json::from_str(&tag_job_id(n, "0001").unwrap()).unwrap();
+        assert_eq!(tagged["params"][0], "j10001");
+        assert_eq!(tagged["params"][8], true);
+        assert!(tag_job_id(r#"{"id":1,"result":true}"#, "0001").is_none());
+
+        let sub = r#"{"id":5,"method":"mining.submit","params":["w","j10001","00","t","n"]}"#;
+        let bare: Value = serde_json::from_str(&untag_job_id(sub, "0001").unwrap()).unwrap();
+        assert_eq!(bare["params"][1], "j1");
+        // Another leg's id, or not a submit: left alone.
+        let other = r#"{"id":5,"method":"mining.submit","params":["w","j1","00","t","n"]}"#;
+        assert!(untag_job_id(other, "0001").is_none());
+        assert!(untag_job_id(n, "0001").is_none());
     }
 
     #[test]

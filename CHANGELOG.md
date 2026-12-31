@@ -10,6 +10,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+- #342 Switching between two sessions on one pool gives the rig new job ids
+  - Hashpool repeats job ids across sessions; rigs ignored the new job and had shares rejected
+  - Late shares on the old ids still go to the old session
 
 ## 2026.1231.3
 
