@@ -3456,6 +3456,13 @@ async fn operator_json(s: &OperatorState) -> anyhow::Result<Value> {
         .as_ref()
         .map(|r| r.rigs_by_redemption())
         .unwrap_or_default();
+    // When each open one should be filled under the router's rules.
+    let finish_in = s
+        .control
+        .router
+        .as_ref()
+        .map(|r| r.finish_times())
+        .unwrap_or_default();
     let redemptions: Vec<Value> = s
         .control
         .ledger
@@ -3491,6 +3498,10 @@ async fn operator_json(s: &OperatorState) -> anyhow::Result<Value> {
                 "change_tih": r.is_finished().then(|| r.change_tih()),
                 "opened_ms": t.map(|t| t.opened_ms),
                 "completed_ms": t.and_then(|t| t.completed_ms),
+                // Seconds until it should be filled, sharing the rigs with
+                // the other open orders as the router does; null while
+                // paused, finished or without an estimate.
+                "finish_in_s": finish_in.get(&r.id),
                 // Rigs routed to it now, with their hashrate estimate
                 // (null until a rig has enough shares).
                 "rigs": rigs_on.get(&r.id).map(|v| v.iter().map(|(rig, hs)| json!({
