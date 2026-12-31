@@ -530,12 +530,21 @@ td.num, th.num { text-align: right; }
           <tbody id="ar-props"></tbody>
         </table>
       </div>
-      <h3 class="sub-h">Rented</h3>
+      <h3 class="sub-h">Rentals</h3>
       <div class="scroll">
         <table>
           <thead><tr><th>Time</th><th>Rig</th><th>Cost</th></tr></thead>
-          <tbody id="ar-rows"></tbody>
+          <tbody id="ar-rentals"></tbody>
         </table>
+      </div>
+      <div id="ar-refused" hidden>
+        <h3 class="sub-h">Refused</h3>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Time</th><th>Rig</th><th>Why</th></tr></thead>
+            <tbody id="ar-rows"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -2552,12 +2561,19 @@ function renderAutorent () {
       : `<button class="act${armed ? ' primary' : ''}" type="button" data-ar-rent="${esc(x.worker)}">${armed ? `Rent for ${x.cost_sats.toLocaleString()} sats?` : 'Rent'}</button>`
     return `<tr><td>${arFor(x)}</td><td>${arRig(x)}</td><td>${arCost(x)}</td><td>${btn}</td></tr>`
   }).join('') || '<tr><td colspan="4" class="sub">Nothing to rent.</td></tr>'
-  $('ar-rows').innerHTML = (d.log || []).map((x) => {
-    const ok = x.outcome === 'rented'
-    const cost = ok ? arCost(x) : `<span style="color:var(--bad)">${esc(x.error)}</span>`
-    const rig = ok ? arRig(x) : `${fmtThs(x.ths)} TH/s<br><span class="sub mono">${esc(x.worker)}</span>`
-    return `<tr><td style="white-space:nowrap">${fmtHM(x.at_ms)}<br><span class="sub">${arFor(x)}</span></td><td>${rig}</td><td>${cost}</td></tr>`
-  }).join('') || '<tr><td colspan="3" class="sub">Nothing yet.</td></tr>'
+  // Running and finished rentals on the MRR account, the mine's own named.
+  $('ar-rentals').innerHTML = (d.rentals || []).map((x) => {
+    const at = (ms) => (Date.now() - ms > 20 * 3600e3 ? `${fmtDate(ms)} ` : '') + fmtHM(ms)
+    const when = x.start_ms ? `${at(x.start_ms)}<br><span class="sub">${x.ended ? 'ended' : `until ${fmtHM(x.end_ms)}`}</span>` : '—'
+    const avg = x.avg_ths ? ` · avg ${fmtThs(x.avg_ths)}` : ''
+    const who = x.worker ? `<span class="sub mono">${esc(x.worker)}</span><br><span class="sub">${arFor(x.purpose)}</span>` : `<span class="sub">${esc(x.rig_name || `rental ${x.id}`)}</span>`
+    const cost = x.cost_sats != null ? `${x.cost_sats.toLocaleString()} sats` : '—'
+    return `<tr${x.ended ? ' class="sub"' : ''}><td style="white-space:nowrap">${when}</td><td>${fmtThs(x.ths)} TH/s · ${x.hours} h${avg}<br>${who}</td><td>${cost}</td></tr>`
+  }).join('') || `<tr><td colspan="3" class="sub">${d.has_key ? 'None yet.' : 'Connect an MRR key to see rentals.'}</td></tr>`
+  const refused = (d.log || []).filter((x) => x.outcome === 'failed')
+  $('ar-refused').hidden = !refused.length
+  $('ar-rows').innerHTML = refused.map((x) =>
+    `<tr><td style="white-space:nowrap">${fmtHM(x.at_ms)}<br><span class="sub">${arFor(x)}</span></td><td>${fmtThs(x.ths)} TH/s<br><span class="sub mono">${esc(x.worker)}</span></td><td><span style="color:var(--bad)">${esc(x.error)}</span></td></tr>`).join('')
 }
 async function pollAutorent () {
   try { arState.data = await api('api/autorent'); renderAutorent() } catch (e) { $('ar-card').hidden = true }
