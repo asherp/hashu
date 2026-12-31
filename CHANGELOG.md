@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #334 Operator summary tiles scale hashes to TiH, PiH or EiH
+  - Available, Owed, Redemption remaining and Sold (per rail too)
+
 ## 2026.1231.1
 
 - #329 ETAs replay the mine's rig-sharing rules
