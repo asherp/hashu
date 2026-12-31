@@ -57,7 +57,7 @@ qrcode = { version = "0.14", default-features = false }
 crc32fast = "1"
 ciborium = "0.2"
 # TiH vouchers as English words (see src/words.rs). No nlprule or image.
-glossia = { version = "0.7", default-features = false }
+glossia = { version = "0.8", default-features = false }
 # Renders the seller's terms of sale (--terms-file) at /terms/.
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # Rig secrets the operator app generates (base64url).

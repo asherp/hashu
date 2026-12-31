@@ -10,6 +10,10 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #332 The mine pays a new Hashpool key's first 5 minutes
   - Wallet proves the key is new; only paid work counts
   - Small rigs prime it (HASHU_PRIME_BUDGET_TIH, 2 PiH); then capped at 3x
+- #330 Glossia 0.8 (voucher words unchanged)
+- #326 Operator: rentals sharing a worker get spell names; chart bands show the rental
+  - Stock tab button; needs the MRR key's rent permission
+  - Names carry no rental id, so the default pool can't see it
 - #328 The mine proposes MRR rentals; you tap Rent to confirm
   - Stock tab card: base hashrate and rigs, 3-hourly backlog check, caps in sats
   - Auto purchase switch (off by default) rents within the caps without asking
