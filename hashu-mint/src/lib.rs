@@ -30,6 +30,7 @@ pub mod pricing;
 pub mod reliability;
 pub mod reserve;
 pub mod stock;
+pub mod sweep;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing;

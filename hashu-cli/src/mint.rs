@@ -39,7 +39,7 @@ use hashu_core::redemption::RedemptionLedger;
 use hashu_mint::capacity::{CapacityBook, MIN_PURCHASE_TIH};
 use hashu_mint::epoch::{EpochConverter, Epochs, METHOD as EPOCH};
 use hashu_mint::lightning::add_lightning_issuance;
-use hashu_mint::melt::{reopen_pending_quotes, HashrateMelter, METHOD as HASHRATE};
+use hashu_mint::melt::{HashrateMelter, METHOD as HASHRATE};
 
 use hashu_mint::cbf::{parse_checkpoint, parse_peers, CbfConfig, CbfSource};
 use hashu_mint::onchain::{
@@ -1315,6 +1315,25 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     controls.set_expired_pool_env(
         expired_pool.map(|c| operator::ExpiredPoolSetting::from_config(c, true)),
     );
+    // Redemptions to an ehash pool mined to the mine's own key there and
+    // passed on (crate::sweep): to the pools the operator lists under
+    // Ehash pools or as the expired-epoch pool.
+    let ehash_sweep = {
+        let controls = controls.clone();
+        let allowed: crate::sweep::MintsFn = Arc::new(move || {
+            let mut out = controls.trusted_ehash_mints();
+            if let Some((p, _)) = controls.expired_pool() {
+                out.push(p.mint.clone());
+                out.extend(p.backups.iter().map(|b| b.mint.clone()));
+            }
+            out
+        });
+        Arc::new(
+            crate::sweep::EhashSweep::in_data_dir(&seed, &args.data_dir, allowed)
+                .context("open the ehash sweeps")?,
+        )
+    };
+    crate::sweep::install(ehash_sweep.clone());
     let db_path = args.data_dir.join("mint.sqlite");
     let db = Arc::new(
         cdk_sqlite::MintSqliteDatabase::new(db_path.to_string_lossy().as_ref())
@@ -1330,7 +1349,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             .get_melt_quotes()
             .await
             .map_err(|e| anyhow::anyhow!("read melt quotes: {e}"))?;
-        reopen_pending_quotes(&ledger, &quotes);
+        hashu_mint::melt::reopen_pending_quotes_swept(
+            None,
+            &ledger,
+            &quotes,
+            Some(ehash_sweep.as_ref()),
+        );
         quotes
     };
 
@@ -1382,7 +1406,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .with_max_tih(args.max_tih)
                     .with_encrypted_pools_only(args.encrypted_pools_only)
                     .with_pool_allowlist(Arc::new(args.redeem_pools.clone()))
-                    .with_rigs(rigs.clone());
+                    .with_rigs(rigs.clone())
+                    .with_sweeper(ehash_sweep.clone());
                 // Pending melts from before a restart finalize when their
                 // redemptions end, like new ones.
                 m.track_pending_quotes(&melt_quotes);
@@ -1757,6 +1782,11 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .map(|base| supplier_domain(&args).unwrap_or(base)),
             }),
     );
+    tokio::spawn(crate::sweep::run(
+        ehash_sweep.clone(),
+        ledger.clone(),
+        router.clone(),
+    ));
     // Automatic MRR renting: proposes rentals once an MRR key is connected;
     // each waits for the operator's OK unless Auto purchase is on.
     let autorent = Arc::new(crate::autorent::AutoRent::load(

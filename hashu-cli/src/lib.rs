@@ -51,6 +51,7 @@ pub mod shared_mine;
 pub mod stratum_addr;
 pub mod supplier;
 pub mod supply;
+pub mod sweep;
 pub mod telemetry;
 pub mod tenants;
 pub mod terms;

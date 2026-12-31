@@ -46,6 +46,7 @@ use hashu_core::redemption::{
 use serde::{Deserialize, Serialize};
 
 use crate::pool_allowlist::{unlisted_refusal, PoolAllowlist};
+use crate::sweep::{SweepRequest, Sweeper};
 use tokio::sync::Notify;
 
 /// Method name as it appears in melt requests and NUT-05 settings.
@@ -96,6 +97,11 @@ pub struct HashrateRequest {
     /// can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_hash: Option<String>,
+    /// Mine the primary pool's work to the mine's own key there and pass
+    /// the ehash on (see [`crate::sweep`]). Only to a mint the mine lists
+    /// in its settings' `ehash_sweep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ehash_sweep: Option<SweepRequest>,
 }
 
 impl HashrateRequest {
@@ -124,6 +130,9 @@ impl HashrateRequest {
                 ));
             }
         }
+        if let Some(sw) = &parsed.ehash_sweep {
+            sw.parse(&parsed.worker_name).map_err(Error::Custom)?;
+        }
         for (i, p) in parsed.fallback_pools.iter().enumerate() {
             if !is_routable_pool_url(&p.pool_url) {
                 return Err(Error::Custom(format!(
@@ -141,7 +150,24 @@ impl HashrateRequest {
 
     /// The redemption this request opens, before floor and supplier.
     pub fn redemption(self, id: RedemptionId) -> Redemption {
-        Redemption::new(id, self.amount_tih, self.pool_url, self.worker_name)
+        self.redemption_swept(id, None)
+    }
+
+    /// [`Self::redemption`], its primary pool mined as `sweeper`'s worker
+    /// when the request asks for a sweep (as the redeemer's own without a
+    /// sweeper).
+    pub fn redemption_swept(self, id: RedemptionId, sweeper: Option<&dyn Sweeper>) -> Redemption {
+        let worker = match (&self.ehash_sweep, sweeper) {
+            (Some(sw), Some(s)) => match s.worker(&sw.mint, &self.worker_name) {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::warn!(redemption = %id, error = %e, "can't sweep: mining to the redeemer's own key");
+                    self.worker_name
+                }
+            },
+            _ => self.worker_name,
+        };
+        Redemption::new(id, self.amount_tih, self.pool_url, worker)
             .with_password(self.worker_password)
             .with_fallbacks(self.fallback_pools)
             .with_stop_hash(self.stop_hash)
@@ -219,6 +245,8 @@ pub struct HashrateMelter {
     quotes: Arc<Mutex<HashMap<RedemptionId, QuoteId>>>,
     /// Woken by the ledger whenever any redemption ends.
     finished: Arc<Notify>,
+    /// Who passes on ehash from the pools it sweeps (see [`crate::sweep`]).
+    sweeper: Option<Arc<dyn Sweeper>>,
 }
 
 impl HashrateMelter {
@@ -242,7 +270,14 @@ impl HashrateMelter {
             pools: Arc::default(),
             quotes: Arc::default(),
             finished,
+            sweeper: None,
         }
+    }
+
+    /// Sweep ehash for requests that ask (see [`crate::sweep`]).
+    pub fn with_sweeper(mut self, sweeper: Arc<dyn Sweeper>) -> Self {
+        self.sweeper = Some(sweeper);
+        self
     }
 
     /// Learn the quote of every pending `hashrate` melt in `quotes` (this
@@ -367,6 +402,18 @@ impl HashrateMelter {
         if let Some(u) = self.pools.first_refused(urls) {
             return Err(Error::Custom(unlisted_refusal(u)));
         }
+        if let Some(sw) = &req.ehash_sweep {
+            match &self.sweeper {
+                Some(s) => s
+                    .check(sw, &req.pool_url, &req.worker_name)
+                    .map_err(Error::Custom)?,
+                None => {
+                    return Err(Error::Custom(
+                        "this mine doesn't pass on ehash: leave out ehash_sweep".into(),
+                    ))
+                }
+            }
+        }
         if self.encrypted_only {
             let urls = std::iter::once(&req.pool_url)
                 .chain(req.fallback_pools.iter().map(|p| &p.pool_url));
@@ -467,6 +514,16 @@ pub fn reopen_pending_quotes_in(
     ledger: &RedemptionLedger,
     quotes: &[cdk::mint::MeltQuote],
 ) -> Vec<RedemptionId> {
+    reopen_pending_quotes_swept(supplier, ledger, quotes, None)
+}
+
+/// [`reopen_pending_quotes_in`], sweeps mined as `sweeper`'s worker.
+pub fn reopen_pending_quotes_swept(
+    supplier: Option<&str>,
+    ledger: &RedemptionLedger,
+    quotes: &[cdk::mint::MeltQuote],
+    sweeper: Option<&dyn Sweeper>,
+) -> Vec<RedemptionId> {
     let hashrate = cdk::nuts::PaymentMethod::Custom(METHOD.into());
     let mut reopened = Vec::new();
     for quote in quotes {
@@ -483,8 +540,11 @@ pub fn reopen_pending_quotes_in(
             continue;
         };
         let floor = req.amount_tih.saturating_sub(quote.fee_reserve().value());
+        if let (Some(sw), Some(s)) = (&req.ehash_sweep, sweeper) {
+            s.opened(id, sw, &req.worker_name);
+        }
         let r = req
-            .redemption(id)
+            .redemption_swept(id, sweeper)
             .with_floor(floor)
             .with_supplier(supplier.map(str::to_string));
         if ledger.open(r).is_ok() {
@@ -543,6 +603,11 @@ impl MintPayment for HashrateMelter {
             METHOD.to_string(),
             {
                 let mut v = serde_json::json!({ "min_tih": self.min_tih, "max_fallback_pools": MAX_FALLBACK_POOLS });
+                // Ehash pools whose work the mine sweeps (see crate::sweep).
+                let sweeps = self.sweeper.as_ref().map(|s| s.mints()).unwrap_or_default();
+                if !sweeps.is_empty() {
+                    v["ehash_sweep"] = serde_json::json!(sweeps);
+                }
                 // Only listed pools (`HASHU_REDEEM_POOLS`): hosts or host:port.
                 if let Some(pools) = self.pools.listed() {
                     v["pools"] = serde_json::json!(pools);
@@ -624,8 +689,12 @@ impl MintPayment for HashrateMelter {
             return self.check_outgoing_payment(&lookup_id(&id)).await;
         }
         let amount_tih = req.amount_tih;
+        let sweeper = self.sweeper.as_deref();
+        if let (Some(sw), Some(s)) = (&req.ehash_sweep, sweeper) {
+            s.opened(id, sw, &req.worker_name);
+        }
         self.ledger
-            .open(self.open_redemption(req.redemption(id).with_floor(floor)))
+            .open(self.open_redemption(req.redemption_swept(id, sweeper).with_floor(floor)))
             .map_err(|e| Error::Custom(e.to_string()))?;
         self.track(id, custom.quote_id.clone());
 
@@ -1119,6 +1188,100 @@ mod tests {
         // Empty worker.
         let no_worker = r#"{"pool_url":"stratum+tcp://p:1","worker_name":"","amount_tih":1}"#;
         assert!(HashrateRequest::parse(no_worker).is_err());
+    }
+
+    /// A sweeper that takes `mint.pool.test` only and mines as `sweep.<w>`.
+    #[derive(Debug, Default)]
+    struct FakeSweeper {
+        opened: Mutex<Vec<(RedemptionId, String)>>,
+    }
+
+    impl Sweeper for FakeSweeper {
+        fn mints(&self) -> Vec<String> {
+            vec!["https://mint.pool.test".into()]
+        }
+        fn check(&self, req: &SweepRequest, _pool: &str, _w: &str) -> Result<(), String> {
+            (req.mint == "https://mint.pool.test")
+                .then_some(())
+                .ok_or_else(|| "not swept".into())
+        }
+        fn worker(&self, _mint: &str, w: &str) -> Result<String, String> {
+            Ok(format!(
+                "sweep.{}",
+                crate::sweep::worker_suffix(w).unwrap_or("x")
+            ))
+        }
+        fn opened(&self, id: RedemptionId, req: &SweepRequest, _w: &str) {
+            self.opened.lock().unwrap().push((id, req.mint.clone()));
+        }
+    }
+
+    fn sweep_request(mint: &str) -> String {
+        let pk = cdk::nuts::SecretKey::generate().public_key().to_hex();
+        serde_json::json!({
+            "pool_url": POOL, "worker_name": format!("{pk}.rig"), "amount_tih": 3,
+            "ehash_sweep": {"mint": mint, "secret": "ab".repeat(32)},
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_sweep_request_mines_as_the_sweepers_worker() {
+        let (m, ledger) = melter();
+        // Without a sweeper the mine refuses the field.
+        assert!(m
+            .get_payment_quote(
+                &HashrateMelter::unit(),
+                custom(sweep_request("https://mint.pool.test"))
+            )
+            .await
+            .is_err());
+        let sw = Arc::new(FakeSweeper::default());
+        let m = m.with_sweeper(sw.clone());
+        let s = m.get_settings().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&s.custom[METHOD]).unwrap();
+        assert_eq!(
+            v["ehash_sweep"],
+            serde_json::json!(["https://mint.pool.test"])
+        );
+        assert!(m
+            .get_payment_quote(
+                &HashrateMelter::unit(),
+                custom(sweep_request("https://other.test"))
+            )
+            .await
+            .is_err());
+        let req = sweep_request("https://mint.pool.test");
+        m.make_payment(&HashrateMelter::unit(), custom(req.clone()))
+            .await
+            .unwrap();
+        let id = redemption_id_for(&req);
+        assert_eq!(ledger.get(&id).unwrap().worker_name, "sweep.rig");
+        assert_eq!(sw.opened.lock().unwrap().len(), 1);
+        // Reopened after a restart, it still mines as the sweeper's worker.
+        let r = HashrateRequest::parse(&req).unwrap();
+        assert_eq!(
+            r.clone()
+                .redemption_swept(id, Some(sw.as_ref()))
+                .worker_name,
+            "sweep.rig"
+        );
+        assert!(r.redemption(id).worker_name.ends_with(".rig"));
+    }
+
+    #[test]
+    fn sweep_requests_need_a_key_worker_and_a_hex_secret() {
+        let bad_worker = serde_json::json!({
+            "pool_url": POOL, "worker_name": "rig", "amount_tih": 3,
+            "ehash_sweep": {"mint": "https://m", "secret": "ab".repeat(32)},
+        });
+        assert!(HashrateRequest::parse(&bad_worker.to_string()).is_err());
+        let pk = cdk::nuts::SecretKey::generate().public_key().to_hex();
+        let bad_secret = serde_json::json!({
+            "pool_url": POOL, "worker_name": format!("{pk}.rig"), "amount_tih": 3,
+            "ehash_sweep": {"mint": "https://m", "secret": "zz"},
+        });
+        assert!(HashrateRequest::parse(&bad_secret.to_string()).is_err());
     }
 
     #[tokio::test]
