@@ -2716,7 +2716,13 @@ fn sim_input(
         .map(|r| crate::eta::SimOrder {
             size: r.target_hashes as f64,
             remaining: r.target_hashes.saturating_sub(r.accumulated_hashes) as f64,
-            rate_cap: inner.rate_caps.get(&r.id).copied(),
+            rate_cap: {
+                let prime = redemption_route(r, inner, now).and_then(|to| prime_cap(r, &to));
+                match (inner.rate_caps.get(&r.id).copied(), prime) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            },
             deficit: inner.deficit.get(&r.id).copied().unwrap_or(0.0),
             waited: inner
                 .unserved_since
@@ -4339,6 +4345,19 @@ mod tests {
         router.reconcile_at(t0);
         let f = router.finish_times();
         assert!(f[&rid(1)] > alone + 300.0, "{:?}", f);
+    }
+
+    #[test]
+    fn a_primed_keys_finish_estimate_follows_its_cap() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_primed(&ledger, 1, 1, 2.0);
+        idle_rigs(&router, &[1.5, 10.0], t0);
+        router.reconcile_at(t0);
+        // 1 THh at no more than 2 TH/s: at least 30 min, not 3.
+        let f = router.finish_times()[&rid(1)];
+        assert!(f > 1700.0, "{f}");
     }
 
     #[test]
