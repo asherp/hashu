@@ -255,6 +255,12 @@ impl EhashSweep {
         hashpool::derive_key(&self.seed, mint, KEY_INDEX)
     }
 
+    /// The sweep key's public key at `mint`, hex: what the operator gives
+    /// the pool if it lists trusted keys.
+    pub fn pubkey_at(&self, mint: &str) -> Option<String> {
+        self.key_at(mint).ok().map(|k| hashpool::pubkey_hex(&k))
+    }
+
     /// Sweep of redemption `id`, if it is one.
     pub fn get(&self, id: &RedemptionId) -> Option<Sweep> {
         self.book

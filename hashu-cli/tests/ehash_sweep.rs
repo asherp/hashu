@@ -357,6 +357,9 @@ async fn a_sweep_passes_on_its_ehash_and_mines_the_shortfall() {
     // The work is mined as the mine's sweep key, not the redeemer's.
     let worker = ledger.get(&id).unwrap().worker_name;
     assert!(worker.starts_with(&hashpool::pubkey_hex(&s.key_at(&mint).unwrap())));
+    // The operator sees the same key, to give the pool if it lists keys.
+    assert!(worker.starts_with(&s.pubkey_at(&mint).unwrap()));
+    assert_eq!(s.pubkey_at("not a url"), None);
     assert!(worker.ends_with(".rig"));
 
     // Half the work lands; the pool pays for less of it (20 of 32 ehash).
