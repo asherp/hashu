@@ -351,22 +351,13 @@ their dashboard, never on the waitlist).
   no rig takes one (oldest first), else the order furthest below its
   share, so small orders run on small rigs with little overshoot. A
   placed rig moves to another order only when that brings both clearly
-  closer to their shares, and an order keeps its fastest rig. With more
-  orders than rigs, orders take turns: each order's deficit (what its
-  share owed it minus what it got, summed over time, at most a turn
-  ahead) divided by its target rate says how far behind schedule it
-  is. A waiting order borrows a spare rig from an order with two or
-  more after ten seconds; an order's only rig moves after a minute
-  there to the waiting order furthest behind schedule, if that one is
-  further behind by over half a turn; per mint, no more such hand-overs
-  a minute than orders waiting, each from the served order furthest
-  ahead (four rigs on five orders: each rig stays about four minutes,
-  each order waits about one). Equal orders swap
-  every minute; a small order beside a big one gets turns about as
-  often as its share. On a pool that ignores the starting difficulty
-  the proxy asks for (and so floods each new session with easy shares
-  until its vardiff climbs), or for a rig that can only move by
-  reconnecting, a rig stays five minutes instead. The router polls the ledger
+  closer to their shares, and an order keeps its fastest rig and at
+  least one until it is filled. With more orders than rigs, orders wait
+  in line, oldest first: a waiting order borrows a spare rig from an
+  order with two or more after ten seconds, else takes the next rig an
+  order frees when it is filled. An order's last rig never leaves it for
+  a waiting one, so opening many small orders only puts them in line. A
+  paused order gives up its rigs but keeps its place in line. The router polls the ledger
   for new redemptions and wakes on the share crediter's completion
   signal.
 - Maintains a per-redemption allocation. Strategy v0: proportional —

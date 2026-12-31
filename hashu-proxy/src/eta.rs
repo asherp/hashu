@@ -4,19 +4,24 @@
 //!
 //! The router decides one pass at a time; this runs the same decisions
 //! (shares by size capped at [`TARGET_RUN`], free rigs slowest first,
-//! spares to orders starved past [`STARVE_AFTER`], moves worth more than
-//! [`MOVE_GAIN`], lone rigs taking turns after [`TURN`]) at each moment
-//! something can change: an order finishing, a turn or a starve wait
-//! running out, and at least every [`TURN`] while two orders are open.
-//! So a new order slows the ones running, and freed rigs speed up the
-//! rest, as on the mine.
+//! an order's last rig staying until it is filled, waiting orders in
+//! line oldest first, spares to orders starved past [`STARVE_AFTER`],
+//! moves worth more than [`MOVE_GAIN`]) at each moment something can
+//! change: an order finishing, a starve wait running out, and at least
+//! every [`STEP`] while two orders are open. So a new order slows the
+//! ones running when there are spare rigs, waits when there are none,
+//! and freed rigs speed up the rest, as on the mine.
 //!
 //! Past [`DISCRETE_FOR`] of simulated time (or [`MAX_STEPS`] passes) it
-//! goes on with the average the turns add up to: each order its share by
-//! size, none above its cap. Rigs keep the rates they have now, and
-//! switching costs no time.
+//! goes on with the average: the rigs split over the open orders by
+//! size, an order without a rig waiting for one. Rigs keep the rates
+//! they have now, and switching costs no time.
 
-use crate::router::{MOVE_GAIN, STARVE_AFTER, TARGET_RUN, TURN};
+use crate::router::{MOVE_GAIN, STARVE_AFTER, TARGET_RUN};
+
+/// Longest step between passes while two orders are open: shares change
+/// as orders near their end.
+pub const STEP: f64 = 60.0;
 
 /// How far ahead rig-by-rig passes run before the averaged tail.
 pub const DISCRETE_FOR: f64 = 6.0 * 3600.0;
@@ -34,8 +39,6 @@ pub struct SimOrder {
     pub remaining: f64,
     /// Redeemer's rate cap, H/s.
     pub rate_cap: Option<f64>,
-    /// Hashes its share owed it minus what it got (router's deficit).
-    pub deficit: f64,
     /// Seconds it has had no rig (0 while it has one).
     pub waited: f64,
     /// Has a pool the proxy can dial now.
@@ -49,10 +52,6 @@ pub struct SimRig {
     pub on: Option<usize>,
     /// H/s.
     pub rate: f64,
-    /// Seconds on that order so far.
-    pub stint: f64,
-    /// Seconds it stays before taking turns.
-    pub turn: f64,
 }
 
 struct Sim {
@@ -60,26 +59,19 @@ struct Sim {
     rigs: Vec<SimRig>,
     /// Seconds from now.
     t: f64,
-    /// When a lone rig was handed on (seconds from now, past ones <= 0).
-    turns: Vec<f64>,
     done: Vec<Option<f64>>,
 }
 
 /// Seconds from now until each order (same order as `orders`) should be
 /// filled; `None` when it never should be within [`HORIZON`] (no rig
 /// rates, no pool, or too far off).
-pub fn finish_times(
-    orders: Vec<SimOrder>,
-    rigs: Vec<SimRig>,
-    past_turns: Vec<f64>,
-) -> Vec<Option<f64>> {
+pub fn finish_times(orders: Vec<SimOrder>, rigs: Vec<SimRig>) -> Vec<Option<f64>> {
     let n = orders.len();
     let mut s = Sim {
         done: vec![None; n],
         orders,
         rigs: rigs.into_iter().filter(|r| r.rate > 0.0).collect(),
         t: 0.0,
-        turns: past_turns,
     };
     for (i, o) in s.orders.iter().enumerate() {
         if o.remaining <= 0.0 {
@@ -148,14 +140,6 @@ impl Sim {
         out
     }
 
-    fn behind(&self, i: usize, target: &[f64]) -> f64 {
-        if target[i] > 0.0 {
-            self.orders[i].deficit / target[i]
-        } else {
-            0.0
-        }
-    }
-
     /// One router pass: free rigs placed, placed rigs moved.
     fn pass(&mut self) {
         let target = self.targets();
@@ -170,13 +154,9 @@ impl Sim {
         for r in by_rate {
             let to = match self.rigs[r].on {
                 Some(j) => {
-                    let lone = self.loads()[j].0 < 2;
                     let to = self.rebalance(r, j, &target, &skip);
                     if let Some(k) = to {
                         skip[k] = true;
-                        if lone {
-                            self.turns.push(self.t);
-                        }
                     }
                     to
                 }
@@ -184,61 +164,18 @@ impl Sim {
             };
             if let Some(k) = to {
                 self.rigs[r].on = Some(k);
-                self.rigs[r].stint = 0.0;
                 self.orders[k].waited = 0.0;
             }
         }
-    }
-
-    /// Waiting orders other than `j`: open, no rig, not sent one this
-    /// pass; furthest behind first, oldest on a tie.
-    fn waiting(
-        &self,
-        j: usize,
-        target: &[f64],
-        skip: &[bool],
-        load: &[(usize, f64)],
-    ) -> Vec<usize> {
-        let mut w: Vec<usize> = self
-            .open()
-            .filter(|k| *k != j && !skip[*k] && load[*k].0 == 0)
-            .collect();
-        w.sort_by(|a, b| self.behind(*b, target).total_cmp(&self.behind(*a, target)));
-        w
     }
 
     /// Router's `rebalance` for rig `r` on order `j`.
     fn rebalance(&self, r: usize, j: usize, target: &[f64], skip: &[bool]) -> Option<usize> {
         let load = self.loads();
         let rig = &self.rigs[r];
+        // An order's last rig stays until it is filled.
         if load[j].0 < 2 {
-            if rig.stint < rig.turn {
-                return None;
-            }
-            let waiting_now = self.open().filter(|k| load[*k].0 == 0).count();
-            let recent = self
-                .turns
-                .iter()
-                .filter(|t| self.t - **t < rig.turn)
-                .count();
-            if recent >= waiting_now {
-                return None;
-            }
-            let ahead = self
-                .open()
-                .filter(|k| load[*k].0 > 0)
-                .map(|k| self.behind(k, target))
-                .fold(f64::INFINITY, f64::min);
-            let mine = self.behind(j, target);
-            if mine > ahead {
-                return None;
-            }
-            let lead = rig.turn / 2.0;
-            return self
-                .waiting(j, target, skip, &load)
-                .into_iter()
-                .next()
-                .filter(|k| self.behind(*k, target) - mine > lead);
+            return None;
         }
         // An order keeps its fastest rig.
         let fastest = (0..self.rigs.len())
@@ -252,11 +189,11 @@ impl Sim {
         if fastest == Some(r) {
             return None;
         }
+        // The line: the oldest order with no rig past the starve wait.
         let starve = STARVE_AFTER.as_secs_f64();
         if let Some(k) = self
-            .waiting(j, target, skip, &load)
-            .into_iter()
-            .find(|k| self.orders[*k].waited >= starve)
+            .open()
+            .find(|k| *k != j && !skip[*k] && load[*k].0 == 0 && self.orders[*k].waited >= starve)
         {
             return Some(k);
         }
@@ -287,10 +224,7 @@ impl Sim {
             .min_by(|a, b| {
                 let (la, lb) = (load[*a].0 > 0, load[*b].0 > 0);
                 match (la, lb) {
-                    (false, false) => self
-                        .behind(*b, target)
-                        .total_cmp(&self.behind(*a, target))
-                        .then(a.cmp(b)),
+                    (false, false) => a.cmp(b),
                     (false, true) => std::cmp::Ordering::Less,
                     (true, false) => std::cmp::Ordering::Greater,
                     (true, true) => {
@@ -317,35 +251,24 @@ impl Sim {
                 dt = dt.min(self.orders[*k].remaining / load[*k].1);
             }
         }
-        if waiting {
-            for r in &self.rigs {
-                if r.on.is_some_and(|j| load[j].0 == 1) && r.stint < r.turn {
-                    dt = dt.min(r.turn - r.stint);
-                }
-            }
-            if spare {
-                let starve = STARVE_AFTER.as_secs_f64();
-                for k in &open {
-                    if load[*k].0 == 0 && self.orders[*k].waited < starve {
-                        dt = dt.min(starve - self.orders[*k].waited);
-                    }
+        if waiting && spare {
+            let starve = STARVE_AFTER.as_secs_f64();
+            for k in &open {
+                if load[*k].0 == 0 && self.orders[*k].waited < starve {
+                    dt = dt.min(starve - self.orders[*k].waited);
                 }
             }
         }
         if open.len() > 1 {
-            dt = dt.min(TURN.as_secs_f64());
+            dt = dt.min(STEP);
         }
         if !dt.is_finite() {
             return false;
         }
         let dt = dt.max(1e-3);
-        let target = self.targets();
-        let turn = TURN.as_secs_f64();
         for k in open {
             let got = load[k].1;
             let o = &mut self.orders[k];
-            let ahead = target[k] * turn;
-            o.deficit = (o.deficit + (target[k] - got) * dt).clamp(-ahead.min(o.size), o.size);
             if got == 0.0 {
                 o.waited += dt;
             }
@@ -360,21 +283,22 @@ impl Sim {
         let done = &self.done;
         for r in &mut self.rigs {
             match r.on {
-                Some(j) if done[j].is_some() => {
-                    r.on = None;
-                    r.stint = 0.0;
-                }
-                Some(_) => r.stint += dt,
-                None => {}
+                Some(j) if done[j].is_some() => r.on = None,
+                _ => {}
             }
         }
         true
     }
 
-    /// The rest on average: shares by size, each capped at what finishes
-    /// it within [`TARGET_RUN`] but never below the slowest rig (an
-    /// order's last rig stays on it to the end).
+    /// The rest on average: no more orders served than there are rigs
+    /// (those with a rig now, then the waiting ones oldest first as
+    /// others are filled), the rigs' hashrate split over them by size,
+    /// each capped at what finishes it within [`TARGET_RUN`] but never
+    /// below the slowest rig (an order's last rig stays on it to the
+    /// end).
     fn tail(&mut self) {
+        let load = self.loads();
+        let mut serving: Vec<bool> = (0..self.orders.len()).map(|k| load[k].0 > 0).collect();
         let run = TARGET_RUN.as_secs_f64();
         let total = self.total();
         let slowest = self
@@ -386,8 +310,20 @@ impl Sim {
             return;
         }
         while self.t < HORIZON {
-            let items: Vec<(usize, f64, f64)> = self
-                .open()
+            let open: Vec<usize> = self.open().collect();
+            let mut room = self
+                .rigs
+                .len()
+                .saturating_sub(open.iter().filter(|k| serving[**k]).count());
+            for k in &open {
+                if room > 0 && !serving[*k] {
+                    serving[*k] = true;
+                    room -= 1;
+                }
+            }
+            let items: Vec<(usize, f64, f64)> = open
+                .into_iter()
+                .filter(|k| serving[*k])
                 .map(|i| {
                     let o = &self.orders[i];
                     let mut cap = (o.remaining / run).max(slowest.min(total));
@@ -474,19 +410,13 @@ mod tests {
             size,
             remaining: size,
             rate_cap: None,
-            deficit: 0.0,
             waited: 0.0,
             routable: true,
         }
     }
 
     fn rig(th: f64, on: Option<usize>) -> SimRig {
-        SimRig {
-            on,
-            rate: th * TH,
-            stint: 0.0,
-            turn: TURN.as_secs_f64(),
-        }
+        SimRig { on, rate: th * TH }
     }
 
     fn near(a: Option<f64>, want: f64, tol: f64) {
@@ -496,36 +426,40 @@ mod tests {
 
     #[test]
     fn a_lone_order_finishes_at_its_rigs_rate() {
-        let f = finish_times(
-            vec![order(3600.0 * 10.0 * TH)],
-            vec![rig(10.0, Some(0))],
-            vec![],
-        );
+        let f = finish_times(vec![order(3600.0 * 10.0 * TH)], vec![rig(10.0, Some(0))]);
         near(f[0], 3600.0, 1.0);
     }
 
     #[test]
     fn no_rigs_or_no_pool_means_no_estimate() {
-        assert_eq!(finish_times(vec![order(TH)], vec![], vec![]), vec![None]);
+        assert_eq!(finish_times(vec![order(TH)], vec![]), vec![None]);
         let mut o = order(TH);
         o.routable = false;
-        assert_eq!(
-            finish_times(vec![o], vec![rig(1.0, None)], vec![]),
-            vec![None]
-        );
+        assert_eq!(finish_times(vec![o], vec![rig(1.0, None)]), vec![None]);
     }
 
     #[test]
-    fn two_equal_orders_on_one_rig_take_turns_and_finish_near_together() {
-        // 1 h of work each at 10 TH/s: about 2 h for both, not 1 h then 2 h.
+    fn with_one_rig_the_second_order_waits_for_the_first() {
+        // 1 h of work each at 10 TH/s: the rig stays on the first to the
+        // end, then fills the second.
         let size = 3600.0 * 10.0 * TH;
-        let f = finish_times(
-            vec![order(size), order(size)],
-            vec![rig(10.0, Some(0))],
-            vec![],
-        );
-        near(f[0], 7200.0, 120.0);
-        near(f[1], 7200.0, 120.0);
+        let f = finish_times(vec![order(size), order(size)], vec![rig(10.0, Some(0))]);
+        near(f[0], 3600.0, 1.0);
+        near(f[1], 7200.0, 1.0);
+    }
+
+    #[test]
+    fn many_small_orders_wait_behind_a_running_one() {
+        // A big order on the only rig, then fifty small ones: it still
+        // finishes as if alone, and they go one after another behind it.
+        let big = 3600.0 * 10.0 * TH;
+        let small = 60.0 * 10.0 * TH;
+        let mut orders = vec![order(big)];
+        orders.extend((0..50).map(|_| order(small)));
+        let f = finish_times(orders, vec![rig(10.0, Some(0))]);
+        near(f[0], 3600.0, 1.0);
+        near(f[1], 3660.0, 1.0);
+        near(f[50], 3600.0 + 50.0 * 60.0, 5.0);
     }
 
     #[test]
@@ -537,13 +471,11 @@ mod tests {
         let alone = finish_times(
             vec![order(big)],
             vec![rig(10.0, Some(0)), rig(10.0, Some(0))],
-            vec![],
         );
         near(alone[0], 3600.0, 1.0);
         let f = finish_times(
             vec![order(big), order(big / 4.0)],
             vec![rig(10.0, Some(0)), rig(10.0, Some(0))],
-            vec![],
         );
         // Order 1: 10 s wait + 900 TH·s/10 TH/s... 0.25 h of 20 TH/s = 1800 s on one rig.
         near(f[1], 10.0 + 1800.0, 2.0);
@@ -552,25 +484,21 @@ mod tests {
     }
 
     #[test]
-    fn a_small_order_finishes_before_a_big_one_beside_it() {
-        // Proportional shares on one rig: the small one gets about a fifth
-        // of the turns and finishes well before the big one.
+    fn a_small_order_waits_for_a_big_one_holding_the_only_rig() {
         let unit = 600.0 * 10.0 * TH;
         let f = finish_times(
             vec![order(4.0 * unit), order(unit)],
             vec![rig(10.0, Some(0))],
-            vec![],
         );
-        let (a, b) = (f[0].unwrap(), f[1].unwrap());
-        assert!(b < a, "{b} < {a}");
-        near(Some(a), 5.0 * 600.0, 120.0);
+        near(f[0], 4.0 * 600.0, 1.0);
+        near(f[1], 5.0 * 600.0, 1.0);
     }
 
     #[test]
     fn a_rate_cap_holds_an_order_back() {
         let mut o = order(3600.0 * TH);
         o.rate_cap = Some(0.5 * TH);
-        let f = finish_times(vec![o], vec![rig(10.0, None)], vec![]);
+        let f = finish_times(vec![o], vec![rig(10.0, None)]);
         // Its one rig runs at 10 TH/s: a cap only limits extra rigs.
         near(f[0], 360.0, 1.0);
     }
@@ -578,22 +506,14 @@ mod tests {
     #[test]
     fn far_off_orders_go_on_averaged_and_past_the_horizon_have_none() {
         // 100 days of work: no estimate.
-        let f = finish_times(
-            vec![order(100.0 * 86_400.0 * TH)],
-            vec![rig(1.0, Some(0))],
-            vec![],
-        );
+        let f = finish_times(vec![order(100.0 * 86_400.0 * TH)], vec![rig(1.0, Some(0))]);
         assert_eq!(f, vec![None]);
-        // 10 h of work for two orders on one rig: passes stop at 6 h, the
-        // tail averages the rest.
+        // 10 h of work for two orders on one rig: passes stop at 6 h
+        // (after the first is filled at 5 h), the tail runs the rest.
         let size = 5.0 * 3600.0 * TH;
-        let f = finish_times(
-            vec![order(size), order(size)],
-            vec![rig(1.0, Some(0))],
-            vec![],
-        );
-        near(f[0], 36_000.0, 300.0);
-        near(f[1], 36_000.0, 300.0);
+        let f = finish_times(vec![order(size), order(size)], vec![rig(1.0, Some(0))]);
+        near(f[0], 18_000.0, 1.0);
+        near(f[1], 36_000.0, 1.0);
     }
 
     #[test]
@@ -603,7 +523,7 @@ mod tests {
         // whale's 22 h.
         const PIH: f64 = (1u64 << 50) as f64;
         let rigs = vec![rig(0.69, Some(0)), rig(6.33, Some(0))];
-        let f = finish_times(vec![order(500.0 * PIH), order(PIH)], rigs, vec![]);
+        let f = finish_times(vec![order(500.0 * PIH), order(PIH)], rigs);
         near(f[1], 10.0 + PIH / (0.69 * TH), 2.0);
         near(f[0], 501.0 * PIH / (7.02 * TH), 60.0);
     }

@@ -39,27 +39,17 @@
 //!   (oldest first: the line); else the rig goes to the order furthest
 //!   below its target.
 //! - **Moving placed rigs** ([`rebalance`]). An order keeps its fastest
-//!   rig and at least one. Another of its rigs moves to the oldest order
-//!   that has had no rig for [`STARVE_AFTER`], or to an order it brings
-//!   closer to target when the move cuts both orders' distance from
-//!   target by more than [`MOVE_GAIN`] of its rate. Slowest rigs are
-//!   offered first; one rig per order per pass.
-//! - **Taking turns** ([`TURN`]). Each order's deficit is the hashrate it
-//!   was owed by its target minus what it got, summed over time
-//!   ([`Inner::deficit`]), never more than a turn ahead; divided by its
-//!   target rate it is how far behind schedule the order is. With more
-//!   orders than rigs, an order's only rig moves, once it has been there
-//!   [`TURN`], to the waiting order furthest behind schedule, if that one
-//!   is further behind than its own by over half a turn and its order is
-//!   the served one furthest ahead; per mint, no more such hand-overs in
-//!   a turn than orders waiting. Equal orders swap every turn; a small
-//!   order beside a big one gets turns about as often as its share. Waiting orders
-//!   take free and spare rigs furthest behind first, oldest on a tie. So
-//!   no order waits for others to finish. A pool that ignored the
-//!   starting difficulty the proxy asked for ([`Router::start_difficulty`])
-//!   floods each new session with easy shares, so rigs there stay
-//!   [`SLOW_START_TURN`]; so does a rig that can only move by
-//!   reconnecting, its stay counted from when it is back.
+//!   rig and at least one until it is filled. Another of its rigs moves
+//!   to the oldest order that has had no rig for [`STARVE_AFTER`], or to
+//!   an order it brings closer to target when the move cuts both orders'
+//!   distance from target by more than [`MOVE_GAIN`] of its rate.
+//!   Slowest rigs are offered first; one rig per order per pass.
+//! - **Waiting in line.** With more orders than rigs, orders that have
+//!   no rig wait, oldest first, for the next rig to come free: a spare
+//!   one (after [`STARVE_AFTER`]) or the rigs of an order that is filled.
+//!   An order's last rig never leaves it for a waiting one, so opening
+//!   many small orders only puts them in line behind the rest. A paused
+//!   order gives up its rigs but keeps its place in line.
 //! - **Fallback pools.** A redemption lists its pool and up to
 //!   [`hashu_core::redemption::MAX_FALLBACK_POOLS`] fallbacks. A pool that
 //!   can't be dialed, refuses the authorize, drops the session
@@ -71,8 +61,8 @@
 //!   list. Shares on any of its pools fill the same redemption. Once the
 //!   hold ends, rigs on a fallback try the earlier pool again (seamless
 //!   mode only). With every pool down the rig idles.
-//! - **One miner.** It takes turns between the open orders, [`TURN`] at a
-//!   time.
+//! - **One miner.** It fills the open orders one at a time, oldest
+//!   first.
 //!
 //! Splitting one rig's hashrate across orders (§4.6) stays a TODO.
 //!
@@ -147,19 +137,6 @@ pub const STARVE_AFTER: Duration = Duration::from_secs(10);
 /// orders' summed distance from their targets (see [`targets`]) by more
 /// than this share of the rig's rate, so rate noise can't bounce rigs.
 pub const MOVE_GAIN: f64 = 0.25;
-
-/// Shortest stay of an order's only rig before it moves to a waiting
-/// order further behind its share (see [`rebalance`]). A move is a
-/// seamless switch (the miner stays connected; the old pool drains for
-/// [`crate::stratum::connection::DRAIN_FOR`]), so a minute keeps that
-/// small while a waiting order starts within a minute or two.
-pub const TURN: Duration = Duration::from_secs(60);
-
-/// [`TURN`] on a pool that ignored the proxy's starting difficulty (see
-/// [`crate::stratum::startdiff`]): it starts each new session low and
-/// takes a flood of easy shares while its vardiff climbs, so a rig there
-/// stays longer between moves.
-pub const SLOW_START_TURN: Duration = Duration::from_secs(300);
 
 /// A pool that starts a session below this share of the difficulty the
 /// proxy asked for ignored the request (the hint is rounded down to a
@@ -523,10 +500,6 @@ struct Binding {
     /// The `params` of the miner's `mining.authorize`, once seen, to sort
     /// it again when the rig secret changes. Memory only.
     authorize: Option<Value>,
-    /// This connection is a rig that reconnected after a move it
-    /// couldn't make in place (see [`Router::reconnecting_to`]): each of
-    /// its moves costs a reconnect, so it gets [`SLOW_START_TURN`].
-    moves_by_reconnect: bool,
 }
 
 impl Binding {
@@ -654,28 +627,11 @@ struct Inner {
     /// [`Router::set_rate_cap`]: the mine's own redemptions of expired
     /// epochs ramp up under one.
     rate_caps: HashMap<RedemptionId, f64>,
-    /// Per open order, hashes its target (see [`targets`]) owed it minus
-    /// the hashes its rigs' rates gave it, summed since it opened: above
-    /// zero it is behind its share. Never more than a turn ahead. Decides
-    /// whose turn it is.
-    deficit: HashMap<RedemptionId, f64>,
-    /// Each open order's target rate (see [`targets`]) as of the last
-    /// pass, H/s: turns [`Inner::deficit`] into time behind.
-    target_rate: HashMap<RedemptionId, f64>,
-    /// When [`Inner::deficit`] was last brought up to date.
-    deficit_at: Option<Instant>,
-    /// The order each rig is on (or heading to), and since when.
-    on_since: HashMap<ConnectionId, (RedemptionId, Instant)>,
     /// Redemption pools (redemption, pool index) whose last new session
-    /// ignored the proxy's starting difficulty: rigs there get
-    /// [`SLOW_START_TURN`].
-    /// The value is the difficulty the pool started at then: only a
-    /// later session that starts near a hint clearly above it shows the
-    /// pool reads hints.
+    /// ignored the proxy's starting difficulty, with the difficulty the
+    /// pool started at then: only a later session that starts near a
+    /// hint clearly above it shows the pool reads hints.
     slow_start: HashMap<(RedemptionId, usize), f64>,
-    /// When an order's only rig moved to a waiting order, per mint
-    /// (`None` = the operator's), within the last turn.
-    last_turn: HashMap<Option<String>, Vec<Instant>>,
 }
 
 /// A rig closed so it reconnects onto an order (see
@@ -1155,7 +1111,6 @@ impl Router {
                     Some((redemption_route(&r, &inner, now)?, serves))
                 }),
         };
-        let moves_by_reconnect = redirect.is_some();
         let (route, serves) = match (back, redirect) {
             (Some(r), _) => {
                 tracing::info!(%conn, rig = ?label, "rig back from a dropped pool session: retrying the same redemption");
@@ -1189,14 +1144,8 @@ impl Router {
                 slot,
                 resumed: None,
                 authorize: authorize.cloned(),
-                moves_by_reconnect,
             },
         );
-        // A rig back from a move it made by reconnecting: its stay on the
-        // order counts from now.
-        if let Some(id) = route.redemption_id().filter(|_| moves_by_reconnect) {
-            inner.on_since.insert(conn, (id, now));
-        }
         let rig = inner.conns.get(&conn).and_then(|b| b.rig.clone());
         drop(inner);
         if let Some(rig) = rig {
@@ -1834,14 +1783,9 @@ impl Router {
             .conns
             .iter()
             .filter(|(_, b)| serves(b))
-            .map(|(c, b)| Rig {
+            .map(|(_, b)| Rig {
                 on: b.effective().redemption_id(),
                 rate: b.rate.rate(now),
-                stint: inner
-                    .on_since
-                    .get(c)
-                    .map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(*t)),
-                turn: inner.turn_of(*c),
             })
             .collect();
         let orders: Vec<QueuedOrder> = active
@@ -1857,11 +1801,11 @@ impl Router {
                 routable: redemption_route(r, &inner, now).is_some(),
             })
             .collect();
-        let (sim_orders, sim_rigs, turns) = sim_input(&active, &inner, &serves, now);
+        let (sim_orders, sim_rigs) = sim_input(&active, &inner, &serves, now);
         drop(inner);
         let mut q = estimate_starts(&orders, &rigs);
         let ids: Vec<RedemptionId> = active.iter().map(|r| r.id).collect();
-        let done = crate::eta::finish_times(sim_orders, sim_rigs, turns);
+        let done = crate::eta::finish_times(sim_orders, sim_rigs);
         for (id, f) in ids.iter().zip(done) {
             if let Some(o) = q.orders.get_mut(id) {
                 o.finish_s = f;
@@ -1910,7 +1854,7 @@ impl Router {
             .filter(|r| r.supplier.as_deref() == mint)
             .collect();
         let inner = self.lock();
-        let (orders, rigs, turns) = sim_input(&active, &inner, &serves, now);
+        let (orders, rigs) = sim_input(&active, &inner, &serves, now);
         drop(inner);
         amounts
             .iter()
@@ -1920,21 +1864,18 @@ impl Router {
                     size: *a,
                     remaining: *a,
                     rate_cap: None,
-                    deficit: 0.0,
                     waited: 0.0,
                     routable: true,
                 });
-                crate::eta::finish_times(o, rigs.clone(), turns.clone())
-                    .pop()
-                    .flatten()
+                crate::eta::finish_times(o, rigs.clone()).pop().flatten()
             })
             .collect()
     }
 
     /// A connection that just switched to `route` asked the pool for
-    /// starting difficulty `hint`, and the pool set `pool`. Logged, and a
-    /// redemption pool that ignored the hint gets longer turns
-    /// ([`SLOW_START_TURN`]).
+    /// starting difficulty `hint`, and the pool set `pool`. Logged, and
+    /// a redemption pool that ignored the hint is noted (see
+    /// [`Router::ignores_start_difficulty`]).
     pub fn start_difficulty(&self, conn: ConnectionId, route: &Route, hint: u64, pool: f64) {
         let hint_f = hint as f64;
         let ignored = pool < hint_f * HINT_IGNORED_BELOW;
@@ -2032,7 +1973,6 @@ impl Router {
             }
         }
         inner.track_unserved(&active, now);
-        inner.track_turns(&active, now);
         // Place the slowest rigs first, so a small order runs on small
         // rigs (less overshoot) and big rigs stay free for big orders;
         // rigs without an estimate go last, oldest connection first.
@@ -2052,8 +1992,6 @@ impl Router {
         // [`rescue`]), so one pass sends each just one rig.
         let mut rescued: std::collections::HashSet<RedemptionId> = Default::default();
         for (conn, _) in ids {
-            // Set when this rig is an order's only one, handed on.
-            let mut turned: Option<Option<String>> = None;
             let target = {
                 let b = &inner.conns[&conn];
                 if b.pending.is_some() || *b.signal.borrow() == Signal::Kick {
@@ -2068,15 +2006,6 @@ impl Router {
                             if let Some(to) = rebalance(&mine, &inner, conn, r, now, &rescued) {
                                 if let Some(sid) = to.redemption_id() {
                                     rescued.insert(sid);
-                                }
-                                let lone = inner
-                                    .conns
-                                    .values()
-                                    .filter(|b| b.effective().redemption_id() == Some(r.id))
-                                    .count()
-                                    == 1;
-                                if lone {
-                                    turned = Some(r.supplier.clone());
                                 }
                                 to
                             } else {
@@ -2132,11 +2061,6 @@ impl Router {
                     }
                 }
             };
-            if let Some(m) = turned {
-                let v = inner.last_turn.entry(m).or_default();
-                v.retain(|t| now.saturating_duration_since(*t) < SLOW_START_TURN);
-                v.push(now);
-            }
             let b = inner.conns.get_mut(&conn).expect("listed above");
             let from = b.route.redemption_id().map(|i| i.to_string());
             match self.mode {
@@ -2280,80 +2204,6 @@ impl Inner {
             .is_some_and(|t| now.saturating_duration_since(*t) < FALLBACK_HOLD)
     }
 
-    /// Bring [`Inner::deficit`] and [`Inner::on_since`] up to date.
-    fn track_turns(&mut self, active: &[Redemption], now: Instant) {
-        let mut on: HashMap<ConnectionId, RedemptionId> = HashMap::new();
-        for (c, b) in &self.conns {
-            if let Some(id) = b.effective().redemption_id() {
-                on.insert(*c, id);
-            }
-        }
-        self.on_since.retain(|c, (id, _)| on.get(c) == Some(id));
-        for (c, id) in on {
-            self.on_since.entry(c).or_insert((id, now));
-        }
-        let dt = self.deficit_at.map_or(0.0, |t| {
-            now.saturating_duration_since(t).min(TURN).as_secs_f64()
-        });
-        self.deficit_at = Some(now);
-        let mut mints: Vec<Option<String>> = active.iter().map(|r| r.supplier.clone()).collect();
-        mints.sort();
-        mints.dedup();
-        let mut add: Vec<(RedemptionId, f64, f64, f64)> = Vec::new();
-        let mut rates: Vec<(RedemptionId, f64)> = Vec::new();
-        for m in mints {
-            let group: Vec<Redemption> =
-                active.iter().filter(|r| r.supplier == m).cloned().collect();
-            let t = targets(&group, self, false, now);
-            let load = loads(self, now);
-            for r in &group {
-                let owed = t.get(&r.id).copied().unwrap_or(0.0);
-                let got = load.get(&r.id).map_or(0.0, |l| l.1);
-                // Ahead by at most a turn: work an order got while nobody
-                // else wanted the rig isn't held against it later.
-                let ahead = owed * TURN.as_secs_f64();
-                add.push((r.id, (owed - got) * dt, ahead, r.target_hashes as f64));
-                rates.push((r.id, owed));
-            }
-        }
-        self.target_rate = rates.into_iter().collect();
-        self.deficit
-            .retain(|id, _| active.iter().any(|r| r.id == *id));
-        for (id, d, ahead, cap) in add {
-            let e = self.deficit.entry(id).or_insert(0.0);
-            *e = (*e + d).clamp(-ahead.min(cap), cap);
-        }
-    }
-
-    /// How long a rig stays on its order before taking turns: [`TURN`],
-    /// or [`SLOW_START_TURN`] on a pool that ignored the starting
-    /// difficulty, or for a rig that can only move by reconnecting.
-    fn turn_of(&self, conn: ConnectionId) -> Duration {
-        let Some(b) = self.conns.get(&conn) else {
-            return TURN;
-        };
-        let slow = b.moves_by_reconnect
-            || b.effective()
-                .redemption_pool()
-                .is_some_and(|k| self.slow_start.contains_key(&k));
-        if slow {
-            SLOW_START_TURN
-        } else {
-            TURN
-        }
-    }
-
-    /// How far order `id` is behind its share, in seconds at its target
-    /// rate (see [`Inner::deficit`]): a small order and a big one a minute
-    /// behind schedule count the same.
-    fn behind(&self, id: RedemptionId) -> f64 {
-        let d = self.deficit.get(&id).copied().unwrap_or(0.0);
-        match self.target_rate.get(&id) {
-            Some(r) if *r > 0.0 => d / r,
-            _ => 0.0,
-        }
-    }
-
     /// Keep [`Inner::unserved_since`] in step with `active`: start the
     /// clock for an order that has no rig heading to it, stop it once one
     /// is, forget orders that are gone.
@@ -2374,8 +2224,8 @@ impl Inner {
 }
 
 /// Where a rig already filling order `current` should go instead, if
-/// anywhere. `current` keeps its fastest rig and at least one rig; else
-/// the rig goes to the oldest order with no rig that has waited
+/// anywhere. `current` keeps its fastest rig and at least one rig until
+/// it is filled; else the rig goes to the oldest order with no rig that has waited
 /// [`STARVE_AFTER`] (the queue), or to the order it brings closest to
 /// its target (see [`targets`]) when the move cuts the two orders' total
 /// distance from their targets by more than [`MOVE_GAIN`] of the rig's
@@ -2393,73 +2243,26 @@ fn rebalance(
     let load = loads(inner, now);
     let heading_to = |id: RedemptionId| load.get(&id).map_or(0, |l| l.0);
     let open = |r: &&Redemption| r.id != current.id && !skip.contains(&r.id);
-    // Waiting orders with a pool to go to, furthest behind first, oldest
-    // on a tie.
-    let waiting = || {
-        let mut w: Vec<(&Redemption, Route)> = active
-            .iter()
-            .filter(open)
-            .filter(|r| heading_to(r.id) == 0)
-            .filter_map(|r| Some((r, redemption_route(r, inner, now)?)))
-            .collect();
-        w.sort_by(|x, y| inner.behind(y.0.id).total_cmp(&inner.behind(x.0.id)));
-        w
-    };
+    // An order's last rig stays until it is filled: orders without one
+    // wait in line.
     if heading_to(current.id) < 2 {
-        // Its only rig: hand it on once it has had its turn, to the
-        // waiting order furthest behind schedule, if that one is further
-        // behind by over half a turn. Then two orders of a size swap
-        // every turn, and a small order beside a big one gets a turn
-        // about as often as its share.
-        let stint = inner
-            .on_since
-            .get(&conn)
-            .map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(*t));
-        let turn = inner.turn_of(conn);
-        if stint < turn {
-            return None;
-        }
-        // Per mint, no more hand-overs in a turn than there are orders
-        // waiting, each from the served order furthest ahead of its
-        // share: they go round in order (one move a turn for one waiting
-        // order), not several rigs onto one order's turn.
-        let waiting_now = active.iter().filter(|r| heading_to(r.id) == 0).count();
-        let recent = inner.last_turn.get(&current.supplier).map_or(0, |v| {
-            v.iter()
-                .filter(|t| now.saturating_duration_since(**t) < turn)
-                .count()
-        });
-        if recent >= waiting_now {
-            return None;
-        }
-        let ahead = active
-            .iter()
-            .filter(|r| heading_to(r.id) > 0)
-            .map(|r| inner.behind(r.id))
-            .fold(f64::INFINITY, f64::min);
-        if inner.behind(current.id) > ahead {
-            return None;
-        }
-        let lead = turn.as_secs_f64() / 2.0;
-        return waiting()
-            .into_iter()
-            .next()
-            .filter(|(r, _)| inner.behind(r.id) - inner.behind(current.id) > lead)
-            .map(|(_, route)| route);
+        return None;
     }
     if fastest_on(inner, current.id, now) == Some(conn) {
         return None;
     }
-    // The queue: an order with no rig past STARVE_AFTER.
-    let queued = waiting()
-        .into_iter()
-        .find(|(r, _)| {
+    // The queue: the oldest order with no rig past STARVE_AFTER.
+    let queued = active
+        .iter()
+        .filter(open)
+        .filter(|r| heading_to(r.id) == 0)
+        .filter(|r| {
             inner
                 .unserved_since
                 .get(&r.id)
                 .is_some_and(|t| now.saturating_duration_since(*t) >= STARVE_AFTER)
         })
-        .map(|(_, route)| route);
+        .find_map(|r| redemption_route(r, inner, now));
     if queued.is_some() {
         return queued;
     }
@@ -2472,7 +2275,7 @@ fn rebalance(
     active
         .iter()
         .filter(open)
-        // An order with no rig waits its turn in the queue above.
+        // An order with no rig waits in line above.
         .filter(|r| heading_to(r.id) > 0)
         .filter_map(|r| {
             let (ti, ai) = (t(&r.id), a(r.id));
@@ -2604,8 +2407,8 @@ fn fastest_on(inner: &Inner, id: RedemptionId, now: Instant) -> Option<Connectio
 /// from the rigs' measured rates and the rules in the module docs. An
 /// order with no rig waits in line, oldest first: it takes a free rig at
 /// once, a spare (from an order with two or more) after [`STARVE_AFTER`],
-/// else the rigs of the order that finishes first. It ignores how moving
-/// spares slows their orders.
+/// else the rig of the order that is filled first (orders served from
+/// the line count too). It ignores how moving spares slows their orders.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RigQueue {
     /// Rigs that fill this mint's orders.
@@ -2649,29 +2452,23 @@ struct Rig {
     on: Option<RedemptionId>,
     /// Hashrate estimate, H/s.
     rate: Option<f64>,
-    /// How long it has been on that order.
-    stint: Duration,
-    /// How long it stays before taking turns (see [`Inner::turn_of`]).
-    turn: Duration,
 }
 
 /// One mint's open orders (`active`, oldest first) and rigs as
-/// [`crate::eta::finish_times`] takes them, with when its lone rigs were
-/// last handed on (seconds from now, negative). A rig with no rate yet
+/// [`crate::eta::finish_times`] takes them. A rig with no rate yet
 /// counts at the others' average.
 fn sim_input(
     active: &[Redemption],
     inner: &Inner,
     serves: &dyn Fn(&Binding) -> bool,
     now: Instant,
-) -> (Vec<crate::eta::SimOrder>, Vec<crate::eta::SimRig>, Vec<f64>) {
+) -> (Vec<crate::eta::SimOrder>, Vec<crate::eta::SimRig>) {
     let orders = active
         .iter()
         .map(|r| crate::eta::SimOrder {
             size: r.target_hashes as f64,
             remaining: r.target_hashes.saturating_sub(r.accumulated_hashes) as f64,
             rate_cap: inner.rate_caps.get(&r.id).copied(),
-            deficit: inner.deficit.get(&r.id).copied().unwrap_or(0.0),
             waited: inner
                 .unserved_since
                 .get(&r.id)
@@ -2694,28 +2491,15 @@ fn sim_input(
     };
     let rigs = mine
         .iter()
-        .map(|(c, b)| crate::eta::SimRig {
+        .map(|(_, b)| crate::eta::SimRig {
             on: b
                 .effective()
                 .redemption_id()
                 .and_then(|id| active.iter().position(|r| r.id == id)),
             rate: b.rate.rate(now).filter(|h| *h > 0.0).unwrap_or(avg),
-            stint: inner.on_since.get(*c).map_or(0.0, |(_, t)| {
-                now.saturating_duration_since(*t).as_secs_f64()
-            }),
-            turn: inner.turn_of(**c).as_secs_f64(),
         })
         .collect();
-    let mint = active.first().map(|r| r.supplier.clone());
-    let turns = mint
-        .and_then(|m| inner.last_turn.get(&m))
-        .map(|v| {
-            v.iter()
-                .map(|t| -now.saturating_duration_since(*t).as_secs_f64())
-                .collect()
-        })
-        .unwrap_or_default();
-    (orders, rigs, turns)
+    (orders, rigs)
 }
 
 /// Hand rigs to waiting orders in line.
@@ -2747,17 +2531,24 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
     let avg = rated.iter().sum::<f64>() / rated.len() as f64;
     let rate_of = |h: Option<f64>| h.filter(|h| *h > 0.0).unwrap_or(avg);
     let on_open = |id: RedemptionId| orders.iter().any(|o| o.id == id);
-    let mut free = rigs
+    // Rates of idle rigs, slowest first (they are placed that way).
+    let mut free: Vec<f64> = rigs
         .iter()
         .filter(|r| r.on.is_none_or(|id| !on_open(id)))
-        .count();
-    let mut spare = 0;
-    // (seconds until it frees up, rigs it frees, its turn if it takes
-    // turns).
-    let mut frees: Vec<(f64, usize, Option<f64>)> = Vec::new();
+        .map(|r| rate_of(r.rate))
+        .collect();
+    free.sort_by(|a, b| b.total_cmp(a));
+    // Rates of rigs beside an order's fastest, fastest first.
+    let mut spare: Vec<f64> = Vec::new();
+    // (seconds until the rig is free, its rate): an order's last rig
+    // frees up when the order is filled.
+    let mut frees: Vec<(f64, f64)> = Vec::new();
     for o in orders {
-        let mine: Vec<&Rig> = rigs.iter().filter(|r| r.on == Some(o.id)).collect();
-        let on: Vec<f64> = mine.iter().map(|r| rate_of(r.rate)).collect();
+        let mut on: Vec<f64> = rigs
+            .iter()
+            .filter(|r| r.on == Some(o.id))
+            .map(|r| rate_of(r.rate))
+            .collect();
         out.orders.insert(
             o.id,
             OrderStart {
@@ -2767,39 +2558,25 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
             },
         );
         if !on.is_empty() {
-            spare += on.len() - 1;
-            let done = o.remaining / on.iter().sum::<f64>();
-            if mine.len() == 1 {
-                // Its only rig takes turns: it moves once its turn is up.
-                let turn = mine[0].turn.as_secs_f64();
-                let up = (turn - mine[0].stint.as_secs_f64()).max(0.0);
-                frees.push((done.min(up), 1, (up < done).then_some(turn)));
-            } else {
-                frees.push((done, on.len(), None));
-            }
+            on.sort_by(|a, b| b.total_cmp(a));
+            frees.push((o.remaining / on.iter().sum::<f64>(), on[0]));
+            spare.extend_from_slice(&on[1..]);
         }
     }
+    spare.sort_by(|a, b| b.total_cmp(a));
     let starve = STARVE_AFTER.as_secs_f64();
-    let mut next = |waited: f64| -> Option<f64> {
-        if free > 0 {
-            free -= 1;
-            return Some(0.0);
-        }
-        if spare > 0 {
-            spare -= 1;
-            return Some((starve - waited).max(0.0));
-        }
-        let f = frees
-            .iter_mut()
-            .filter(|f| f.1 > 0)
-            .min_by(|a, b| a.0.total_cmp(&b.0))?;
-        let at = f.0;
-        if let Some(turn) = f.2 {
-            // A rig taking turns comes round again a turn later.
-            f.0 += turn;
+    // When the next order in line, owed `remaining` and waiting for
+    // `waited` s, gets a rig; that rig is free again once it fills it.
+    let mut next = |waited: f64, remaining: f64| -> Option<f64> {
+        let (at, h) = if let Some(h) = free.pop() {
+            (0.0, h)
+        } else if let Some(h) = spare.pop() {
+            ((starve - waited).max(0.0), h)
         } else {
-            f.1 -= 1;
-        }
+            let i = (0..frees.len()).min_by(|a, b| frees[*a].0.total_cmp(&frees[*b].0))?;
+            frees.swap_remove(i)
+        };
+        frees.push((at + remaining / h, h));
         Some(at)
     };
     for o in orders {
@@ -2807,7 +2584,7 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
             continue;
         }
         let start = if o.routable {
-            next(o.waited.as_secs_f64())
+            next(o.waited.as_secs_f64(), o.remaining)
         } else {
             None
         };
@@ -2815,7 +2592,7 @@ fn estimate_starts(orders: &[QueuedOrder], rigs: &[Rig]) -> RigQueue {
             e.start_s = start;
         }
     }
-    out.new_order_start_s = next(0.0);
+    out.new_order_start_s = next(0.0, 0.0);
     out
 }
 
@@ -2891,21 +2668,13 @@ fn pick_route(
                 (Some(_), Some(h)) => load == 0 || h <= room,
                 _ => true,
             };
-            // An order with no rig takes one (the line: furthest behind
-            // its share first, then oldest);
+            // An order with no rig takes one (the line: oldest first);
             // else the order furthest below its share, then the one with
             // fewest rigs, then the oldest.
-            ((load == 0 || room > 0.0) && fits).then_some((
-                load > 0,
-                -room,
-                age,
-                route,
-                load,
-                -inner.behind(r.id),
-            ))
+            ((load == 0 || room > 0.0) && fits).then_some((load > 0, -room, age, route, load))
         })
         .min_by(|a, b| match (a.0, b.0) {
-            (false, false) => a.5.total_cmp(&b.5).then(a.2.cmp(&b.2)),
+            (false, false) => a.2.cmp(&b.2),
             (false, true) => std::cmp::Ordering::Less,
             (true, false) => std::cmp::Ordering::Greater,
             (true, true) => a.1.total_cmp(&b.1).then((a.4, a.2).cmp(&(b.4, b.2))),
@@ -4287,42 +4056,60 @@ mod tests {
     }
 
     #[test]
-    fn with_more_orders_than_rigs_orders_take_turns() {
+    fn with_more_orders_than_rigs_orders_wait_in_line() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
         let t0 = Instant::now();
-        open_thh(&ledger, 1, 1000);
+        open_thh(&ledger, 1, 1);
         let a = router.assign(ConnectionId::next());
         warm(&router, a.conn, 10.0, t0);
-        open_thh(&ledger, 2, 1000);
-        open_thh(&ledger, 3, 1000);
-        let sim = simulate(&router, &ledger, &[(a.conn, 10.0)], t0, 3600);
-        // Each order starts within two turns; then they go round, each
-        // waiting two turns (the first order, ahead from the start, once
-        // waits longer); the rig moves about once a turn.
-        let turn = TURN.as_secs();
-        for n in 1..=3 {
-            assert!(
-                sim.first[&rid(n)] <= 2 * turn + 20,
-                "order {n} started late"
-            );
-        }
-        assert!(sim.longest_wait <= 4 * turn, "{}", sim.longest_wait);
+        open_thh(&ledger, 2, 1);
+        open_thh(&ledger, 3, 1);
+        // 1 THh at 10 TH/s: 360 s each, one after another, oldest first.
+        let sim = simulate(&router, &ledger, &[(a.conn, 10.0)], t0, 1200);
+        assert_eq!(sim.first[&rid(1)], 0);
         assert!(
-            sim.moves as u64 <= 3600 / turn + 2,
-            "{} moves in an hour",
-            sim.moves
+            (340..=380).contains(&sim.first[&rid(2)]),
+            "{}",
+            sim.first[&rid(2)]
         );
-        // Equal orders, equal hashes, within a turn's work.
-        let total: f64 = sim.got.values().sum();
-        for n in 1..=3 {
-            let share = sim.got[&rid(n)] / total;
-            assert!((share - 1.0 / 3.0).abs() < 0.1, "order {n}: {share}");
-        }
+        assert!(
+            (690..=760).contains(&sim.first[&rid(3)]),
+            "{}",
+            sim.first[&rid(3)]
+        );
+        // The rig moved only when an order was filled: twice on, then
+        // back to the default pool.
+        assert_eq!(sim.moves, 3);
+        assert!(ledger.active().is_empty());
     }
 
     #[test]
-    fn four_rigs_and_five_orders_take_turns() {
+    fn a_resumed_order_keeps_its_place_in_line() {
+        use hashu_core::redemption::Pauser;
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 1);
+        let a = router.assign(ConnectionId::next());
+        warm(&router, a.conn, 10.0, t0);
+        open_thh(&ledger, 2, 1);
+        open_thh(&ledger, 3, 1);
+        // Order 1 pauses: its rig goes to 2, the next in line.
+        ledger.pause(&rid(1), Pauser::Redeemer).unwrap();
+        assert_eq!(router.reconcile_at(t0), 1);
+        assert_eq!(switch_target(&a).redemption_id(), Some(rid(2)));
+        router.switched(a.conn, switch_target(&a));
+        // Back on, it waits rather than taking the rig back...
+        ledger.resume(&rid(1), Pauser::Redeemer).unwrap();
+        assert_eq!(router.reconcile_at(t0 + STARVE_AFTER * 2), 0);
+        // ...and is ahead of 3 once 2 is filled.
+        let sim = simulate(&router, &ledger, &[(a.conn, 10.0)], t0, 1200);
+        assert!(sim.first[&rid(1)] < sim.first[&rid(3)]);
+    }
+
+    #[test]
+    fn four_rigs_and_five_orders_leave_the_fifth_in_line() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
         let t0 = Instant::now();
@@ -4337,28 +4124,37 @@ mod tests {
             open_thh(&ledger, n, 1000);
         }
         let sim = simulate(&router, &ledger, &rigs, t0, 3600);
-        let total: f64 = sim.got.values().sum();
-        let shares: Vec<f64> = (1..=5).map(|n| sim.got[&rid(n)] / total).collect();
-        let mean_stay = sim.stays.iter().sum::<u64>() as f64 / sim.stays.len() as f64;
-        let turn = TURN.as_secs();
-        // Four first placements, then one hand-over a turn.
-        assert!(
-            sim.moves as u64 <= 4 + 3600 / turn + 1,
-            "{} moves",
-            sim.moves
-        );
-        // Each order a fifth of the hashes.
-        for (n, share) in shares.iter().enumerate() {
-            assert!((share - 0.2).abs() < 0.02, "order {}: {share}", n + 1);
+        // Four placements, then nothing moves until an order is filled.
+        assert_eq!(sim.moves, 4);
+        for n in 1..=4 {
+            assert!(sim.got[&rid(n)] > 0.0, "order {n}");
         }
-        // A rig stays about four turns (four rigs, five orders), and an
-        // order waits about one.
-        assert!(
-            (3.0 * turn as f64..5.0 * turn as f64).contains(&mean_stay),
-            "mean stay {mean_stay} s"
-        );
-        assert!(sim.stays.iter().all(|s| *s >= turn), "{:?}", sim.stays);
-        assert!(sim.longest_wait <= 2 * turn, "{}", sim.longest_wait);
+        assert!(!sim.got.contains_key(&rid(5)));
+    }
+
+    #[test]
+    fn many_small_orders_cannot_stall_a_big_one() {
+        // A big order on two rigs; then twenty small ones. The big one
+        // keeps its fastest rig to the end, so it is filled within the
+        // time its one rig takes, however many small ones queue up.
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        open_thh(&ledger, 1, 10);
+        let rigs: Vec<_> = [10.0, 12.0]
+            .iter()
+            .map(|th| {
+                let a = router.assign(ConnectionId::next());
+                warm(&router, a.conn, *th, t0);
+                (a.conn, *th)
+            })
+            .collect();
+        for n in 2..=21 {
+            open_thh(&ledger, n, 1);
+        }
+        // 10 THh at 12 TH/s: 3000 s.
+        let _ = simulate(&router, &ledger, &rigs, t0, 3100);
+        assert!(ledger.active().iter().all(|r| r.id != rid(1)));
     }
 
     /// A small, seeded random source for the rental simulation.
@@ -4766,10 +4562,10 @@ mod tests {
         // Nothing mined goes uncredited.
         assert!(f.lost_hashes.abs() < 1e6, "{f:?}");
         assert!(f.delivered_share > 0.99, "{f:?}");
-        // Up to 65 orders on 3 to 13 rigs: every order is mining within
-        // 40 min of redeeming, and one whose rental ended gets a rig
-        // back within 45 min.
-        assert!(f.first_small.1.max(f.first_large.1) <= 40 * 60, "{f:?}");
+        // Up to 80 orders on 3 to 13 rigs: orders wait in line for a rig
+        // (median about 2.5 h, worst under 5 h here), and one whose
+        // rental ended gets a rig back within 45 min.
+        assert!(f.first_small.1.max(f.first_large.1) <= 5 * 3600, "{f:?}");
         assert!(f.longest_changeover_gap <= 45 * 60, "{f:?}");
         // The 3 h check rented, and most orders finish within 6 h.
         assert!(f.extra_rigs > 0, "{f:?}");
@@ -4808,32 +4604,26 @@ mod tests {
     }
 
     #[test]
-    fn a_small_order_beside_a_whale_gets_turns_by_its_share() {
+    fn a_small_order_waits_for_a_whale_on_the_only_rig() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
         let t0 = Instant::now();
-        open_thh(&ledger, 1, 100_000);
+        open_thh(&ledger, 1, 10);
         let a = router.assign(ConnectionId::next());
         warm(&router, a.conn, 10.0, t0);
-        // A tenth of the whale: it is owed about a tenth of the rig.
-        open_thh(&ledger, 2, 10_000);
-        let sim = simulate(&router, &ledger, &[(a.conn, 10.0)], t0, 4 * 3600);
-        let total: f64 = sim.got.values().sum();
-        let small = sim.got[&rid(2)] / total;
-        assert!((0.04..0.2).contains(&small), "small got {small}");
-        // Neither starves: the small one starts within three turns (once
-        // it is behind by half a turn's work) and both keep getting
-        // turns.
+        open_thh(&ledger, 2, 1);
+        // The whale takes 3600 s on the rig; the small one then 360 s.
+        let sim = simulate(&router, &ledger, &[(a.conn, 10.0)], t0, 4200);
         assert!(
-            sim.first[&rid(2)] <= 3 * TURN.as_secs(),
+            (3600..=3620).contains(&sim.first[&rid(2)]),
             "{}",
             sim.first[&rid(2)]
         );
-        assert!(sim.longest_wait < 3600, "{}", sim.longest_wait);
+        assert!(ledger.active().is_empty());
     }
 
     #[test]
-    fn an_only_rig_stays_a_turn_before_it_moves() {
+    fn an_only_rig_stays_until_its_order_is_filled() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
         let t0 = Instant::now();
@@ -4843,83 +4633,39 @@ mod tests {
         router.reconcile_at(t0);
         open_thh(&ledger, 2, 1000);
         let mut t = t0;
-        while t < t0 + TURN {
+        while t < t0 + Duration::from_secs(3600) {
             assert_eq!(router.reconcile_at(t), 0);
             t += STARVE_AFTER;
         }
-        assert_eq!(router.reconcile_at(t0 + TURN + STARVE_AFTER), 1);
-        assert_eq!(switch_target(&a).redemption_id(), Some(rid(2)));
+        assert_eq!(router.current(a.conn), Some(rid(1)));
     }
 
     #[test]
-    fn a_waiting_order_expects_the_only_rig_when_its_turn_is_up() {
+    fn waiting_orders_expect_the_rig_as_each_order_ahead_is_filled() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
         let t0 = Instant::now();
-        open_thh(&ledger, 1, 1000);
+        open_thh(&ledger, 1, 1);
         let a = router.assign(ConnectionId::next());
         warm(&router, a.conn, 10.0, t0);
         router.reconcile_at(t0);
-        open_thh(&ledger, 2, 1000);
-        open_thh(&ledger, 3, 1000);
-        let t1 = t0 + TURN / 2;
-        router.reconcile_at(t1);
-        let q = router.rig_queue_at(None, t1);
-        let turn = TURN.as_secs_f64();
-        let half = turn / 2.0;
-        // 1000 THh at 10 TH/s takes 100 h: turns come far sooner.
-        assert_eq!(q.orders[&rid(2)].start_s, Some(turn - half));
-        assert_eq!(q.orders[&rid(3)].start_s, Some(2.0 * turn - half));
-        assert_eq!(q.new_order_start_s, Some(3.0 * turn - half));
-    }
-
-    #[test]
-    fn a_rig_on_a_pool_that_ignores_the_starting_difficulty_stays_longer() {
-        let ledger = Arc::new(RedemptionLedger::new());
-        let router = Router::new("default:3333", ledger.clone());
-        let t0 = Instant::now();
-        open_thh(&ledger, 1, 1000);
-        let a = router.assign(ConnectionId::next());
-        warm(&router, a.conn, 10.0, t0);
+        open_thh(&ledger, 2, 1);
+        open_thh(&ledger, 3, 2);
         router.reconcile_at(t0);
-        open_thh(&ledger, 2, 1000);
-        // Like Hashpool: asked for 4,096, it starts the session at its
-        // own fixed 64.
-        router.start_difficulty(a.conn, &a.route, 4096, 64.0);
-        assert!(router.ignores_start_difficulty(rid(1), 0));
-        let mut t = t0;
-        while t < t0 + SLOW_START_TURN {
-            assert_eq!(router.reconcile_at(t), 0, "{:?}", t - t0);
-            t += STARVE_AFTER;
-        }
-        assert_eq!(router.reconcile_at(t), 1);
-        assert_eq!(switch_target(&a).redemption_id(), Some(rid(2)));
-        // A pool that starts near the hint (rounded its own way) gets
-        // normal turns again.
-        router.start_difficulty(a.conn, &a.route, 4096, 4000.0);
-        assert!(!router.ignores_start_difficulty(rid(1), 0));
+        let q = router.rig_queue_at(None, t0);
+        // 1 THh at 10 TH/s takes 360 s.
+        let near = |a: Option<f64>, want: f64| {
+            let a = a.expect("an estimate");
+            assert!((a - want).abs() < 5.0, "{a} vs {want}");
+        };
+        near(q.orders[&rid(2)].start_s, 360.0);
+        near(q.orders[&rid(3)].start_s, 720.0);
+        near(q.new_order_start_s, 1440.0);
+        near(q.orders[&rid(3)].finish_s, 1440.0);
     }
 
     #[test]
-    fn a_small_rigs_switch_cannot_clear_a_slow_start_pool() {
-        let ledger = Arc::new(RedemptionLedger::new());
-        let router = Router::new("default:3333", ledger.clone());
-        open_thh(&ledger, 1, 1000);
-        let a = router.assign(ConnectionId::next());
-        // Hashpool: a rental asks for 65,536 and starts at 8,192.
-        router.start_difficulty(a.conn, &a.route, 65_536, 8192.0);
-        assert!(router.ignores_start_difficulty(rid(1), 0));
-        // A 7 TH/s rig asks for 4,096 and starts at the same 8,192: that
-        // looks met but proves nothing.
-        router.start_difficulty(a.conn, &a.route, 4096, 8192.0);
-        assert!(router.ignores_start_difficulty(rid(1), 0));
-        // A hint well above 8,192 that the pool meets does.
-        router.start_difficulty(a.conn, &a.route, 65_536, 65_536.0);
-        assert!(!router.ignores_start_difficulty(rid(1), 0));
-    }
-
-    #[test]
-    fn a_rig_that_moves_by_reconnecting_stays_longer_from_when_it_is_back() {
+    fn a_rig_back_from_a_reconnect_move_stays_on_its_order() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = operator_router(ledger.clone());
         let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
@@ -4948,32 +4694,29 @@ mod tests {
         assert_eq!(back.route.redemption_id(), Some(rid(2)));
         let t0 = Instant::now();
         warm(&router, b, 10.0, t0);
-        assert_eq!(router.lock().turn_of(b), SLOW_START_TURN);
-        // Its stay counts from its return: no move for the long turn.
         let mut t = t0;
-        while t < t0 + SLOW_START_TURN - STARVE_AFTER {
+        while t < t0 + Duration::from_secs(600) {
             assert_eq!(router.reconcile_at(t), 0, "{:?}", t - t0);
             t += STARVE_AFTER;
         }
     }
 
     #[test]
-    fn start_estimates_count_the_longer_turn_on_a_slow_start_pool() {
+    fn a_small_rigs_switch_cannot_clear_a_slow_start_pool() {
         let ledger = Arc::new(RedemptionLedger::new());
         let router = Router::new("default:3333", ledger.clone());
-        let t0 = Instant::now();
         open_thh(&ledger, 1, 1000);
         let a = router.assign(ConnectionId::next());
-        warm(&router, a.conn, 10.0, t0);
-        router.reconcile_at(t0);
-        router.start_difficulty(a.conn, &a.route, 4096, 64.0);
-        open_thh(&ledger, 2, 1000);
-        router.reconcile_at(t0);
-        let q = router.rig_queue_at(None, t0);
-        assert_eq!(
-            q.orders[&rid(2)].start_s,
-            Some(SLOW_START_TURN.as_secs_f64())
-        );
+        // Hashpool: a rental asks for 65,536 and starts at 8,192.
+        router.start_difficulty(a.conn, &a.route, 65_536, 8192.0);
+        assert!(router.ignores_start_difficulty(rid(1), 0));
+        // A 7 TH/s rig asks for 4,096 and starts at the same 8,192: that
+        // looks met but proves nothing.
+        router.start_difficulty(a.conn, &a.route, 4096, 8192.0);
+        assert!(router.ignores_start_difficulty(rid(1), 0));
+        // A hint well above 8,192 that the pool meets does.
+        router.start_difficulty(a.conn, &a.route, 65_536, 65_536.0);
+        assert!(!router.ignores_start_difficulty(rid(1), 0));
     }
 
     #[test]
