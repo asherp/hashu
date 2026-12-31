@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use hashu_core::hashprice::{HashpriceOracle, HashpriceSample, SampleBuffer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Default MRR API v2 base URL.
@@ -518,6 +519,176 @@ impl MrrAccount {
         };
         parse_rentals(&body)
     }
+
+    /// A signed call to `endpoint` (no query), with a JSON body for PUT;
+    /// the answer's `data`.
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        endpoint: &str,
+        body: Option<Value>,
+    ) -> Result<Value, MrrError> {
+        let nonce = self.nonce();
+        let mut req = self
+            .http
+            .request(method, format!("{}{endpoint}", self.base))
+            .header("Accept", "application/json")
+            .header("x-api-key", &self.key)
+            .header("x-api-nonce", nonce.to_string())
+            .header("x-api-sign", self.sign(nonce, endpoint));
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        match resp.json::<Value>().await {
+            Ok(b) => data_of(b),
+            Err(_) if !status.is_success() => Err(MrrError::Status {
+                status,
+                body: String::new(),
+            }),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// `GET /whoami`: what this key may do.
+    pub async fn permissions(&self) -> Result<MrrPermissions, MrrError> {
+        let d = self.call(reqwest::Method::GET, "/whoami", None).await?;
+        let yes = |k: &str| {
+            d.pointer(&format!("/permissions/{k}"))
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+        };
+        Ok(MrrPermissions {
+            rent: yes("rent"),
+            rigs: yes("rigs"),
+            withdraw: yes("withdraw"),
+        })
+    }
+
+    /// `GET /rental/<id>;<id>…/pool`: each rental's pools, by rental id.
+    pub async fn rental_pools(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, Vec<RentalPool>)>, MrrError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let endpoint = format!("/rental/{}/pool", ids.join(";"));
+        let d = self.call(reqwest::Method::GET, &endpoint, None).await?;
+        Ok(parse_pools(&d))
+    }
+
+    /// `PUT /rental/<id>/pool/<priority>`: replace that pool on a rental.
+    pub async fn set_rental_pool(&self, id: &str, pool: &RentalPool) -> Result<(), MrrError> {
+        let endpoint = format!("/rental/{id}/pool/{}", pool.priority);
+        let body = serde_json::json!({
+            "host": pool.host,
+            "port": pool.port,
+            "user": pool.user,
+            "pass": pool.pass,
+        });
+        let d = self
+            .call(reqwest::Method::PUT, &endpoint, Some(body))
+            .await?;
+        // `{ "id", "success" }`, or a list of them.
+        let ok = |v: &Value| v.get("success").and_then(Value::as_bool) != Some(false);
+        let fine = match &d {
+            Value::Array(a) => a.iter().all(ok),
+            v => ok(v),
+        };
+        if fine {
+            Ok(())
+        } else {
+            Err(MrrError::Api(format!("MRR refused the pool change: {d}")))
+        }
+    }
+}
+
+/// One pool on a rental, as `GET /rental/<ids>/pool` lists it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct RentalPool {
+    /// 0 (first) to 4.
+    pub priority: u8,
+    /// Host without `stratum+tcp://`.
+    pub host: String,
+    pub port: u16,
+    /// The worker name the rental's rig mines under.
+    pub user: String,
+    /// The worker password. Never serialized out.
+    #[serde(skip_serializing, default)]
+    pub pass: String,
+}
+
+impl std::fmt::Debug for RentalPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RentalPool")
+            .field("priority", &self.priority)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an API key may do, from `GET /whoami`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MrrPermissions {
+    pub rent: bool,
+    pub rigs: bool,
+    pub withdraw: bool,
+}
+
+/// `data` of a successful answer, else the API's message.
+fn data_of(body: Value) -> Result<Value, MrrError> {
+    if body.get("success").and_then(Value::as_bool) != Some(true) {
+        let msg = body
+            .pointer("/data/message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| body.to_string());
+        return Err(MrrError::Api(msg));
+    }
+    Ok(body.get("data").cloned().unwrap_or(Value::Null))
+}
+
+fn parse_pools(data: &Value) -> Vec<(String, Vec<RentalPool>)> {
+    // One rental answers an object, several a list of them.
+    let list = match data {
+        Value::Array(a) => a.clone(),
+        v => vec![v.clone()],
+    };
+    list.iter()
+        .filter_map(|r| {
+            let id = match r.get("rigid").or_else(|| r.get("id"))? {
+                Value::String(s) => s.clone(),
+                v => v.to_string(),
+            };
+            let pools = r
+                .get("pools")
+                .and_then(Value::as_array)
+                .map(|ps| {
+                    ps.iter()
+                        .filter_map(|p| {
+                            let text = |k: &str| match p.get(k)? {
+                                Value::String(s) => Some(s.trim().to_string()),
+                                v @ Value::Number(_) => Some(v.to_string()),
+                                _ => None,
+                            };
+                            Some(RentalPool {
+                                priority: text("priority")?.parse().ok()?,
+                                host: text("host")?,
+                                port: text("port")?.parse().ok()?,
+                                user: text("user")?,
+                                pass: text("pass").unwrap_or_default(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((id, pools))
+        })
+        .collect()
 }
 
 fn parse_rentals(body: &Value) -> Result<Vec<ActiveRental>, MrrError> {
@@ -906,6 +1077,84 @@ mod http_tests {
         a.active_rentals().await.unwrap();
         let n2: u64 = srv.requests()[1].headers["x-api-nonce"].parse().unwrap();
         assert!(n2 > nonce);
+    }
+
+    #[tokio::test]
+    async fn rental_pools_are_read_and_set() {
+        let srv = serve(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/whoami") => json(j!({ "success": true, "data": {
+                "permissions": { "rent": "yes", "rigs": "no", "withdraw": "no" } } })),
+            ("GET", "/rental/7/pool") => json(j!({ "success": true, "data": {
+                "rigid": "7", "pools": [
+                    { "priority": "0", "host": "mine.example", "port": "3333", "user": "op.mrr", "pass": "pw" },
+                    { "priority": 1, "host": "backup.example", "port": 443, "user": "b" },
+                    { "priority": "x", "host": "bad", "port": "1", "user": "u" },
+                ] } })),
+            ("GET", "/rental/7;8/pool") => json(j!({ "success": true, "data": [
+                { "rigid": "7", "pools": [] }, { "rigid": 8 } ] })),
+            ("PUT", "/rental/7/pool/0") => json(j!({ "success": true, "data": { "id": "7", "success": true } })),
+            ("PUT", "/rental/9/pool/0") => json(j!({ "success": true, "data": [{ "id": "9", "success": false }] })),
+            _ => json(j!({ "success": false, "data": { "message": "no permission" } })),
+        })
+        .await;
+        let a = MrrAccount::with_base(srv.base.clone(), "sha256".into(), "K".into(), "S".into());
+        assert_eq!(
+            a.permissions().await.unwrap(),
+            MrrPermissions {
+                rent: true,
+                rigs: false,
+                withdraw: false
+            }
+        );
+        assert!(a.rental_pools(&[]).await.unwrap().is_empty());
+        let one = a.rental_pools(&["7".into()]).await.unwrap();
+        assert_eq!(one.len(), 1);
+        let (id, pools) = &one[0];
+        assert_eq!(id, "7");
+        assert_eq!(pools.len(), 2, "a pool with a bad priority is skipped");
+        assert_eq!(
+            (
+                pools[0].user.as_str(),
+                pools[0].pass.as_str(),
+                pools[0].port
+            ),
+            ("op.mrr", "pw", 3333)
+        );
+        assert_eq!((pools[1].priority, pools[1].pass.as_str()), (1, ""));
+        // The password never leaves the mine.
+        assert!(!serde_json::to_string(&pools[0]).unwrap().contains("pw"));
+        assert!(!format!("{:?}", pools[0]).contains("pw"));
+        let two = a.rental_pools(&["7".into(), "8".into()]).await.unwrap();
+        assert_eq!(
+            two.iter()
+                .map(|(i, p)| (i.as_str(), p.len()))
+                .collect::<Vec<_>>(),
+            vec![("7", 0), ("8", 0)]
+        );
+
+        let mut p = pools[0].clone();
+        p.user = "op.mrr-7".into();
+        a.set_rental_pool("7", &p).await.unwrap();
+        let put = srv
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PUT")
+            .unwrap();
+        let nonce: u64 = put.headers["x-api-nonce"].parse().unwrap();
+        assert_eq!(put.headers["x-api-sign"], a.sign(nonce, "/rental/7/pool/0"));
+        let body: Value = serde_json::from_str(&put.body).unwrap();
+        assert_eq!(
+            body,
+            j!({ "host": "mine.example", "port": 3333, "user": "op.mrr-7", "pass": "pw" })
+        );
+        assert!(matches!(
+            a.set_rental_pool("9", &p).await,
+            Err(MrrError::Api(_))
+        ));
+        match a.set_rental_pool("10", &p).await {
+            Err(MrrError::Api(m)) => assert_eq!(m, "no permission"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]
