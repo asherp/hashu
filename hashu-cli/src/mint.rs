@@ -200,6 +200,10 @@ pub struct RunArgs {
     /// over five minutes. 0: no priming.
     #[arg(long, env = "HASHU_PRIME_BUDGET_TIH", default_value_t = crate::prime::DEFAULT_BUDGET_TIH)]
     pub prime_budget_tih: u64,
+    /// Most new Hashpool keys primed in any 24 hours, so opening many
+    /// keys can't burn the mine's hashrate.
+    #[arg(long, env = "HASHU_PRIME_DAILY_MAX", default_value_t = crate::prime::DEFAULT_DAILY_MAX)]
+    pub prime_daily_max: u64,
     /// Redeem only to pools the proxy reaches encrypted: `stratum+ssl://`
     /// (TLS, certificate checked) or `stratum2+tcp://` (Stratum V2).
     /// Quotes and pool changes naming a plain `stratum+tcp://` pool, as
@@ -1391,6 +1395,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .with_rigs(rigs.clone())
                     .with_primer(crate::prime::check());
                 crate::prime::set_budget(args.prime_budget_tih);
+                crate::prime::set_daily_max(args.prime_daily_max);
                 // Pending melts from before a restart finalize when their
                 // redemptions end, like new ones.
                 m.track_pending_quotes(&melt_quotes);

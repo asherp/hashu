@@ -8,8 +8,8 @@ version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 - #332 The mine pays a new Hashpool key's first 5 minutes
-  - Wallet proves the key is new; only paid work counts
   - Small rigs prime it (HASHU_PRIME_BUDGET_TIH, 2 PiH); then capped at 3x
+  - Only orders of at least the budget; at most 24 keys a day (HASHU_PRIME_DAILY_MAX)
 - #335 Rental card lists running and finished MRR rentals
   - Includes rentals made by hand; the mine's own show their spell name
 - #334 Operator summary tiles scale hashes to TiH, PiH or EiH

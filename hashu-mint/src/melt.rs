@@ -170,6 +170,9 @@ impl HashrateRequest {
 pub struct PrimeAsk {
     pub pool_url: String,
     pub worker_name: String,
+    /// The redemption's size, so the check can skip orders smaller than
+    /// what priming costs.
+    pub amount_tih: u64,
     /// The key's quote-lookup signature at the pool's mint.
     pub signature: String,
 }
@@ -307,6 +310,7 @@ impl HashrateMelter {
         let ask = PrimeAsk {
             pool_url: req.pool_url.clone(),
             worker_name: req.worker_name.clone(),
+            amount_tih: req.amount_tih,
             signature: sig.clone(),
         };
         tokio::time::timeout(PRIME_CHECK_TIMEOUT, (primer.0)(ask))

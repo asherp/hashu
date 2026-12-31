@@ -6,9 +6,15 @@
 //! the pool's mint for the key's quotes: none means the pool never
 //! credited the key, so the mine primes it, paying for its first five
 //! minutes there with rigs adding up to [`max_hps`] of its budget.
+//!
+//! So that opening many new keys can't burn the mine's hashrate, only an
+//! order at least as big as the budget is primed (the mine never spends
+//! more priming than the order paid for), and at most [`daily_max`] keys
+//! are primed in any 24 hours.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hashu_core::prime::{Prime, GATE_MS};
 use hashu_core::redemption::HASHES_PER_TIH;
@@ -32,6 +38,63 @@ pub fn set_budget(tih: u64) {
 /// The priming budget, TiH.
 pub fn budget() -> u64 {
     BUDGET.load(Ordering::Relaxed)
+}
+
+/// Most keys primed in any 24 hours, by default (about 41 sats at the
+/// default budget and 848 msat/PiH).
+pub const DEFAULT_DAILY_MAX: u64 = 24;
+
+static DAILY_MAX: AtomicU64 = AtomicU64::new(DEFAULT_DAILY_MAX);
+
+/// Set the most keys primed in any 24 hours (`HASHU_PRIME_DAILY_MAX`).
+pub fn set_daily_max(n: u64) {
+    DAILY_MAX.store(n, Ordering::Relaxed);
+}
+
+/// The most keys primed in any 24 hours.
+pub fn daily_max() -> u64 {
+    DAILY_MAX.load(Ordering::Relaxed)
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+/// When (unix ms) keys were primed in the last 24 hours.
+#[derive(Debug, Default)]
+pub struct Quota(VecDeque<u64>);
+
+impl Quota {
+    fn trim(&mut self, now_ms: u64) {
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now_ms.saturating_sub(*t) >= DAY_MS)
+        {
+            self.0.pop_front();
+        }
+    }
+
+    /// Whether another key may be primed now, under `max` a day.
+    pub fn open(&mut self, now_ms: u64, max: u64) -> bool {
+        self.trim(now_ms);
+        (self.0.len() as u64) < max
+    }
+
+    /// Count a key primed now, if `max` allows: whether it did.
+    pub fn take(&mut self, now_ms: u64, max: u64) -> bool {
+        let ok = self.open(now_ms, max);
+        if ok {
+            self.0.push_back(now_ms);
+        }
+        ok
+    }
+}
+
+static QUOTA: Mutex<Quota> = Mutex::new(Quota(VecDeque::new()));
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// [`info_json`] for the operator's designated pool as set now.
@@ -69,15 +132,37 @@ pub fn mint_for(cfg: &expired::Config, pool_url: &str) -> Option<String> {
 }
 
 /// Whether to prime `ask`'s key, given the pools in `cfg`: the priming if
-/// its key is new at its pool's mint.
-pub async fn decide(cfg: &expired::Config, ask: PrimeAsk, budget_tih: u64) -> Option<Prime> {
+/// the order is at least `budget_tih`, its key is new at its pool's mint,
+/// and fewer than `max` keys were primed in the last 24 hours (`quota`).
+pub async fn decide(
+    cfg: &expired::Config,
+    ask: PrimeAsk,
+    budget_tih: u64,
+    max: u64,
+    quota: &Mutex<Quota>,
+) -> Option<Prime> {
+    let lock = || {
+        quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if ask.amount_tih < budget_tih {
+        return None;
+    }
     let mint = mint_for(cfg, &ask.pool_url)?;
     let key = hashpool::username_key(&ask.worker_name)?;
+    if !lock().open(now_ms(), max) {
+        tracing::info!(pool = %ask.pool_url, %key, "new pool key not primed: daily limit reached");
+        return None;
+    }
     match hashpool::Client::new(&mint)
         .key_has_quotes(&key, &ask.signature)
         .await
     {
         Ok(false) => {
+            if !lock().take(now_ms(), max) {
+                return None;
+            }
             tracing::info!(pool = %ask.pool_url, %key, "priming a new pool key");
             Some(Prime::new(
                 ask.pool_url,
@@ -103,7 +188,7 @@ pub fn check() -> PrimeCheck {
                 return None;
             }
             let pool = expired::operator()?;
-            decide(&pool.config, ask, budget_tih).await
+            decide(&pool.config, ask, budget_tih, daily_max(), &QUOTA).await
         })
     })
 }
@@ -123,6 +208,7 @@ pub fn info_json(cfg: Option<&expired::Config>, budget_tih: u64) -> Value {
         "gate_s": GATE_MS / 1000,
         "max_hs": max_hps(budget_tih),
         "cap_factor": hashu_core::prime::CAP_FACTOR,
+        "min_tih": budget_tih,
     })
 }
 
@@ -153,6 +239,10 @@ mod tests {
     use cdk::nuts::SecretKey;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn fresh() -> Mutex<Quota> {
+        Mutex::new(Quota::default())
+    }
 
     const MINT_PUB: &str = "02ffeeddccbbaa99887766554433221100ffeeddccbbaa998877665544332211";
 
@@ -240,6 +330,7 @@ mod tests {
         PrimeAsk {
             pool_url: pool.into(),
             worker_name: format!("{}.rig", hashpool::pubkey_hex(key)),
+            amount_tih: DEFAULT_BUDGET_TIH,
             signature: hashpool::lookup_signature(key, MINT_PUB).unwrap(),
         }
     }
@@ -249,21 +340,31 @@ mod tests {
         let key = SecretKey::generate();
         let pool = "stratum+tcp://stratum.hashpool.dev:34256";
         let new = mint(json!([])).await;
-        let p = decide(&cfg(&new.uri()), ask(&key, pool), DEFAULT_BUDGET_TIH)
-            .await
-            .unwrap();
+        let p = decide(
+            &cfg(&new.uri()),
+            ask(&key, pool),
+            DEFAULT_BUDGET_TIH,
+            9,
+            &fresh(),
+        )
+        .await
+        .unwrap();
         assert_eq!(p.pool_url, pool);
         assert_eq!(p.max_hps, max_hps(DEFAULT_BUDGET_TIH));
         let known = mint(json!([{"quote": "q1"}])).await;
-        assert!(decide(&cfg(&known.uri()), ask(&key, pool), 1)
+        assert!(decide(&cfg(&known.uri()), ask(&key, pool), 1, 9, &fresh())
             .await
             .is_none());
         // Another pool: not primed.
-        assert!(
-            decide(&cfg(&new.uri()), ask(&key, "stratum+tcp://x.example:1"), 1)
-                .await
-                .is_none()
-        );
+        assert!(decide(
+            &cfg(&new.uri()),
+            ask(&key, "stratum+tcp://x.example:1"),
+            1,
+            9,
+            &fresh()
+        )
+        .await
+        .is_none());
     }
 
     #[tokio::test]
@@ -274,14 +375,14 @@ mod tests {
         let new = mint(json!([])).await;
         let mut a = ask(&key, pool);
         a.signature = hashpool::lookup_signature(&other, MINT_PUB).unwrap();
-        assert!(decide(&cfg(&new.uri()), a, 1).await.is_none());
+        assert!(decide(&cfg(&new.uri()), a, 1, 9, &fresh()).await.is_none());
         // Not a key in the worker name.
         let mut a = ask(&key, pool);
         a.worker_name = "bob.rig".into();
-        assert!(decide(&cfg(&new.uri()), a, 1).await.is_none());
+        assert!(decide(&cfg(&new.uri()), a, 1, 9, &fresh()).await.is_none());
         // A mint that doesn't answer.
         let c = cfg("http://127.0.0.1:9");
-        assert!(decide(&c, ask(&key, pool), 1).await.is_none());
+        assert!(decide(&c, ask(&key, pool), 1, 9, &fresh()).await.is_none());
         // No designated pool, or priming off: the check primes nothing.
         assert!(check()(ask(&key, pool)).await.is_none());
         assert!(info().is_null());
@@ -289,5 +390,43 @@ mod tests {
         assert!(check()(ask(&key, pool)).await.is_none());
         set_budget(DEFAULT_BUDGET_TIH);
         assert_eq!(budget(), DEFAULT_BUDGET_TIH);
+    }
+
+    #[tokio::test]
+    async fn small_orders_and_keys_past_the_daily_limit_are_not_primed() {
+        let pool = "stratum+tcp://stratum.hashpool.dev:34256";
+        let new = mint(json!([])).await;
+        let c = cfg(&new.uri());
+        let key = SecretKey::generate();
+        // Smaller than what priming costs.
+        let mut a = ask(&key, pool);
+        a.amount_tih = DEFAULT_BUDGET_TIH - 1;
+        assert!(decide(&c, a, DEFAULT_BUDGET_TIH, 9, &fresh())
+            .await
+            .is_none());
+        // Two a day: the third new key waits.
+        let q = fresh();
+        for _ in 0..2 {
+            let k = SecretKey::generate();
+            assert!(decide(&c, ask(&k, pool), 1, 2, &q).await.is_some());
+        }
+        let k = SecretKey::generate();
+        assert!(decide(&c, ask(&k, pool), 1, 2, &q).await.is_none());
+    }
+
+    #[test]
+    fn the_quota_counts_the_last_24_hours() {
+        let mut q = Quota::default();
+        assert!(q.take(0, 2));
+        assert!(q.take(1000, 2));
+        assert!(!q.take(2000, 2));
+        assert!(!q.open(DAY_MS - 1, 2));
+        // The first falls out of the window.
+        assert!(q.take(DAY_MS, 2));
+        assert!(!q.take(DAY_MS, 2));
+        assert!(!q.take(0, 0));
+        set_daily_max(3);
+        assert_eq!(daily_max(), 3);
+        set_daily_max(DEFAULT_DAILY_MAX);
     }
 }
