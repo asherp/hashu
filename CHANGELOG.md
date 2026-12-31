@@ -10,6 +10,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #342 Switching between two sessions on one pool gives the rig new job ids
   - Hashpool repeats job ids across sessions; rigs ignored the new job and had shares rejected
   - Late shares on the old ids still go to the old session
+
+## 2026.1231.3
+
 - #338 Mine tells every pool it follows extranonce changes
   - Sends mining.extranonce.subscribe after authorize; Hashpool closed sessions without it
   - A change the rig can't follow ends the session instead of failing its shares
