@@ -8,7 +8,7 @@
 
 use serde_json::{json, Value};
 
-use super::{MrrAccount, MrrError};
+use super::{num, truthy, unit_to_ph, MrrAccount, MrrError};
 
 /// What to rent and where its hashrate goes.
 #[derive(Clone, PartialEq)]
@@ -57,7 +57,126 @@ fn text(v: Option<&Value>) -> Option<String> {
     }
 }
 
+/// One of the account's rentals, running or finished, as `GET /rental`
+/// lists it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct RentalRecord {
+    pub id: String,
+    pub rig_id: Option<String>,
+    pub rig_name: String,
+    /// Advertised (paid-for) hashrate, TH/s.
+    pub ths: f64,
+    /// MRR's average over the rental, TH/s; often pruned to 0 later.
+    pub avg_ths: Option<f64>,
+    /// What was paid, BTC, without the renter fee.
+    pub paid_btc: Option<f64>,
+    /// Hours bought, extensions included.
+    pub hours: f64,
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+    pub ended: bool,
+}
+
+/// `2017-12-13 02:46:05 UTC` (or unix seconds) to unix ms.
+fn when(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    if let Some(s) = num(v).filter(|s| *s > 1e9) {
+        return Some((s * 1000.0) as u64);
+    }
+    let s = v.as_str()?.trim().trim_end_matches("UTC").trim();
+    let f = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+    let t = time::PrimitiveDateTime::parse(s, &f).ok()?.assume_utc();
+    u64::try_from(t.unix_timestamp()).ok().map(|s| s * 1000)
+}
+
+fn record(r: &Value, now_ms: u64) -> Option<RentalRecord> {
+    let id = text(r.get("id"))?;
+    let rate = |p: &str| {
+        let h = r.pointer(p)?;
+        let unit = h.get("type").and_then(Value::as_str).unwrap_or("th");
+        Some(num(h.get("hash")?)? * unit_to_ph(unit)? * 1e3)
+    };
+    let ths = rate("/hashrate/advertised").filter(|t| t.is_finite() && *t > 0.0)?;
+    let btc = r
+        .pointer("/price/currency")
+        .and_then(Value::as_str)
+        .is_none_or(|c| c.eq_ignore_ascii_case("BTC"));
+    let hours = r.get("length").and_then(num).unwrap_or(0.0)
+        + r.get("extended").and_then(num).unwrap_or(0.0);
+    let start_ms = when(r.get("start_unix")).or_else(|| when(r.get("start")));
+    let end_ms = when(r.get("end_unix")).or_else(|| when(r.get("end")));
+    Some(RentalRecord {
+        id,
+        rig_id: text(r.pointer("/rig/id")),
+        rig_name: r
+            .pointer("/rig/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        ths,
+        avg_ths: rate("/hashrate/average"),
+        paid_btc: btc
+            .then(|| r.pointer("/price/paid").and_then(num))
+            .flatten(),
+        hours,
+        start_ms,
+        end_ms,
+        ended: truthy(r.get("ended")) || end_ms.is_some_and(|e| e <= now_ms),
+    })
+}
+
 impl MrrAccount {
+    /// The account's rentals as renter: running ones, or with `history`
+    /// finished ones, newest first, at most `limit`.
+    pub async fn rentals(&self, history: bool, limit: u32) -> Result<Vec<RentalRecord>, MrrError> {
+        let endpoint = "/rental";
+        let nonce = self.nonce();
+        let resp = self
+            .http
+            .get(format!("{}{endpoint}", self.base))
+            .header("Accept", "application/json")
+            .header("x-api-key", &self.key)
+            .header("x-api-nonce", nonce.to_string())
+            .header("x-api-sign", self.sign(nonce, endpoint))
+            .query(&[
+                ("type", "renter"),
+                ("algo", self.algo.as_str()),
+                ("history", if history { "true" } else { "false" }),
+                ("limit", &limit.to_string()),
+            ])
+            .send()
+            .await?;
+        let status = resp.status();
+        let b: Value = match resp.json().await {
+            Ok(b) => b,
+            Err(_) if !status.is_success() => {
+                return Err(MrrError::Status {
+                    status,
+                    body: String::new(),
+                })
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if b.get("success").and_then(Value::as_bool) != Some(true) {
+            let msg = b
+                .pointer("/data/message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| b.to_string());
+            return Err(MrrError::Api(msg));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default();
+        let list = b
+            .pointer("/data/rentals")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(list.iter().filter_map(|r| record(r, now)).collect())
+    }
+
     /// A signed call to `endpoint`; the answer's `data`.
     async fn signed(
         &self,
@@ -223,6 +342,54 @@ mod tests {
             user: "op.mrr-accio-lumos".into(),
             pass: "secret".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn lists_running_and_finished_rentals() {
+        let srv = serve(|r| match r.query.get("history").map(String::as_str) {
+            Some("true") => json(j!({ "success": true, "data": { "rentals": [
+                { "id": "1124219", "hashrate": { "advertised": { "hash": 32, "type": "th" },
+                    "average": { "hash": "30.5", "type": "th" } },
+                  "price": { "paid": "0.00000518", "currency": "BTC" }, "length": "6", "extended": "1",
+                  "start": "2026-12-30 02:46:05 UTC", "end": "2026-12-30 09:46:05 UTC",
+                  "rig": { "id": "51283", "name": "S19 32T" } },
+                { "id": "9", "hashrate": { "advertised": { "hash": 1, "type": "ph" } },
+                  "price": { "paid": "0.1", "currency": "LTC" }, "length": 3, "start_unix": 1798000000, "end_unix": 1798010800 },
+                { "id": "bad", "hashrate": {} },
+            ] } })),
+            _ => json(j!({ "success": false, "data": { "message": "no" } })),
+        })
+        .await;
+        let a = MrrAccount::with_base(srv.base.clone(), "sha256ab".into(), "K".into(), "S".into());
+        let got = a.rentals(true, 25).await.unwrap();
+        assert_eq!(got.len(), 2, "a record with no hashrate is skipped");
+        let r = &got[0];
+        assert_eq!(
+            (r.id.as_str(), r.rig_id.as_deref(), r.rig_name.as_str()),
+            ("1124219", Some("51283"), "S19 32T")
+        );
+        assert_eq!(
+            (r.ths, r.avg_ths, r.paid_btc, r.hours),
+            (32.0, Some(30.5), Some(0.00000518), 7.0)
+        );
+        assert_eq!(r.start_ms, Some(1_798_598_765_000));
+        assert_eq!(r.end_ms, Some(1_798_598_765_000 + 7 * 3_600_000));
+        assert!(r.ended);
+        assert_eq!(
+            (got[1].ths, got[1].paid_btc, got[1].start_ms),
+            (1000.0, None, Some(1_798_000_000_000))
+        );
+        let q = &srv.requests()[0];
+        assert_eq!(
+            (q.query["type"].as_str(), q.query["limit"].as_str()),
+            ("renter", "25")
+        );
+        assert!(a
+            .rentals(false, 5)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no"));
     }
 
     #[tokio::test]
