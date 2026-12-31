@@ -640,6 +640,11 @@ async fn mrr_plan_track_and_hashrate_answer_without_their_services() {
     let (code, v) = api.post("/api/mrr", json!({ "disconnect": true })).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(v["connected"], false);
+    assert!(v["workers"].as_object().unwrap().is_empty());
+    // Naming rental workers needs MRR connected.
+    let (code, v) = api.post("/api/mrr/name-workers", json!({})).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"], "MRR isn't connected.");
 
     // Epochs are off, so no planner.
     assert_eq!(api.get("/api/plan").await.0, StatusCode::NOT_FOUND);
