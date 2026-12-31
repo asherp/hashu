@@ -10,6 +10,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #329 ETAs replay the mine's rig-sharing rules
   - Each running redemption gets its finish time from the mine
   - Mine publishes an amount → ETA table for new ones
+- #330 Glossia 0.8 (voucher words unchanged)
 - #326 Operator: rentals sharing a worker get spell names; chart bands show the rental
   - Stock tab button; needs the MRR key's rent permission
   - Names carry no rental id, so the default pool can't see it
