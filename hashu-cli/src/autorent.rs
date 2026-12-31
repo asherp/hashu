@@ -1,0 +1,680 @@
+//! Automatic MiningRigRentals renting (see `hashu_mint::autorent`).
+//!
+//! Every few minutes, once an MRR key is connected, it reads MRR's public
+//! rig listing, the redeemed work still waiting and the mine's sale price,
+//! and proposes rentals. A proposal is rented when the operator confirms it
+//! ([`AutoRent::rent`]), or right away with Auto purchase on. Each rental
+//! mines into the pool set here (the mine's own Stratum) under the worker
+//! `<user>.<spell name>`, e.g. `hashu.mrr-accio-lumos` (`crate::rig_names`).
+//! Settings, rentals and the log are saved to `autorent.json`.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hashu_mint::autorent::{self, Entry, ListedRig, Outcome, Rental, Settings, State};
+use hashu_mint::capacity::now_ms;
+use hashu_mint::oracle::mrr::{MrrAccount, MrrClient, NewRental};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// How often it plans.
+pub const EVERY: Duration = Duration::from_secs(300);
+/// Listing pages read per pass (100 rigs each).
+const PAGES: usize = 3;
+/// Log entries the status shows.
+const SHOWN: usize = 60;
+/// Auto purchase waits this long after MRR refuses a rental.
+pub const PAUSE_MS: u64 = 30 * 60_000;
+/// Slack on the price cap sent to MRR, for rounding between units.
+const PRICE_SLACK: f64 = 1.01;
+
+/// A spell name not in `taken`, e.g. `mrr-accio-lumos` (`crate::rig_names`).
+pub fn worker_name(taken: &HashSet<String>) -> String {
+    crate::rig_names::pick("mrr", taken)
+}
+
+/// Gives an MRR client for the connected key, if any.
+pub type AccountFn = Arc<dyn Fn() -> Option<MrrAccount> + Send + Sync>;
+
+/// Where rentals send their hashrate.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pool {
+    /// `stratum+tcp://host:port`.
+    pub url: String,
+    /// Worker prefix; each rental mines as `<user>.<name>`.
+    pub user: String,
+    #[serde(default)]
+    pub pass: String,
+}
+
+impl std::fmt::Debug for Pool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pool")
+            .field("url", &self.url)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pool {
+    /// Host and port of `url`.
+    pub fn host_port(&self) -> Result<(String, u16), String> {
+        let rest = self
+            .url
+            .trim()
+            .strip_prefix("stratum+tcp://")
+            .ok_or("the pool must be stratum+tcp://host:port")?;
+        let (host, port) = rest
+            .trim_end_matches('/')
+            .rsplit_once(':')
+            .ok_or("the pool needs a port")?;
+        let port: u16 = port.parse().map_err(|_| "the pool port is not a number")?;
+        if host.is_empty() || port == 0 {
+            return Err("the pool must be stratum+tcp://host:port".into());
+        }
+        Ok((host.to_string(), port))
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.host_port()?;
+        let u = self.user.trim();
+        if u.is_empty() || u.contains(char::is_whitespace) || u.contains('.') {
+            return Err("the worker prefix must be one word, e.g. hashu".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    settings: Settings,
+    #[serde(default)]
+    state: State,
+    #[serde(default)]
+    pool: Option<Pool>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    saved: Saved,
+    /// Rigs and time of the last listing read.
+    listing: Option<(u64, usize)>,
+    error: Option<String>,
+    /// Proposals being rented now.
+    busy: HashSet<String>,
+    /// Auto purchase waits until then after a refusal.
+    paused_until: Option<u64>,
+}
+
+pub struct AutoRent {
+    path: Option<PathBuf>,
+    client: MrrClient,
+    account: AccountFn,
+    /// The pool shown until one is saved (the mine's Stratum address).
+    default_pool_url: Option<String>,
+    inner: Mutex<Inner>,
+}
+
+impl std::fmt::Debug for AutoRent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoRent").finish_non_exhaustive()
+    }
+}
+
+impl AutoRent {
+    /// Load `path` (missing = defaults: ask before each rental). `client`
+    /// reads the listing, `account` rents.
+    pub fn load(
+        path: Option<PathBuf>,
+        client: MrrClient,
+        account: AccountFn,
+        default_pool_url: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let saved = match &path {
+            Some(p) if p.exists() => {
+                let text = std::fs::read_to_string(p)?;
+                serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?
+            }
+            _ => Saved::default(),
+        };
+        Ok(Self {
+            path,
+            client,
+            account,
+            default_pool_url,
+            inner: Mutex::new(Inner {
+                saved,
+                ..Inner::default()
+            }),
+        })
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.inner.lock().unwrap().saved.settings.clone()
+    }
+
+    fn save(&self, saved: &Saved) -> anyhow::Result<()> {
+        let Some(p) = &self.path else { return Ok(()) };
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(saved)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Holds the pool password.
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, p)?;
+        Ok(())
+    }
+
+    /// Change settings from a JSON object of the fields to change, and
+    /// `pool: { url, user, pass? }` (no `pass` keeps the saved one).
+    pub fn set(&self, patch: &Value) -> Result<Value, String> {
+        let Some(patch) = patch.as_object() else {
+            return Err("expected a JSON object".into());
+        };
+        let mut g = self.inner.lock().unwrap();
+        let mut v = serde_json::to_value(&g.saved.settings).map_err(|e| e.to_string())?;
+        let mut pool = g.saved.pool.clone();
+        for (k, x) in patch {
+            if k == "pool" {
+                let o = x.as_object().ok_or("pool must be an object")?;
+                let field = |n: &str| {
+                    o.get(n)
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                };
+                let old = pool.clone().unwrap_or_default();
+                let p = Pool {
+                    url: field("url").unwrap_or(old.url),
+                    user: field("user").unwrap_or(old.user),
+                    pass: field("pass").unwrap_or(old.pass),
+                };
+                p.check()?;
+                pool = Some(p);
+                continue;
+            }
+            if v.get(k).is_none() {
+                return Err(format!("unknown setting {k}"));
+            }
+            v[k] = x.clone();
+        }
+        let new: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        new.validate()?;
+        if new.auto && !g.saved.settings.auto && pool.is_none() {
+            return Err("set the pool rentals mine into first".into());
+        }
+        if new.auto {
+            g.paused_until = None;
+        }
+        g.saved.settings = new;
+        g.saved.pool = pool;
+        self.save(&g.saved).map_err(|e| e.to_string())?;
+        drop(g);
+        Ok(self.status(now_ms()))
+    }
+
+    /// One planning pass with what the caller read. Returns the proposals.
+    pub fn tick(&self, now: u64, inp: &autorent::Inputs, listing: &[ListedRig]) -> Vec<Entry> {
+        let mut g = self.inner.lock().unwrap();
+        let s = g.saved.settings.clone();
+        let mut namer = worker_name;
+        let out = autorent::step(&s, &mut g.saved.state, now, inp, listing, &mut namer);
+        g.listing = Some((now, listing.len()));
+        g.error = None;
+        if let Err(e) = self.save(&g.saved) {
+            tracing::warn!(error = %e, "could not save autorent.json");
+        }
+        out
+    }
+
+    fn failed(&self, e: String) {
+        self.inner.lock().unwrap().error = Some(e);
+    }
+
+    /// Rent proposal `worker` on MRR now (the operator confirmed it).
+    pub async fn rent(&self, worker: &str) -> Result<Value, String> {
+        let now = now_ms();
+        let (r, pool) = {
+            let mut g = self.inner.lock().unwrap();
+            let r = g.saved.state.rentable(&g.saved.settings, now, worker)?;
+            let pool = g
+                .saved
+                .pool
+                .clone()
+                .ok_or("set the pool rentals mine into first")?;
+            if !g.busy.insert(worker.to_string()) {
+                return Err(format!("{worker} is being rented"));
+            }
+            (r, pool)
+        };
+        let res = self.rent_now(&r, &pool).await;
+        let mut g = self.inner.lock().unwrap();
+        g.busy.remove(worker);
+        let now = now_ms();
+        let out = match res {
+            Ok(done) => {
+                tracing::info!(
+                    rental = ?done.mrr_id, rig = done.rig_id, ths = done.ths, hours = done.hours,
+                    sats = done.cost_sats, worker = %done.worker, "rented an MRR rig"
+                );
+                g.saved.state.rented(now, done);
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, rig = r.rig_id, worker = %r.worker, "MRR did not rent");
+                g.saved.state.failed(now, &r, e.clone());
+                Err(e)
+            }
+        };
+        if let Err(e) = self.save(&g.saved) {
+            tracing::warn!(error = %e, "could not save autorent.json");
+        }
+        drop(g);
+        out.map(|()| self.status(now))
+    }
+
+    async fn rent_now(&self, r: &Rental, pool: &Pool) -> Result<Rental, String> {
+        let acct = (self.account)().ok_or("connect an MRR key first")?;
+        let (host, port) = pool.host_port()?;
+        let order = NewRental {
+            rig_id: r.rig_id,
+            hours: r.hours,
+            max_btc_per_th_day: r.sats_per_th_day * PRICE_SLACK / 1e8,
+            name: r.worker.clone(),
+            host,
+            port,
+            user: format!("{}.{}", pool.user.trim(), r.worker),
+            pass: pool.pass.clone(),
+        };
+        let done = acct.rent(&order).await.map_err(|e| e.to_string())?;
+        let fee = 1.0 + self.settings().fee_bps as f64 / 10_000.0;
+        let mut out = r.clone();
+        if let Some(paid) = done.paid_btc {
+            // Rounded first so float noise does not add a sat.
+            out.cost_sats = ((paid * 1e8 * fee * 1e6).round() / 1e6).ceil() as u64;
+        }
+        out.mrr_id = Some(done.id);
+        out.pool_id = Some(done.pool_id);
+        out.profile_id = Some(done.profile_id);
+        Ok(out)
+    }
+
+    /// What the operator page shows.
+    pub fn status(&self, now: u64) -> Value {
+        let g = self.inner.lock().unwrap();
+        let (s, st) = (&g.saved.settings, &g.saved.state);
+        let running: Vec<_> = st.running(now).cloned().collect();
+        let log: Vec<&Entry> = st.log.iter().rev().take(SHOWN).collect();
+        let pool = match &g.saved.pool {
+            Some(p) => {
+                json!({ "url": p.url, "user": p.user, "pass_set": !p.pass.is_empty(), "saved": true })
+            }
+            None => {
+                json!({ "url": self.default_pool_url, "user": "", "pass_set": false, "saved": false })
+            }
+        };
+        json!({
+            "settings": s,
+            "pool": pool,
+            "has_key": (self.account)().is_some(),
+            "now_ms": now,
+            "proposals": st.proposals,
+            "renting": g.busy,
+            "running": running,
+            "running_ths": running.iter().map(|r| r.ths).sum::<f64>(),
+            "spent_24h_sats": st.spent_24h(now),
+            "last_check": st.last_check,
+            "next_check_ms": st.next_check_ms(s),
+            "listing": g.listing.map(|(at, n)| json!({ "at_ms": at, "rigs": n })),
+            "error": g.error,
+            "paused_until_ms": g.paused_until.filter(|t| *t > now),
+            "log": log,
+        })
+    }
+
+    /// Read the listing, plan, then with Auto purchase on rent what was
+    /// proposed. Does nothing without an MRR key.
+    pub async fn pass(&self, inp: autorent::Inputs) {
+        let Some(acct) = (self.account)() else {
+            return;
+        };
+        let s = self.settings();
+        // Saved pools and profiles of rentals the planner is about to forget.
+        let now = now_ms();
+        let old: Vec<(Option<String>, Option<String>)> = {
+            let g = self.inner.lock().unwrap();
+            g.saved
+                .state
+                .rentals
+                .iter()
+                .filter(|r| r.end_ms + 24 * 3_600_000 <= now)
+                .map(|r| (r.pool_id.clone(), r.profile_id.clone()))
+                .collect()
+        };
+        let max_min = s.lane_hours.max(s.finish_within_hours).floor() as u32;
+        match self.client.fetch_listing(max_min, PAGES).await {
+            Ok(listing) => {
+                self.tick(now, &inp, &listing);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the MRR listing");
+                self.failed(format!("MRR listing: {e}"));
+                return;
+            }
+        }
+        for (pool, profile) in old {
+            acct.forget(pool.as_deref(), profile.as_deref()).await;
+        }
+        if s.auto {
+            self.auto_rent().await;
+        }
+    }
+
+    /// Rent every proposal, stopping (and pausing [`PAUSE_MS`]) at the first
+    /// refusal.
+    async fn auto_rent(&self) {
+        let workers: Vec<String> = {
+            let g = self.inner.lock().unwrap();
+            if g.paused_until.is_some_and(|t| t > now_ms()) {
+                return;
+            }
+            g.saved
+                .state
+                .proposals
+                .iter()
+                .filter_map(|e| match &e.outcome {
+                    Outcome::Propose(r) => Some(r.worker.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for w in workers {
+            if let Err(e) = self.rent(&w).await {
+                // A cap the spend has reached is not a refusal.
+                if !e.contains("cap") {
+                    self.inner.lock().unwrap().paused_until = Some(now_ms() + PAUSE_MS);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Plan every [`EVERY`]. `inputs` reads backlog, hashrate and price.
+pub async fn run<F, Fut>(a: Arc<AutoRent>, inputs: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<autorent::Inputs>>,
+{
+    let mut tick = tokio::time::interval(EVERY);
+    loop {
+        tick.tick().await;
+        if (a.account)().is_none() {
+            continue;
+        }
+        match inputs().await {
+            Ok(inp) => a.pass(inp).await,
+            Err(e) => a.failed(format!("mine: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hashu_mint::autorent::Inputs;
+
+    fn rig(id: u64, ths: f64, price: f64) -> ListedRig {
+        ListedRig {
+            id,
+            ths,
+            sats_per_th_day: price,
+            min_hours: 3.0,
+            max_hours: 24.0,
+            rpi: Some(99.0),
+        }
+    }
+
+    fn none() -> AccountFn {
+        Arc::new(|| None)
+    }
+
+    fn at(base: String) -> AccountFn {
+        Arc::new(move || {
+            Some(MrrAccount::with_base(
+                base.clone(),
+                "sha256ab".into(),
+                "K".into(),
+                "S".into(),
+            ))
+        })
+    }
+
+    fn pool() -> Value {
+        json!({ "pool": { "url": "stratum+tcp://mine.example:3335", "user": "hashu", "pass": "pw" } })
+    }
+
+    #[test]
+    fn names_are_spells_and_unique() {
+        let mut taken = HashSet::new();
+        for _ in 0..200 {
+            let n = worker_name(&taken);
+            assert!(n.starts_with("mrr-"), "{n}");
+            assert!(taken.insert(n));
+        }
+    }
+
+    #[test]
+    fn asks_first_by_default_and_proposes() {
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            none(),
+            Some("stratum+tcp://m:1".into()),
+        )
+        .unwrap();
+        assert!(!a.settings().auto);
+        let s = a.status(1);
+        assert_eq!(s["settings"]["auto"], false);
+        assert_eq!(s["settings"]["max_sats_per_day"], 15_000);
+        assert_eq!(s["pool"]["url"], "stratum+tcp://m:1");
+        assert_eq!(s["pool"]["saved"], false);
+        assert_eq!(s["has_key"], false);
+        let e = a.tick(1, &Inputs::default(), &[rig(1, 32.0, 60.0)]);
+        assert_eq!(e.len(), 1);
+        let s = a.status(1);
+        assert_eq!(s["proposals"][0]["outcome"], "propose");
+        assert_eq!(s["running"], json!([]));
+        assert_eq!(s["spent_24h_sats"], 0);
+    }
+
+    #[test]
+    fn set_validates_and_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("autorent.json");
+        let a = AutoRent::load(Some(p.clone()), MrrClient::new(), none(), None).unwrap();
+        assert!(a.set(&json!({ "lanes": 0 })).unwrap_err().contains("lanes"));
+        assert!(a
+            .set(&json!({ "nope": 1 }))
+            .unwrap_err()
+            .contains("unknown"));
+        assert!(a.set(&json!([1])).is_err());
+        assert!(a.set(&json!({ "lanes": "x" })).is_err());
+        assert!(a
+            .set(&json!({ "auto": true }))
+            .unwrap_err()
+            .contains("pool"));
+        assert!(a.set(&json!({ "pool": 1 })).is_err());
+        for bad in [
+            json!({ "url": "mine.example:3335", "user": "h" }),
+            json!({ "url": "stratum+tcp://mine.example", "user": "h" }),
+            json!({ "url": "stratum+tcp://mine.example:x", "user": "h" }),
+            json!({ "url": "stratum+tcp://:3", "user": "h" }),
+            json!({ "url": "stratum+tcp://m:3", "user": "a.b" }),
+            json!({ "url": "stratum+tcp://m:3", "user": "" }),
+        ] {
+            assert!(a.set(&json!({ "pool": bad })).is_err(), "{bad}");
+        }
+        let s = a.set(&pool()).unwrap();
+        assert_eq!(s["pool"]["pass_set"], true);
+        assert!(!s.to_string().contains("\"pw\""), "password never shown");
+        // No pass keeps the saved one.
+        a.set(&json!({ "pool": { "user": "op" } })).unwrap();
+        a.set(&json!({ "auto": true, "base_ths": 0.0, "lanes": 2 }))
+            .unwrap();
+        let b = AutoRent::load(Some(p.clone()), MrrClient::new(), none(), None).unwrap();
+        assert!(b.settings().auto);
+        assert_eq!(b.settings().lanes, 2);
+        let s = b.status(1);
+        assert_eq!(
+            (s["pool"]["user"].as_str(), s["pool"]["pass_set"].as_bool()),
+            (Some("op"), Some(true))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("autorent.json");
+        std::fs::write(&p, "{not json").unwrap();
+        assert!(AutoRent::load(Some(p), MrrClient::new(), none(), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn no_key_no_listing_read_and_a_failed_read_shows() {
+        let dead = MrrClient::with_base("http://127.0.0.1:9".into(), "sha256ab".into());
+        let a = AutoRent::load(None, dead, none(), None).unwrap();
+        a.pass(Inputs::default()).await;
+        assert_eq!(a.status(0)["error"], Value::Null);
+        let dead = MrrClient::with_base("http://127.0.0.1:9".into(), "sha256ab".into());
+        let a = AutoRent::load(None, dead, at("http://127.0.0.1:9".into()), None).unwrap();
+        a.pass(Inputs::default()).await;
+        assert!(a.status(0)["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("MRR listing"));
+    }
+
+    /// A fake MRR: rents `ok_rig`, refuses every other rig.
+    struct Fake {
+        base: String,
+        pools: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl Fake {
+        fn pool_body(&self) -> Value {
+            self.pools.lock().unwrap().last().cloned().unwrap()
+        }
+    }
+
+    async fn fake_mrr(ok_rig: u64) -> Fake {
+        use axum::routing::{delete, put};
+        use axum::Json;
+        let pools = Arc::new(Mutex::new(Vec::new()));
+        let seen = pools.clone();
+        let ok = |d: Value| Json(json!({ "success": true, "data": d }));
+        let app = axum::Router::new()
+            .route(
+                "/account/pool",
+                put(move |Json(b): Json<Value>| async move {
+                    seen.lock().unwrap().push(b);
+                    ok(json!({ "id": "11" }))
+                }),
+            )
+            .route("/account/profile", put(move || async move { ok(json!({ "pid": "22" })) }))
+            .route("/account/profile/{id}/{p}", put(move || async move { ok(json!({})) }))
+            .route("/account/profile/{id}", delete(move || async move { ok(json!({})) }))
+            .route("/account/pool/{id}", delete(move || async move { ok(json!({})) }))
+            .route(
+                "/rental",
+                put(move |Json(b): Json<Value>| async move {
+                    if b["rig"] == ok_rig {
+                        ok(json!({ "id": "555", "price": { "paid": "0.00000500", "currency": "BTC" } }))
+                    } else {
+                        Json(json!({ "success": false, "data": { "message": "Rig is not available" } }))
+                    }
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        Fake { base, pools }
+    }
+
+    #[tokio::test]
+    async fn rent_confirms_one_proposal_and_records_it() {
+        let mrr = fake_mrr(1).await;
+        let a = AutoRent::load(None, MrrClient::new(), at(mrr.base.clone()), None).unwrap();
+        a.tick(now_ms(), &Inputs::default(), &[rig(1, 32.0, 60.0)]);
+        let w = a.status(0)["proposals"][0]["worker"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            a.rent(&w).await.unwrap_err().contains("pool"),
+            "needs a pool"
+        );
+        a.set(&pool()).unwrap();
+        let s = a.rent(&w).await.unwrap();
+        assert_eq!(s["proposals"], json!([]));
+        assert_eq!(s["running"][0]["mrr_id"], "555");
+        assert_eq!(s["running"][0]["worker"], w);
+        // Paid 0.000005 BTC + 3%.
+        assert_eq!(s["spent_24h_sats"], 515);
+        assert_eq!(s["log"][0]["outcome"], "rented");
+        let body = mrr.pool_body();
+        assert_eq!(body["user"], format!("hashu.{w}"));
+        assert_eq!(body["host"], "mine.example");
+        assert_eq!(body["port"], 3335);
+        assert_eq!(body["pass"], "pw");
+        // Gone: no second rent.
+        assert!(a.rent(&w).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn auto_purchase_rents_and_pauses_after_a_refusal() {
+        let mrr = fake_mrr(1).await;
+        let a = AutoRent::load(None, MrrClient::new(), at(mrr.base.clone()), None).unwrap();
+        a.set(&pool()).unwrap();
+        a.set(&json!({ "auto": true, "lanes": 2, "base_ths": 64.0, "lane_hours": 6.0 }))
+            .unwrap();
+        // Lane 0 only at the start: rig 1 is cheapest and is rented.
+        a.tick(
+            now_ms(),
+            &Inputs::default(),
+            &[rig(1, 32.0, 60.0), rig(2, 32.0, 70.0)],
+        );
+        a.auto_rent().await;
+        let s = a.status(now_ms());
+        assert_eq!(s["running"].as_array().unwrap().len(), 1);
+        assert_eq!(s["paused_until_ms"], Value::Null);
+        // A refused rig pauses auto purchase.
+        let mut st = a.inner.lock().unwrap().saved.state.clone();
+        st.proposals.clear();
+        let mut r = st.rentals[0].clone();
+        r.rig_id = 2;
+        r.worker = "mrr-x".into();
+        r.mrr_id = None;
+        st.proposals.push(Entry {
+            at_ms: 0,
+            outcome: Outcome::Propose(r),
+        });
+        a.inner.lock().unwrap().saved.state = st;
+        a.auto_rent().await;
+        let s = a.status(now_ms());
+        assert!(s["paused_until_ms"].as_u64().is_some());
+        assert_eq!(s["log"][0]["outcome"], "failed");
+    }
+}

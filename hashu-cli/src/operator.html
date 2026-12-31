@@ -496,6 +496,45 @@ td.num, th.num { text-align: right; }
       </form>
     </section>
 
+    <section class="card" aria-labelledby="h-ar" id="ar-card">
+      <div class="card-head">
+        <h2 id="h-ar">Automatic renting</h2>
+        <span class="pill rail" id="ar-pill">asks first</span>
+      </div>
+      <p class="note">Rents MiningRigRentals rigs for the base and for waiting redemptions. Each rental waits for your OK unless Auto purchase is on.</p>
+      <dl class="kv" id="ar-kv"></dl>
+      <div class="row">
+        <label>Base <input type="number" id="ar-base" step="1" min="0" max="100000"> TH/s</label>
+        <label>on <input type="number" id="ar-lanes" step="1" min="1" max="10"> rigs</label>
+        <label>Per rental <input type="number" id="ar-rental" step="100" min="0"> sats</label>
+        <label>Per day <input type="number" id="ar-day" step="1000" min="0"> sats</label>
+        <button class="act" id="btn-ar-save" type="button">Save</button>
+      </div>
+      <div class="row">
+        <label>Pool <input type="text" id="ar-url" placeholder="stratum+tcp://host:port" spellcheck="false"></label>
+        <label>Worker <input type="text" id="ar-user" placeholder="prefix" spellcheck="false" size="8"></label>
+        <label>Password <input type="password" id="ar-pass" autocomplete="off" size="8"></label>
+        <button class="act" id="btn-ar-pool" type="button">Save pool</button>
+      </div>
+      <div class="row">
+        <label class="switch"><input type="checkbox" id="ar-auto"><span class="knob"></span><span>Auto purchase</span></label>
+      </div>
+      <h3 class="sub-h">To rent</h3>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>For</th><th>Rig</th><th>Cost</th><th></th></tr></thead>
+          <tbody id="ar-props"></tbody>
+        </table>
+      </div>
+      <h3 class="sub-h">Rented</h3>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Time</th><th>Rig</th><th>Cost</th></tr></thead>
+          <tbody id="ar-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="card" aria-labelledby="h-nh" id="nh-card">
       <div class="card-head">
         <h2 id="h-nh">NiceHash</h2>
@@ -2414,6 +2453,105 @@ async function pollSales () {
 }
 pollSales()
 setInterval(pollSales, 30000)
+
+// ---- automatic renting ------------------------------------------------
+const arState = { data: null, dirty: false, armed: null }
+const AR_STOP = {
+  no_rig: () => 'No rig that size',
+  price_cap: (x) => `Price cap (cheapest ${x.cheapest_sats_per_th_day})`,
+  rental_cap: (x) => `Per-rental cap (cheapest ${x.cheapest_cost_sats.toLocaleString()} sats)`,
+  daily_cap: (x) => `Daily cap (needs ${x.cost_sats.toLocaleString()} sats)`,
+}
+function arFor (x) { return x.kind === 'lane' ? `Base rig ${x.lane + 1}` : 'Redemptions' }
+function arRig (x) { return `${fmtThs(x.ths)} TH/s · ${x.hours} h<br><span class="sub mono">${esc(x.worker)}</span>` }
+function arCost (x) { return `${x.cost_sats.toLocaleString()} sats<br><span class="sub">${Math.round(x.msat_per_pih)} msat/PiH${x.above_sale_price ? ', above sale price' : ''}</span>` }
+// Base cost a day at the going lane price (a proposal's, else a running rig's).
+function arBaseDay (d) {
+  const s = d.settings
+  if (!s.base_ths) return 'no base'
+  const lane = [...(d.proposals || []), ...(d.running || []).map((r) => ({ outcome: 'propose', ...r }))]
+    .find((x) => x.kind === 'lane' && x.sats_per_th_day)
+  if (!lane) return ''
+  const sats = s.base_ths * lane.sats_per_th_day * (1 + s.fee_bps / 10000)
+  return ` · about ${Math.round(sats).toLocaleString()} sats/day`
+}
+function renderAutorent () {
+  const d = arState.data
+  if (!d) return
+  const s = d.settings
+  const paused = d.paused_until_ms
+  $('ar-pill').textContent = !d.has_key ? 'no MRR key' : s.auto ? (paused ? 'auto paused' : 'auto purchase') : 'asks first'
+  $('ar-auto').checked = s.auto
+  if (!arState.dirty) {
+    $('ar-base').value = s.base_ths; $('ar-lanes').value = s.lanes
+    $('ar-rental').value = s.max_sats_per_rental; $('ar-day').value = s.max_sats_per_day
+    $('ar-url').value = d.pool.url || ''; $('ar-user').value = d.pool.user || ''
+    $('ar-pass').placeholder = d.pool.pass_set ? 'saved' : ''
+  }
+  const c = d.last_check
+  const base = s.base_ths ? `${fmtThs(s.base_ths)} TH/s on ${s.lanes} rig${s.lanes === 1 ? '' : 's'}, ${s.lane_hours} h each` : ''
+  $('ar-kv').innerHTML = kv([
+    ['Base', base + arBaseDay(d)],
+    ['Running', `${fmtThs(d.running_ths)} TH/s on ${(d.running || []).length} rentals`],
+    ['Spent, 24 h', `${d.spent_24h_sats.toLocaleString()} of ${s.max_sats_per_day.toLocaleString()} sats`],
+    ['Last check', !c ? '—' : `${HashuAmount.fmtHashes(c.backlog_tih)} waiting · needs ${fmtThs(c.need_ths)} TH/s, has ${fmtThs(c.have_ths)}` +
+      (d.next_check_ms ? ` <span class="sub">next ${fmtHM(d.next_check_ms)}</span>` : '')],
+    ...(!d.has_key ? [['MRR key', 'Connect one in the MiningRigRentals card']] : []),
+    ...(!d.pool.saved ? [['Pool', 'Save the pool rentals mine into']] : []),
+    ...(paused ? [['Auto purchase', `<span style="color:var(--bad)">paused after a refusal until ${fmtHM(paused)}</span>`]] : []),
+    ...(d.error ? [['Error', `<span style="color:var(--bad)">${esc(d.error)}</span>`]] : []),
+  ])
+  const busy = new Set(d.renting || [])
+  $('ar-props').innerHTML = (d.proposals || []).map((x) => {
+    if (x.outcome !== 'propose') {
+      return `<tr><td>${arFor(x)}</td><td>${fmtThs(x.wanted_ths)} TH/s wanted</td><td colspan="2"><span style="color:var(--bad)">${esc((AR_STOP[x.reason] || (() => x.reason))(x))}</span></td></tr>`
+    }
+    const armed = arState.armed === x.worker
+    const btn = busy.has(x.worker)
+      ? '<span class="sub">renting…</span>'
+      : `<button class="act${armed ? ' primary' : ''}" type="button" data-ar-rent="${esc(x.worker)}">${armed ? `Rent for ${x.cost_sats.toLocaleString()} sats?` : 'Rent'}</button>`
+    return `<tr><td>${arFor(x)}</td><td>${arRig(x)}</td><td>${arCost(x)}</td><td>${btn}</td></tr>`
+  }).join('') || '<tr><td colspan="4" class="sub">Nothing to rent.</td></tr>'
+  $('ar-rows').innerHTML = (d.log || []).map((x) => {
+    const ok = x.outcome === 'rented'
+    const cost = ok ? arCost(x) : `<span style="color:var(--bad)">${esc(x.error)}</span>`
+    const rig = ok ? arRig(x) : `${fmtThs(x.ths)} TH/s<br><span class="sub mono">${esc(x.worker)}</span>`
+    return `<tr><td style="white-space:nowrap">${fmtHM(x.at_ms)}<br><span class="sub">${arFor(x)}</span></td><td>${rig}</td><td>${cost}</td></tr>`
+  }).join('') || '<tr><td colspan="3" class="sub">Nothing yet.</td></tr>'
+}
+async function pollAutorent () {
+  try { arState.data = await api('api/autorent'); renderAutorent() } catch (e) { $('ar-card').hidden = true }
+}
+async function setAutorent (body, btn) {
+  if (btn) btn.disabled = true
+  try { arState.data = await postJson('api/autorent', body); arState.dirty = false; renderAutorent(); alertMsg('') } catch (e) { alertMsg(e.message); renderAutorent() } finally { if (btn) btn.disabled = false }
+}
+for (const id of ['ar-base', 'ar-lanes', 'ar-rental', 'ar-day', 'ar-url', 'ar-user', 'ar-pass']) $(id).addEventListener('input', () => { arState.dirty = true })
+$('btn-ar-save').addEventListener('click', () => setAutorent({
+  base_ths: Number($('ar-base').value), lanes: Number($('ar-lanes').value),
+  max_sats_per_rental: Number($('ar-rental').value), max_sats_per_day: Number($('ar-day').value),
+}, $('btn-ar-save')))
+$('btn-ar-pool').addEventListener('click', () => {
+  const pool = { url: $('ar-url').value, user: $('ar-user').value }
+  if ($('ar-pass').value) pool.pass = $('ar-pass').value
+  setAutorent({ pool }, $('btn-ar-pool')).then(() => { $('ar-pass').value = '' })
+})
+$('ar-auto').addEventListener('change', (e) => setAutorent({ auto: e.target.checked }))
+// Rent asks once more on the button itself, showing the cost.
+$('ar-props').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-ar-rent]')
+  if (!b) return
+  const w = b.dataset.arRent
+  if (arState.armed !== w) {
+    arState.armed = w; renderAutorent()
+    setTimeout(() => { if (arState.armed === w) { arState.armed = null; renderAutorent() } }, 6000)
+    return
+  }
+  arState.armed = null
+  setAutorent({ rent: w }, b)
+})
+pollAutorent()
+setInterval(pollAutorent, 30000)
 
 // ---- rig records (how long rig sessions with IPs are kept) --------------
 const rigRec = { data: null }
