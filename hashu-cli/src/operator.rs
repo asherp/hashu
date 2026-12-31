@@ -3833,7 +3833,7 @@ mod tests {
         for card in [
             "h-rate", "h-red", "h-list", "h-sales", "h-inbox", "h-plan", "h-supply", "h-ctl",
             "h-ehash", "h-cap", "h-live", "h-mrr", "h-nh", "h-heat", "h-eff", "h-test", "h-obl",
-            "h-proxy", "h-ar",
+            "h-proxy", "h-ar", "h-rigs", "h-rsec", "h-dpool", "h-satm",
         ] {
             assert_eq!(
                 body.matches(&format!("aria-labelledby=\"{card}\"")).count(),
@@ -3842,6 +3842,34 @@ mod tests {
             );
         }
         assert!(!page.contains("/*HASHU_AMOUNT_JS*/"));
+    }
+
+    /// The dashboard has the operator app's own-mine settings: rigs with
+    /// Add worker and the rig secret on Overview, the default pool there
+    /// too, and sats from other mints on Prices, each calling its API.
+    #[test]
+    fn page_has_the_operator_app_settings() {
+        let page = PAGE_HTML.as_str();
+        let panel = |tab: &str| {
+            let start = page.find(&format!("id=\"tab-{tab}\"")).expect(tab);
+            let rest = &page[start..];
+            &rest[..rest[1..]
+                .find("<div class=\"panel\"")
+                .map_or(rest.len(), |i| i + 1)]
+        };
+        let overview = panel("overview");
+        for card in ["h-rigs", "h-rsec", "h-dpool"] {
+            assert!(
+                overview.contains(&format!("aria-labelledby=\"{card}\"")),
+                "{card}"
+            );
+        }
+        assert!(overview.contains("id=\"btn-aw-copy\""), "add worker");
+        assert!(panel("prices").contains("aria-labelledby=\"h-satm\""));
+        for path in ["api/rig-secret", "api/default-pool", "api/sat-mints"] {
+            assert!(page.contains(&format!("api('{path}')")), "{path} GET");
+            assert!(page.contains(&format!("postJson('{path}'")), "{path} POST");
+        }
     }
 
     /// MRR (key + automatic renting) and NiceHash live on the Rentals tab,
