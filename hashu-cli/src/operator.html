@@ -493,6 +493,10 @@ td.num, th.num { text-align: right; }
           <button class="act primary" id="btn-mrr" type="button">Connect</button>
           <button class="act danger" id="btn-mrr-off" type="button" hidden>Disconnect</button>
         </div>
+        <div class="row" id="mrr-name-row" hidden>
+          <button class="act" id="btn-mrr-name" type="button" title="Give rentals sharing a worker name their own name on this mine, so the hashrate chart can tell them apart">Name workers by rental</button>
+          <span class="note" id="mrr-name-note"></span>
+        </div>
       </form>
     </section>
 
@@ -1153,6 +1157,23 @@ async function pollHist (force) {
   }
 }
 
+// MRR rentals by the rig name of their worker here, when that worker is
+// one rental's alone (rentals still sharing a worker stay numbered).
+function rentalsByRig () {
+  const op = state.op || {}
+  const workers = (op.mrr && op.mrr.workers) || {}
+  const rentals = ((op.capacity && op.capacity.rentals) || []).filter((r) => r.source === 'mrr' && r.hours_left > 0)
+  const by = {}, seen = {}
+  for (const r of rentals) {
+    for (const w of new Set((workers[r.id] || []).map(rigName))) {
+      seen[w] = (seen[w] || 0) + 1
+      by[w] = r
+    }
+  }
+  for (const w in seen) if (seen[w] > 1) delete by[w]
+  return by
+}
+
 function drawRate () {
   const long = !!LONG_SPANS[state.span]
   const src = long ? ((state.hist && state.hist.span === state.span && state.hist.samples) || []) : state.samples
@@ -1171,7 +1192,9 @@ function drawRate () {
   const other = bySlot.filter((x) => x.k < 0).map((x) => x.n)
   // Offline: the rig has session records and none is open now.
   const hasSes = new Set((state.sessions || []).map((x) => rigName(x.rig)))
-  const series = own.map((x) => ({ name: x.n, color: `var(--s${x.k + 1})`, vals: rr.map((p) => p.rigs[x.n] || 0), off: rr.map((p) => !!p.off[x.n]), offline: hasSes.has(x.n) && !ew.live.has(x.n) }))
+  const rental = rentalsByRig()
+  const label = (n) => rental[n] ? rental[n].label || `MRR ${rental[n].id}` : n
+  const series = own.map((x) => ({ name: label(x.n), rented: rental[x.n] ? rental[x.n].ths * 1e12 : null, color: `var(--s${x.k + 1})`, vals: rr.map((p) => p.rigs[x.n] || 0), off: rr.map((p) => !!p.off[x.n]), offline: hasSes.has(x.n) && !ew.live.has(x.n) }))
   if (other.length) series.push({ name: `Other (${other.length} rigs)`, color: 'var(--s-other)', vals: rr.map((p) => other.reduce((a, n) => a + (p.rigs[n] || 0), 0)) })
   // Rates line up with the total only when both series have the same points.
   const stack = rr.length === pts.length ? { series } : null
@@ -1196,7 +1219,7 @@ function drawRate () {
   })
   // Legend: every rig in the span with its latest rate, or offline.
   $('rate-legend').innerHTML = stack && series.length
-    ? series.map((ser) => `<li><span class="sw" style="background:${ser.color}"></span><span class="nm" title="${esc(ser.name)}">${esc(ser.name)}</span><b>${ser.offline ? 'offline' : fmtRate(ser.vals[ser.vals.length - 1] || 0)}</b></li>`).join('')
+    ? series.map((ser) => `<li><span class="sw" style="background:${ser.color}"></span><span class="nm" title="${esc(ser.name)}">${esc(ser.name)}</span><b>${ser.offline ? 'offline' : fmtRate(ser.vals[ser.vals.length - 1] || 0)}</b>${ser.rented ? `<span class="sub">of ${fmtRate(ser.rented)}</span>` : ''}</li>`).join('')
     : ''
 }
 
@@ -1347,7 +1370,7 @@ function render () {
     for (const b of $('cap-limit').querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === mode)
     const rentalRow = (r, del) => `
       <tr style="cursor:default${r.hours_left <= 0 ? ';opacity:0.5' : ''}">
-        <td>${esc(r.label || r.id || 'rental')}${r.source === 'mrr' ? `<br><span class="sub">MRR ${esc(r.id)}</span>` : `<br><span class="sub">ends ${fmtEnd(r.end_ms)}</span>`}</td>
+        <td>${esc(r.label || r.id || 'rental')}${r.source === 'mrr' ? `<br><span class="sub">MRR ${esc(r.id)}${((op.mrr && op.mrr.workers) || {})[r.id] ? ` · <span class="mono">${esc(op.mrr.workers[r.id].join(', '))}</span>` : ''}</span>` : `<br><span class="sub">ends ${fmtEnd(r.end_ms)}</span>`}</td>
         <td>${fmtTih(r.ths, 2)}</td>
         <td>${r.hours_left > 0 ? fmtDur(r.hours_left * 3600) : 'ended'}</td>
         <td>${fmtTih(r.tih_left)}</td>
@@ -1397,10 +1420,11 @@ function render () {
     $('mrr-rows').innerHTML = mrr.length ? mrr.map((r) => rentalRow(r)).join('')
       : '<tr><td colspan="4" class="sub">No active rentals on the MRR account. Rent rigs pointed at this proxy and they appear here on the next sync.</td></tr>'
     $('mrr-note').innerHTML = cap.mrr_enabled
-      ? 'Active rentals come from the MRR API every minute. Paste a new key pair below to switch accounts.'
+      ? 'Active rentals come from the MRR API every minute. Paste a new key pair below to switch accounts. Rentals sharing one worker show on the hashrate chart as mrr, mrr #2…; <i>Name workers by rental</i> gives each its own spell name (needs the key\'s rent permission), so the chart shows each rental.'
       : 'Not connected. Paste an MRR API key and secret (MRR → Account → API Keys, read access to rentals) to count active rentals as capacity. They are checked with MRR, then saved on the mine (<span class="mono">mrr.json</span>), never shown again.'
     $('btn-mrr').textContent = acct.connected ? 'Save' : 'Connect'
     $('btn-mrr-off').hidden = !acct.connected
+    $('mrr-name-row').hidden = !acct.connected || !mrr.some((r) => r.hours_left > 0)
     if (!state.mrrDirty && document.activeElement !== $('mrr-ids')) $('mrr-ids').value = (acct.rental_ids || []).join(', ')
   }
   renderNicehash(op)
@@ -1797,6 +1821,18 @@ $('btn-mrr').addEventListener('click', () => {
   if (!key && !secret && !connected) return alertMsg('Enter the MRR API key and secret')
   if ((key && !secret) || (!key && secret)) return alertMsg('Enter both the MRR API key and secret')
   setMrr(key ? { key, secret, rental_ids: ids } : { rental_ids: ids }, $('btn-mrr'))
+})
+$('btn-mrr-name').addEventListener('click', async () => {
+  if (!confirm('On MRR, give each rental that shares a worker on this mine its own name (hashu.mrr → hashu.mrr-accio-lumos)? Password and other pools stay. MRR may reconnect those rigs.')) return
+  const btn = $('btn-mrr-name')
+  btn.disabled = true
+  try {
+    const r = await api('api/mrr/name-workers', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+    const n = (k) => r.rentals.filter((x) => x.result === k).length
+    const failed = r.rentals.filter((x) => x.result === 'failed')
+    $('mrr-name-note').textContent = [`${n('named')} named`, n('already') ? `${n('already')} kept` : '', n('no_pool_here') ? `${n('no_pool_here')} not on this mine` : '', failed.length ? `${failed.length} failed: ${failed[0].error}` : ''].filter(Boolean).join(' · ')
+    alertMsg('')
+  } catch (e) { alertMsg(e.message) } finally { btn.disabled = false; poll() }
 })
 $('btn-mrr-off').addEventListener('click', () => {
   if (!confirm('Stop syncing MRR rentals? Their capacity stops counting now, and stays off after a restart even if MRR_API_KEY is set.')) return
