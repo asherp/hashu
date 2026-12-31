@@ -1,7 +1,7 @@
-//! Automatic MiningRigRentals renting, planned only (a dry run).
+//! Automatic MiningRigRentals renting: what the mine should rent.
 //!
-//! Decides what the mine *would* rent so it always has a small base of
-//! hashrate and clears waiting redemptions in time:
+//! Proposes rentals so the mine always has a small base of hashrate and
+//! clears waiting redemptions in time:
 //!
 //! - **Base lanes.** `lanes` staggered rentals of `lane_hours` each split one
 //!   base of `base_ths` between them, so they cost what one rental of the same
@@ -19,8 +19,9 @@
 //! advertised hashrate a rig is expected to deliver (its RPI score, or
 //! `new_rig_delivery` for a rig with no score yet).
 //!
-//! Nothing here talks to MRR. The planned rentals are virtual: they are kept
-//! in [`State`] as if they ran, so lanes renew and spend adds up as it would.
+//! Nothing here talks to MRR. [`step`] proposes; the caller rents a proposal
+//! (after the operator confirms it, or by itself with [`Settings::auto`]) and
+//! records it with [`State::rented`], so lanes renew and spend adds up.
 
 use std::collections::HashSet;
 
@@ -39,12 +40,17 @@ pub const MIN_RENTAL_SATS: f64 = 100.0;
 /// Log entries kept.
 pub const LOG_KEEP: usize = 500;
 
-/// The operator's settings. Off until turned on; every number is a setting.
+/// A rental started this recently may not be mining yet, so the backlog
+/// check counts it on top of the live hashrate.
+pub const CONNECT_MS: u64 = 15 * 60_000;
+
+/// The operator's settings. Every number is a setting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Dry run running. Off by default.
-    pub on: bool,
+    /// Rent proposals without asking. Off by default: each rental waits for
+    /// the operator to confirm it.
+    pub auto: bool,
     /// Base hashrate kept rented in total, TH/s, split over the lanes.
     pub base_ths: f64,
     pub lanes: u32,
@@ -65,7 +71,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            on: false,
+            auto: false,
             base_ths: 96.0,
             lanes: 3,
             lane_hours: 6.0,
@@ -171,7 +177,7 @@ pub enum Purpose {
     Extra,
 }
 
-/// A rental the mine would have made.
+/// A proposed or made rental.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rental {
     #[serde(flatten)]
@@ -188,8 +194,17 @@ pub struct Rental {
     pub msat_per_pih: f64,
     /// Costs more per hash than the mine sells for.
     pub above_sale_price: bool,
-    /// Rig part of the worker name, e.g. `mrr-accio-lumos`.
+    /// Rig part of the worker name, e.g. `mrr-accio-lumos`. Also names the
+    /// proposal.
     pub worker: String,
+    /// MRR's rental id, once rented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrr_id: Option<String>,
+    /// The saved pool and pool profile made for it on MRR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 impl Rental {
@@ -198,7 +213,7 @@ impl Rental {
     }
 }
 
-/// Why a wanted rental was not made.
+/// Why a wanted rental was not proposed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Stop {
@@ -215,7 +230,9 @@ pub enum Stop {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
-    WouldRent(Rental),
+    /// Waiting to be rented.
+    Propose(Rental),
+    /// A limit stopped it.
     Stopped {
         #[serde(flatten)]
         purpose: Purpose,
@@ -223,6 +240,25 @@ pub enum Outcome {
         #[serde(flatten)]
         stop: Stop,
     },
+    /// Rented on MRR (log only).
+    Rented(Rental),
+    /// MRR refused it (log only).
+    Failed {
+        #[serde(flatten)]
+        purpose: Purpose,
+        worker: String,
+        ths: f64,
+        error: String,
+    },
+}
+
+impl Outcome {
+    pub fn purpose(&self) -> &Purpose {
+        match self {
+            Outcome::Propose(r) | Outcome::Rented(r) => &r.purpose,
+            Outcome::Stopped { purpose, .. } | Outcome::Failed { purpose, .. } => purpose,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -244,16 +280,19 @@ pub struct Check {
     pub gap_ths: f64,
 }
 
-/// What the dry run remembers.
+/// What the planner remembers.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     /// When lane 0 first started; lane i starts `i/lanes` of a lane later.
     pub origin_ms: Option<u64>,
     pub last_check: Option<Check>,
-    /// Virtual rentals, kept a day past their end for the daily spend.
+    /// Rentals made, kept a day past their end for the daily spend.
     pub rentals: Vec<Rental>,
-    /// Newest last.
+    /// The last pass's proposals and stops. Extras stay until the next
+    /// backlog check; lanes are worked out again every pass.
+    pub proposals: Vec<Entry>,
+    /// Rentals made and refused, newest last.
     pub log: Vec<Entry>,
 }
 
@@ -278,11 +317,72 @@ impl State {
             .map(|c| c.at_ms + (s.check_every_hours * HOUR_MS as f64) as u64)
     }
 
-    /// Forget the schedule, keeping the log (the dry run was turned off).
-    pub fn reset(&mut self) {
-        self.origin_ms = None;
-        self.last_check = None;
-        self.rentals.clear();
+    /// The proposal named `worker`, if it may still be rented at `now`:
+    /// under the per-rental and daily caps, on a rig not already rented.
+    pub fn rentable(&self, s: &Settings, now: u64, worker: &str) -> Result<Rental, String> {
+        let r = self
+            .proposals
+            .iter()
+            .find_map(|e| match &e.outcome {
+                Outcome::Propose(r) if r.worker == worker => Some(r.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| format!("no proposal {worker}"))?;
+        if r.cost_sats > s.max_sats_per_rental {
+            return Err(format!(
+                "{} sats is over the per-rental cap of {}",
+                r.cost_sats, s.max_sats_per_rental
+            ));
+        }
+        let spent = self.spent_24h(now);
+        if spent + r.cost_sats > s.max_sats_per_day {
+            return Err(format!(
+                "{} sats would take the last 24 h over the daily cap of {} ({spent} spent)",
+                r.cost_sats, s.max_sats_per_day
+            ));
+        }
+        if self.running(now).any(|x| x.rig_id == r.rig_id) {
+            return Err(format!("rig {} is already rented", r.rig_id));
+        }
+        Ok(r)
+    }
+
+    /// Record proposal `r` as rented at `now`: it leaves the proposals and
+    /// counts as running and spent.
+    pub fn rented(&mut self, now: u64, mut r: Rental) -> Rental {
+        self.proposals
+            .retain(|e| !matches!(&e.outcome, Outcome::Propose(p) if p.worker == r.worker));
+        r.end_ms = now + (r.hours * HOUR_MS as f64) as u64;
+        r.start_ms = now;
+        self.rentals.push(r.clone());
+        self.push_log(Entry {
+            at_ms: now,
+            outcome: Outcome::Rented(r.clone()),
+        });
+        r
+    }
+
+    /// Record that MRR refused proposal `r`; it leaves the proposals.
+    pub fn failed(&mut self, now: u64, r: &Rental, error: String) {
+        self.proposals
+            .retain(|e| !matches!(&e.outcome, Outcome::Propose(p) if p.worker == r.worker));
+        self.push_log(Entry {
+            at_ms: now,
+            outcome: Outcome::Failed {
+                purpose: r.purpose.clone(),
+                worker: r.worker.clone(),
+                ths: r.ths,
+                error,
+            },
+        });
+    }
+
+    fn push_log(&mut self, e: Entry) {
+        self.log.push(e);
+        if self.log.len() > LOG_KEEP {
+            let drop = self.log.len() - LOG_KEEP;
+            self.log.drain(..drop);
+        }
     }
 }
 
@@ -403,6 +503,9 @@ impl Ctx<'_> {
             msat_per_pih: price,
             above_sale_price: self.sale.is_some_and(|p| price > p),
             worker,
+            mrr_id: None,
+            pool_id: None,
+            profile_id: None,
         }
     }
 }
@@ -416,8 +519,9 @@ pub fn size_class(ths: f64) -> f64 {
     }
 }
 
-/// One planning pass at `now`. Returns what it decided (also appended to the
-/// log). Does nothing while the dry run is off.
+/// One planning pass at `now`: replaces [`State::proposals`] and returns
+/// them. Lanes whose rental ends within [`HANDOVER_MS`] (or that have none)
+/// get a proposal; a due backlog check proposes extras for the gap.
 pub fn step(
     s: &Settings,
     st: &mut State,
@@ -426,25 +530,48 @@ pub fn step(
     listing: &[ListedRig],
     namer: &mut Namer<'_>,
 ) -> Vec<Entry> {
-    if !s.on {
-        return Vec::new();
-    }
     st.rentals.retain(|r| r.end_ms + DAY_MS > now);
     let origin = *st.origin_ms.get_or_insert(now);
+    let due = st.next_check_ms(s).is_none_or(|t| now >= t);
+    // Extras from the last check stay until the next one.
+    let kept: Vec<Entry> = if due {
+        Vec::new()
+    } else {
+        st.proposals
+            .iter()
+            .filter(|e| *e.outcome.purpose() == Purpose::Extra)
+            .cloned()
+            .collect()
+    };
+    let kept_rentals = || {
+        kept.iter().filter_map(|e| match &e.outcome {
+            Outcome::Propose(r) => Some(r),
+            _ => None,
+        })
+    };
     let mut cx = Ctx {
         s,
         listing,
         sale: inp.sale_msat_per_pih,
-        used: st.running(now).map(|r| r.rig_id).collect(),
-        spent: st.spent_24h(now),
+        used: st
+            .running(now)
+            .map(|r| r.rig_id)
+            .chain(kept_rentals().map(|r| r.rig_id))
+            .collect(),
+        spent: st.spent_24h(now) + kept_rentals().map(|r| r.cost_sats).sum::<u64>(),
     };
-    let mut names: HashSet<String> = st.rentals.iter().map(|r| r.worker.clone()).collect();
+    let mut names: HashSet<String> = st
+        .rentals
+        .iter()
+        .map(|r| r.worker.clone())
+        .chain(kept_rentals().map(|r| r.worker.clone()))
+        .collect();
     let mut out = Vec::new();
     let add = |purpose: Purpose, wanted: f64, got: Result<Rental, Stop>, out: &mut Vec<Entry>| {
         out.push(Entry {
             at_ms: now,
             outcome: match got {
-                Ok(r) => Outcome::WouldRent(r),
+                Ok(r) => Outcome::Propose(r),
                 Err(stop) => Outcome::Stopped {
                     purpose,
                     wanted_ths: wanted,
@@ -469,37 +596,41 @@ pub fn step(
                 .filter(|r| r.purpose == purpose)
                 .map(|r| r.end_ms)
                 .max();
-            let start = match last_end {
-                Some(end) if end > now + HANDOVER_MS => continue,
-                Some(end) if end > now => end,
-                _ => now,
-            };
+            if last_end.is_some_and(|end| end > now + HANDOVER_MS) {
+                continue;
+            }
             let got = cx
                 .pick(lane_ths / 2.0, lane_ths * 2.0, s.lane_hours)
                 .map(|(rig, cost)| {
                     let w = namer(&names);
                     names.insert(w.clone());
-                    cx.rental(purpose.clone(), &rig, cost, s.lane_hours, start, w)
+                    cx.rental(purpose.clone(), &rig, cost, s.lane_hours, now, w)
                 });
-            if let Ok(r) = &got {
-                st.rentals.push(r.clone());
-            }
             add(purpose, lane_ths, got, &mut out);
         }
     }
+    let mut extras = Vec::new();
 
     // Backlog check.
-    let due = st.next_check_ms(s).is_none_or(|t| now >= t);
     if due {
         let window_ms = s.finish_within_hours * HOUR_MS as f64;
         let need = inp.backlog_tih * TIH / (window_ms / 1_000.0) / 1e12;
+        let share = |r: &Rental, from: u64, end: u64| {
+            let span = end.saturating_sub(from) as f64;
+            r.ths * r.delivery * (span / window_ms).min(1.0)
+        };
+        // Live hashrate, rentals too new to be mining yet, and this pass's
+        // lane proposals.
         let have = inp.live_ths
             + st.running(now)
-                .chain(st.rentals.iter().filter(|r| r.start_ms > now))
-                .map(|r| {
-                    let from = r.start_ms.max(now);
-                    let span = r.end_ms.saturating_sub(from) as f64;
-                    r.ths * r.delivery * (span / window_ms).min(1.0)
+                .filter(|r| r.start_ms + CONNECT_MS > now)
+                .map(|r| share(r, now, r.end_ms))
+                .sum::<f64>()
+            + out
+                .iter()
+                .filter_map(|e| match &e.outcome {
+                    Outcome::Propose(r) => Some(share(r, r.start_ms, r.end_ms)),
+                    _ => None,
                 })
                 .sum::<f64>();
         let gap = need - have;
@@ -524,23 +655,20 @@ pub fn step(
             match got {
                 Ok(r) => {
                     left -= r.ths * r.delivery;
-                    st.rentals.push(r.clone());
-                    add(Purpose::Extra, class, Ok(r), &mut out);
+                    add(Purpose::Extra, class, Ok(r), &mut extras);
                     n += 1;
                 }
                 Err(stop) => {
-                    add(Purpose::Extra, left, Err(stop), &mut out);
+                    add(Purpose::Extra, left, Err(stop), &mut extras);
                     break;
                 }
             }
         }
     }
 
-    st.log.extend(out.iter().cloned());
-    if st.log.len() > LOG_KEEP {
-        let drop = st.log.len() - LOG_KEEP;
-        st.log.drain(..drop);
-    }
+    out.extend(kept);
+    out.extend(extras);
+    st.proposals = out.clone();
     out
 }
 
@@ -560,9 +688,13 @@ mod tests {
     }
 
     fn on() -> Settings {
-        Settings {
-            on: true,
-            ..Settings::default()
+        Settings::default()
+    }
+
+    /// Rent every proposal of a pass, as the operator would.
+    fn rent_all(st: &mut State, now: u64, e: &[Entry]) {
+        for r in rents(e) {
+            st.rented(now, r.clone());
         }
     }
 
@@ -580,7 +712,7 @@ mod tests {
     fn rents(e: &[Entry]) -> Vec<&Rental> {
         e.iter()
             .filter_map(|e| match &e.outcome {
-                Outcome::WouldRent(r) => Some(r),
+                Outcome::Propose(r) => Some(r),
                 _ => None,
             })
             .collect()
@@ -603,9 +735,9 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_asher_s_limits_and_off() {
+    fn defaults_are_asher_s_limits_and_ask_first() {
         let s = Settings::default();
-        assert!(!s.on);
+        assert!(!s.auto);
         assert_eq!(s.max_sats_per_day, 15_000);
         assert_eq!(s.max_sats_per_rental, 3_000);
         assert_eq!(s.lanes, 3);
@@ -631,18 +763,65 @@ mod tests {
     }
 
     #[test]
-    fn off_does_nothing() {
+    fn proposals_wait_until_rented() {
+        let s = Settings { lanes: 1, ..on() };
         let mut st = State::default();
-        let e = step(
-            &Settings::default(),
-            &mut st,
-            1,
-            &Inputs::default(),
-            &market(),
-            &mut namer(),
-        );
+        let m = market();
+        let mut n = namer();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut n);
+        assert_eq!(rents(&e).len(), 1);
+        assert!(st.rentals.is_empty() && st.log.is_empty());
+        assert_eq!(st.spent_24h(1), 0);
+        // Not rented: proposed again next pass, under a new name.
+        let e2 = step(&s, &mut st, HOUR_MS, &Inputs::default(), &m, &mut n);
+        assert_eq!(rents(&e2).len(), 1);
+        let w = rents(&e2)[0].worker.clone();
+        let r = st.rentable(&s, HOUR_MS, &w).unwrap();
+        let got = st.rented(2 * HOUR_MS, r);
+        assert_eq!((got.start_ms, got.end_ms), (2 * HOUR_MS, 8 * HOUR_MS));
+        assert!(st.proposals.is_empty());
+        assert!(matches!(st.log[0].outcome, Outcome::Rented(_)));
+        assert!(st.spent_24h(2 * HOUR_MS) > 0);
+        assert!(st.rentable(&s, 0, &w).unwrap_err().contains("no proposal"));
+        // Running: no lane proposal until it is about to end.
+        let e = step(&s, &mut st, 3 * HOUR_MS, &Inputs::default(), &m, &mut n);
         assert!(e.is_empty());
-        assert_eq!(st, State::default());
+    }
+
+    #[test]
+    fn rentable_rechecks_caps_and_rig() {
+        let s = Settings { lanes: 1, ..on() };
+        let mut st = State::default();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &market(), &mut namer());
+        let w = rents(&e)[0].worker.clone();
+        let tight = Settings {
+            max_sats_per_rental: 10,
+            ..s.clone()
+        };
+        assert!(st
+            .rentable(&tight, 0, &w)
+            .unwrap_err()
+            .contains("per-rental"));
+        let day = Settings {
+            max_sats_per_day: 10,
+            ..s.clone()
+        };
+        assert!(st.rentable(&day, 0, &w).unwrap_err().contains("daily"));
+        let mut same = rents(&e)[0].clone();
+        same.worker = "other".into();
+        st.rentals.push(Rental {
+            end_ms: HOUR_MS,
+            ..same
+        });
+        assert!(st
+            .rentable(&s, 0, &w)
+            .unwrap_err()
+            .contains("already rented"));
+        // A refusal is logged and drops the proposal.
+        let r = rents(&e)[0].clone();
+        st.failed(1, &r, "rig busy".into());
+        assert!(st.proposals.is_empty());
+        assert!(matches!(&st.log[0].outcome, Outcome::Failed { error, .. } if error == "rig busy"));
     }
 
     #[test]
@@ -688,6 +867,7 @@ mod tests {
         let mut n = namer();
         let t0 = 1_000 * HOUR_MS;
         let e = step(&s, &mut st, t0, &Inputs::default(), &m, &mut n);
+        rent_all(&mut st, t0, &e);
         let r = rents(&e);
         assert_eq!(r.len(), 1, "only lane 0 at the start");
         assert_eq!(r[0].purpose, Purpose::Lane { lane: 0 });
@@ -703,6 +883,7 @@ mod tests {
             &mut n,
         );
         assert_eq!(rents(&e)[0].purpose, Purpose::Lane { lane: 1 });
+        rent_all(&mut st, t0 + 2 * HOUR_MS, &e);
         let e = step(
             &s,
             &mut st,
@@ -712,6 +893,7 @@ mod tests {
             &mut n,
         );
         assert_eq!(rents(&e)[0].purpose, Purpose::Lane { lane: 2 });
+        rent_all(&mut st, t0 + 4 * HOUR_MS, &e);
         // Nothing new mid-rental.
         let e = step(
             &s,
@@ -722,7 +904,7 @@ mod tests {
             &mut n,
         );
         assert!(rents(&e).is_empty());
-        // 5 min before lane 0 ends its next rental starts at that end.
+        // 5 min before lane 0 ends, its next rental is proposed.
         let e = step(
             &s,
             &mut st,
@@ -734,7 +916,7 @@ mod tests {
         let r = rents(&e);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].purpose, Purpose::Lane { lane: 0 });
-        assert_eq!(r[0].start_ms, t0 + 6 * HOUR_MS);
+        rent_all(&mut st, t0 + 6 * HOUR_MS - 5 * 60_000, &e);
         // Every lane has its own rig and name.
         let ids: HashSet<u64> = st.rentals.iter().map(|r| r.rig_id).collect();
         let names: HashSet<&String> = st.rentals.iter().map(|r| &r.worker).collect();
@@ -748,7 +930,8 @@ mod tests {
         let mut st = State::default();
         let m = market();
         let mut n = namer();
-        step(&s, &mut st, 0, &Inputs::default(), &m, &mut n);
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut n);
+        rent_all(&mut st, 0, &e);
         let e = step(&s, &mut st, 7 * HOUR_MS, &Inputs::default(), &m, &mut n);
         assert_eq!(rents(&e)[0].start_ms, 7 * HOUR_MS);
     }
@@ -784,11 +967,17 @@ mod tests {
         let c = st.last_check.clone().unwrap();
         assert!((c.need_ths - 100.0).abs() < 0.01);
         assert_eq!(c.have_ths, 4.0);
-        // Not again until 3 h later; planned extras then count as there.
-        let e = step(&s, &mut st, HOUR_MS, &inp, &m, &mut namer());
-        assert!(e.is_empty());
-        step(&s, &mut st, 3 * HOUR_MS, &inp, &m, &mut namer());
-        assert!(st.last_check.as_ref().unwrap().have_ths > 50.0);
+        // Not again until 3 h later: the same proposals stay.
+        let e2 = step(&s, &mut st, HOUR_MS, &inp, &m, &mut namer());
+        assert_eq!(e2, e);
+        // Rented: new rentals count until they are mining.
+        rent_all(&mut st, HOUR_MS, &e);
+        let e3 = step(&s, &mut st, HOUR_MS + 3 * HOUR_MS, &inp, &m, &mut namer());
+        assert!(
+            st.last_check.as_ref().unwrap().have_ths == 4.0,
+            "15 min passed"
+        );
+        assert!(!rents(&e3).is_empty());
     }
 
     #[test]
@@ -817,7 +1006,8 @@ mod tests {
             ..Inputs::default()
         };
         let e = step(&s, &mut st, 0, &inp, &market(), &mut namer());
-        assert!(st.spent_24h(0) <= 2_000);
+        let planned: u64 = rents(&e).iter().map(|r| r.cost_sats).sum();
+        assert!(planned <= 2_000);
         assert!(
             matches!(stops(&e).last(), Some(Stop::DailyCap { .. })),
             "{e:?}"
@@ -897,11 +1087,12 @@ mod tests {
         let mut st = State::default();
         let m = market();
         let mut n = namer();
-        step(&s, &mut st, 0, &Inputs::default(), &m, &mut n);
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut n);
+        rent_all(&mut st, 0, &e);
         assert!(st.spent_24h(1) > 0);
         assert_eq!(st.spent_24h(DAY_MS + 1), 0);
-        st.reset();
-        assert!(st.rentals.is_empty() && st.origin_ms.is_none());
+        step(&s, &mut st, 2 * DAY_MS, &Inputs::default(), &m, &mut n);
+        assert!(st.rentals.is_empty());
         assert!(!st.log.is_empty());
     }
 
@@ -910,15 +1101,10 @@ mod tests {
         let s = Settings { lanes: 1, ..on() };
         let mut st = State::default();
         let mut n = namer();
+        let m = market();
         for i in 0..(LOG_KEEP as u64 + 20) {
-            step(
-                &s,
-                &mut st,
-                i * 7 * HOUR_MS,
-                &Inputs::default(),
-                &[],
-                &mut n,
-            );
+            let e = step(&s, &mut st, i * 7 * HOUR_MS, &Inputs::default(), &m, &mut n);
+            rent_all(&mut st, i * 7 * HOUR_MS, &e);
         }
         assert_eq!(st.log.len(), LOG_KEEP);
     }

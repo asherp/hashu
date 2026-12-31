@@ -308,6 +308,8 @@ async fn start_core(
             hashu_cli::autorent::AutoRent::load(
                 None,
                 hashu_mint::oracle::mrr::MrrClient::with_base(mrr_base.into(), "sha256ab".into()),
+                Arc::new(|| None),
+                Some("stratum+tcp://mine.example:3335".into()),
             )
             .unwrap(),
         )),
@@ -2800,26 +2802,42 @@ async fn sales_list_paid_quotes_and_the_rentals_cost() {
     assert_eq!(v["rentals"]["sats_per_day"], 0.5 * 2.0 * 86_400.0, "{v}");
 }
 
-/// The rental dry run is off by default, takes its settings with checks,
-/// and is behind the operator login like everything else.
+/// Automatic renting asks before each rental by default, takes its
+/// settings with checks, and is behind the operator login.
 #[tokio::test]
-async fn rental_dry_run_settings() {
+async fn rental_settings_and_confirm() {
     let mut api = start(true, None).await;
     assert_eq!(api.get("/api/autorent").await.0, StatusCode::UNAUTHORIZED);
     sign_in(&mut api).await;
     let (code, v) = api.get("/api/autorent").await;
     assert_eq!(code, StatusCode::OK, "{v}");
-    assert_eq!(v["settings"]["on"], false);
+    assert_eq!(v["settings"]["auto"], false);
     assert_eq!(v["settings"]["max_sats_per_day"], 15_000);
     assert_eq!(v["settings"]["max_sats_per_rental"], 3_000);
+    assert_eq!(v["pool"]["url"], "stratum+tcp://mine.example:3335");
     let (code, v) = api.post("/api/autorent", json!({ "lanes": 0 })).await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
     let (code, _) = answer(api.req(reqwest::Method::POST, "/api/autorent").body("{")).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
+    // Auto purchase needs the pool first.
+    let (code, _) = api.post("/api/autorent", json!({ "auto": true })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
     let (code, v) = api
-        .post("/api/autorent", json!({ "on": true, "base_ths": 64.0 }))
+        .post(
+            "/api/autorent",
+            json!({ "base_ths": 0.0, "lanes": 4,
+                    "pool": { "url": "stratum+tcp://mine.example:3335", "user": "hashu", "pass": "pw" } }),
+        )
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
-    assert_eq!(v["settings"]["on"], true);
-    assert_eq!(v["settings"]["base_ths"], 64.0);
+    assert_eq!(v["settings"]["base_ths"], 0.0);
+    assert_eq!(v["settings"]["lanes"], 4);
+    assert_eq!(v["pool"]["pass_set"], true);
+    // Renting a proposal that isn't there is refused.
+    let (code, _) = api
+        .post("/api/autorent", json!({ "rent": "mrr-nope" }))
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, _) = api.post("/api/autorent", json!({ "rent": 5 })).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
 }

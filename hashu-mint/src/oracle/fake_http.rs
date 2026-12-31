@@ -10,12 +10,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// One request as the server saw it.
 #[derive(Clone, Debug)]
 pub struct Req {
+    /// `GET`, `PUT`…
+    pub method: String,
     /// Path without the query, e.g. `/rig`.
     pub path: String,
     /// Query parameters (last one wins).
     pub query: HashMap<String, String>,
     /// Header names in lower case.
     pub headers: HashMap<String, String>,
+    /// The body, per `content-length`.
+    pub body: String,
 }
 
 /// An answer: status, content type, body.
@@ -63,13 +67,12 @@ where
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 }
-                let head = String::from_utf8_lossy(&buf).to_string();
+                let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
                 let mut lines = head.split("\r\n");
-                let target = lines
-                    .next()
-                    .and_then(|l| l.split(' ').nth(1))
-                    .unwrap_or("/")
-                    .to_string();
+                let first = lines.next().unwrap_or("");
+                let method = first.split(' ').next().unwrap_or("GET").to_string();
+                let target = first.split(' ').nth(1).unwrap_or("/").to_string();
                 let (path, q) = target.split_once('?').unwrap_or((&target, ""));
                 let query = q
                     .split('&')
@@ -79,15 +82,28 @@ where
                         (k.to_string(), v.to_string())
                     })
                     .collect();
-                let headers = lines
+                let headers: HashMap<String, String> = lines
                     .take_while(|l| !l.is_empty())
                     .filter_map(|l| l.split_once(':'))
                     .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
                     .collect();
+                let len: usize = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = buf[end..].to_vec();
+                while body.len() < len {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => body.extend_from_slice(&chunk[..n]),
+                    }
+                }
                 let req = Req {
+                    method,
                     path: path.to_string(),
                     query,
                     headers,
+                    body: String::from_utf8_lossy(&body).to_string(),
                 };
                 let (status, ctype, body) = answer(&req);
                 log.lock().unwrap().push(req);
