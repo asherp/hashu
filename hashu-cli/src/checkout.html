@@ -320,10 +320,18 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const fmtTih = (x, d) => { if (!Number.isFinite(x)) return '—'; d = d ?? (Math.abs(x) < 10 ? 2 : Math.abs(x) < 100 ? 1 : 0); return x.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) }
 // What the order costs, in sats (Lightning) or the stablecoin, rounded up
 // the way the mint quotes it. null without a price.
+// The price per PiH for an order of `tih`: its size tier when the mine
+// prices by size (cheaper for bigger orders), else its one price.
+function tierFor (tiers, tih, one) {
+  const t = (tiers || []).find((x) => x.up_to_tih == null || tih <= x.up_to_tih)
+  return t ? (t.msat_per_pih ?? t.usdt_per_pih) : one
+}
+const msatFor = (tih) => tierFor(st.info && st.info.price_tiers, tih, st.info && st.info.msat_per_pih)
+const usdtFor = (tih) => tierFor(st.info && st.info.usdt_price_tiers, tih, st.info && st.info.usdt_per_pih)
 function priceOf (tih) {
   const i = st.info; if (!i) return null
-  if (STABLES[st.method]) return i.usdt_per_pih != null ? Number((tih * i.usdt_per_pih / TIH_PER_PIH).toFixed(2)) : null
-  return i.msat_per_pih != null ? Math.ceil(tih * i.msat_per_pih / TIH_PER_PIH / 1000) : null
+  if (STABLES[st.method]) return usdtFor(tih) != null ? Number((tih * usdtFor(tih) / TIH_PER_PIH).toFixed(2)) : null
+  return msatFor(tih) != null ? Math.ceil(tih * msatFor(tih) / TIH_PER_PIH / 1000) : null
 }
 // The amount box, its unit toggle and the stock-sized chips (assets/amount.js,
 // shared with the operator's test mint form).
@@ -384,19 +392,21 @@ function renderPrice () {
   const i = st.info; if (!i) return
   const n = Math.max(1, amt.tih)
   const coin = STABLES[st.method]
-  if (coin && i.usdt_per_pih != null) {
+  const usdt = usdtFor(n)
+  const msat = msatFor(n)
+  if (coin && usdt != null) {
     const sc = amountScale()
     $('price-label').textContent = sc.unit === 'rate'
-      ? `${(i.usdt_per_pih * sc.f / TIH_PER_PIH).toFixed(4)} ${coin} per ${sc.label}`
-      : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${(i.usdt_per_pih).toFixed(6)} ${coin} per PiH`
-    $('price').textContent = `${(n * i.usdt_per_pih / TIH_PER_PIH).toFixed(2)} ${coin}`
-  } else if (i.msat_per_pih != null) {
+      ? `${(usdt * sc.f / TIH_PER_PIH).toFixed(4)} ${coin} per ${sc.label}`
+      : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${(usdt).toFixed(6)} ${coin} per PiH`
+    $('price').textContent = `${(n * usdt / TIH_PER_PIH).toFixed(2)} ${coin}`
+  } else if (msat != null) {
     const sc = amountScale()
-    const perUnit = i.msat_per_pih * sc.f / TIH_PER_PIH / 1000
+    const perUnit = msat * sc.f / TIH_PER_PIH / 1000
     $('price-label').textContent = sc.unit === 'rate'
       ? `${perUnit >= 1 ? `${fmtUnits(perUnit, 3)} sats` : `${fmtUnits(perUnit * 1000, 3)} msat`} per ${sc.label}`
-      : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${i.msat_per_pih.toLocaleString()} msat per PiH`
-    $('price').textContent = `${Math.ceil(n * i.msat_per_pih / TIH_PER_PIH / 1000).toLocaleString()} sats`
+      : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${msat.toLocaleString()} msat per PiH`
+    $('price').textContent = `${Math.ceil(n * msat / TIH_PER_PIH / 1000).toLocaleString()} sats`
   } else { $('price').textContent = '—' }
   updateBuy()
 }
