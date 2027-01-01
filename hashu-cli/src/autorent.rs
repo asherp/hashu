@@ -370,6 +370,27 @@ impl AutoRent {
         self.inner.lock().unwrap().error = Some(e);
     }
 
+    /// TiH the mine may sell against rentals the budget would still make
+    /// ([`autorent::State::for_sale_tih`]): 0 without an MRR key, with
+    /// Auto purchase off, while paused after a refusal, or when the last
+    /// pass is two passes old or failed.
+    pub fn for_sale_tih(&self, now: u64) -> f64 {
+        let g = self.inner.lock().unwrap();
+        self.for_sale_in(&g, now)
+    }
+
+    fn for_sale_in(&self, g: &Inner, now: u64) -> f64 {
+        if (self.account)().is_none() {
+            return 0.0;
+        }
+        if g.error.is_some() || g.paused_until.is_some_and(|t| t > now) {
+            return 0.0;
+        }
+        g.saved
+            .state
+            .for_sale_tih(&g.saved.settings, now, 2 * EVERY.as_millis() as u64)
+    }
+
     /// Rent proposal `worker` on MRR now (the operator confirmed it).
     pub async fn rent(&self, worker: &str) -> Result<Value, String> {
         let now = now_ms();
@@ -477,6 +498,10 @@ impl AutoRent {
             "running": running,
             "running_ths": running.iter().map(|r| r.ths).sum::<f64>(),
             "spent_24h_sats": st.spent_24h(now),
+            // What the unspent budget would rent, and the part of it for
+            // sale now (0 with Auto purchase off).
+            "for_sale": st.for_sale,
+            "for_sale_tih": self.for_sale_in(&g, now),
             "base_ths": st.base_ths,
             "lane_ths": st.lane_ths,
             "last_check": st.last_check,
@@ -781,6 +806,55 @@ mod tests {
         assert_eq!(s["proposals"][0]["outcome"], "propose");
         assert_eq!(s["running"], json!([]));
         assert_eq!(s["spent_24h_sats"], 0);
+    }
+
+    #[test]
+    fn the_budget_is_for_sale_only_with_a_key_and_auto_purchase_on() {
+        let inp = Inputs {
+            sale_msat_per_pih: Some(900.0),
+            ..Inputs::default()
+        };
+        let m = [rig(1, 100.0, 50.0)];
+        let now = 1_000 * 3_600_000;
+        // No MRR key: nothing rents, nothing counts.
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            none(),
+            Some("stratum+tcp://m:1".into()),
+        )
+        .unwrap();
+        let mut on = pool();
+        on["auto"] = json!(true);
+        a.set(&on).unwrap();
+        a.tick(now, &inp, &m);
+        assert!(a.status(now)["for_sale"]["tih"].as_f64().unwrap() > 0.0);
+        assert_eq!(a.for_sale_tih(now), 0.0);
+        // A key: counted with Auto purchase on, not off.
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            at("http://127.0.0.1:9".into()),
+            Some("stratum+tcp://m:1".into()),
+        )
+        .unwrap();
+        a.tick(now, &inp, &m);
+        assert_eq!(a.for_sale_tih(now), 0.0);
+        let mut on = pool();
+        on["auto"] = json!(true);
+        a.set(&on).unwrap();
+        a.tick(now, &inp, &m);
+        let tih = a.for_sale_tih(now);
+        assert!(tih > 0.0);
+        assert_eq!(a.status(now)["for_sale_tih"].as_f64(), Some(tih));
+        // Two passes old: not counted.
+        assert_eq!(a.for_sale_tih(now + 3 * EVERY.as_millis() as u64), 0.0);
+        // A failed pass or a pause after a refusal stops it.
+        a.failed("MRR listing: down".into());
+        assert_eq!(a.for_sale_tih(now), 0.0);
+        a.tick(now, &inp, &m);
+        a.inner.lock().unwrap().paused_until = Some(now + 1);
+        assert_eq!(a.for_sale_tih(now), 0.0);
     }
 
     #[test]

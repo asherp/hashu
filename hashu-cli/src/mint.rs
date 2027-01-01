@@ -1787,6 +1787,13 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // Rentals send their own password; the router counts them as the
     // operator's rigs.
     router.set_rental_secret(Some(autorent.rental_secret_sha256()));
+    // With Auto purchase on, sell what the unspent budget would rent too.
+    {
+        let a = autorent.clone();
+        capacity.set_budget_source(Arc::new(move || {
+            a.for_sale_tih(hashu_mint::capacity::now_ms())
+        }));
+    }
     {
         let (mint, ledger, router, sats) = (
             mint.clone(),
