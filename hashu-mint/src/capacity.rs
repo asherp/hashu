@@ -17,6 +17,12 @@
 //! key is configured, from the account's active MRR rentals. Both are kept
 //! in `capacity.json` in the data dir so a restart keeps the limit.
 //!
+//! With Auto purchase on, what the unspent rental budget would rent now
+//! counts like a rental's time left ([`CapacityBook::set_budget_source`],
+//! [`crate::autorent::State::for_sale_tih`]), so what is for sale holds
+//! as a rental runs out. Rentals made from it then count as rentals, and
+//! their cost comes off the budget.
+//!
 //! With no rentals configured nothing can be sold: a mint must not take
 //! payment for hashrate it has no machines to deliver. The operator can
 //! turn the limit off explicitly (`limit: false`) to sell uncapped.
@@ -71,7 +77,20 @@ pub const MIN_LIVE_HORIZON_HOURS: f64 = 1.0;
 /// Measured hashrate (TH/s) of the rigs that fill this mint's orders.
 pub type LiveHashrate = Arc<dyn Fn() -> f64 + Send + Sync>;
 
+/// TiH the mine can sell against rentals its budget would make now
+/// ([`crate::autorent::State::for_sale_tih`]); 0 when nothing rents by
+/// itself.
+pub type BudgetTih = Arc<dyn Fn() -> f64 + Send + Sync>;
+
 struct LiveSource(LiveHashrate);
+
+struct BudgetSource(BudgetTih);
+
+impl std::fmt::Debug for BudgetSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BudgetSource")
+    }
+}
 
 impl std::fmt::Debug for LiveSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -258,6 +277,7 @@ const LIVE_SAVE_EVERY_MS: u64 = 60_000;
 pub struct CapacityBook {
     inner: Mutex<Inner>,
     live: Mutex<Option<LiveSource>>,
+    budget: Mutex<Option<BudgetSource>>,
     path: Option<PathBuf>,
 }
 
@@ -274,6 +294,9 @@ pub struct CapacitySnapshot {
     /// Latest end among running rentals.
     pub ends_ms: Option<u64>,
     pub capacity_tih: f64,
+    /// Of `capacity_tih`, what the rental budget would still rent now
+    /// (0 unless Auto purchase is on).
+    pub budget_tih: f64,
     pub owed_tih: f64,
     pub owed_updated_ms: Option<u64>,
     /// `capacity − owed`, negative when oversold.
@@ -355,6 +378,7 @@ impl CapacityBook {
                 ..Default::default()
             }),
             live: Mutex::new(None),
+            budget: Mutex::new(None),
             path: Some(path),
         })
     }
@@ -393,6 +417,7 @@ impl CapacityBook {
     /// half-life (up to a week with epochs) to forget the rented rigs, and
     /// the stock would keep selling them past their end.
     pub fn set_manual_at(&self, rentals: Vec<Rental>, now_ms: u64) {
+        let budget = self.budget_tih();
         let mut g = self.inner.lock().unwrap();
         let before = running_ths(g.p.manual.iter(), now_ms);
         let after = running_ths(rentals.iter(), now_ms);
@@ -402,7 +427,7 @@ impl CapacityBook {
             if let Some(avg) = g.p.live_stock.ewma.ths {
                 g.p.live_stock.ewma.ths = Some((avg - delta).max(0.0));
                 if let (Some((h, _)), Some(sold)) = (g.live_sizing(), g.sold_tih) {
-                    let excess = self.owed_beyond_rentals(&g, now_ms);
+                    let excess = self.owed_beyond_rentals(&g, now_ms, budget);
                     g.p.live_stock.resize(h, excess, sold, now_ms);
                     tracing::info!(
                         delta_ths = delta,
@@ -481,6 +506,7 @@ impl CapacityBook {
                 ));
             }
         }
+        let budget = self.budget_tih();
         let mut g = self.inner.lock().unwrap();
         let changed = g.p.live_horizon_hours != hours;
         g.p.live_horizon_hours = hours;
@@ -489,7 +515,7 @@ impl CapacityBook {
         let size = g.live_sizing().map(|(h, _)| h);
         if let (true, Some(_), Some(h), Some(sold)) = (changed, hours, size, g.sold_tih) {
             if g.p.live_stock.ewma.ths.is_some() {
-                let excess = self.owed_beyond_rentals(&g, now_ms());
+                let excess = self.owed_beyond_rentals(&g, now_ms(), budget);
                 g.p.live_stock.resize(h, excess, sold, now_ms());
             }
         }
@@ -515,9 +541,25 @@ impl CapacityBook {
         g.shared_sold = sold_tih.max(0.0);
     }
 
-    /// Owed TiH the running rentals cannot cover.
-    fn owed_beyond_rentals(&self, g: &Inner, now_ms: u64) -> f64 {
-        (g.owed_tih - g.rentals_tih(now_ms)).max(0.0)
+    /// Owed TiH the running rentals and the rental budget cannot cover.
+    fn owed_beyond_rentals(&self, g: &Inner, now_ms: u64, budget_tih: f64) -> f64 {
+        (g.owed_tih - g.rentals_tih(now_ms) - budget_tih).max(0.0)
+    }
+
+    /// Count what the rental budget would still rent in what is for sale.
+    pub fn set_budget_source(&self, f: BudgetTih) {
+        *self.budget.lock().unwrap() = Some(BudgetSource(f));
+    }
+
+    fn budget_tih(&self) -> f64 {
+        self.budget
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|BudgetSource(f)| f())
+            .filter(|t| t.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0)
     }
 
     /// Sample the live rigs into the hashrate average and restock the live
@@ -525,6 +567,7 @@ impl CapacityBook {
     /// [`Self::set_sold`].
     pub fn refresh_live(&self, now_ms: u64) {
         let measured = self.live.lock().unwrap().as_ref().map(|LiveSource(f)| f());
+        let budget = self.budget_tih();
         let mut g = self.inner.lock().unwrap();
         let (Some((h, half_life)), Some(measured), Some(sold)) =
             (g.live_sizing(), measured, g.sold_tih)
@@ -533,7 +576,7 @@ impl CapacityBook {
         };
         let rented = running_ths(g.rentals(), now_ms);
         let extra = (if measured.is_finite() { measured } else { 0.0 } - rented).max(0.0);
-        let excess = self.owed_beyond_rentals(&g, now_ms);
+        let excess = self.owed_beyond_rentals(&g, now_ms, budget);
         // A new epoch starts a new batch sized for it.
         let mut restocked = false;
         if let Some((epoch, _)) = g.epoch {
@@ -559,6 +602,7 @@ impl CapacityBook {
 
     /// Restock the live stock now (the operator asked).
     pub fn restock_live(&self, now_ms: u64) -> Result<(), String> {
+        let budget = self.budget_tih();
         let mut g = self.inner.lock().unwrap();
         let Some((h, half_life)) = g.live_sizing() else {
             return Err("set a live horizon first".into());
@@ -566,7 +610,7 @@ impl CapacityBook {
         let Some(sold) = g.sold_tih else {
             return Err("still counting what the mint owes; try again in a few seconds".into());
         };
-        let excess = self.owed_beyond_rentals(&g, now_ms);
+        let excess = self.owed_beyond_rentals(&g, now_ms, budget);
         g.p.live_stock
             .tick_sized(None, half_life, h, excess, sold, now_ms, true);
         g.saved_ms = now_ms;
@@ -607,6 +651,7 @@ impl CapacityBook {
     pub fn snapshot(&self, now_ms: u64) -> CapacitySnapshot {
         // Read the proxy before taking our own lock.
         let measured = self.live.lock().unwrap().as_ref().map(|LiveSource(f)| f());
+        let budget_tih = self.budget_tih();
         let g = self.inner.lock().unwrap();
         // Auto means on: no rented hashrate, nothing to sell.
         let limit = g.p.limit.unwrap_or(true);
@@ -644,7 +689,8 @@ impl CapacityBook {
                     .unwrap_or(EPOCH_DEFAULT_HORIZON_HOURS),
             );
         }
-        let rentals_tih: f64 = rentals.iter().map(|r| r.tih_left).sum();
+        // What the budget would rent sells like a rental's time left.
+        let rentals_tih: f64 = rentals.iter().map(|r| r.tih_left).sum::<f64>() + budget_tih;
         let headroom_tih = if live.on {
             let (h, half_life) = sizing.unwrap_or((0.0, 0.0));
             live.stock = g.p.live_stock.view(h, sold);
@@ -669,6 +715,7 @@ impl CapacityBook {
             rented_ths,
             ends_ms,
             capacity_tih,
+            budget_tih,
             owed_tih: g.owed_tih,
             owed_updated_ms: g.owed_ms,
             headroom_tih,
@@ -945,6 +992,51 @@ mod tests {
         // After every rental ends nothing can be sold.
         assert_eq!(b.snapshot(4 * H).available_tih, Some(0));
         assert!(b.check(1, 4 * H).is_err());
+    }
+
+    #[test]
+    fn the_rental_budget_sells_like_time_left() {
+        let b = CapacityBook::new();
+        // Nothing rented, nothing of the budget counted: nothing to sell.
+        assert_eq!(b.snapshot(0).available_tih, Some(0));
+        let budget = Arc::new(Mutex::new(50.0 * T));
+        let src = budget.clone();
+        b.set_budget_source(Arc::new(move || *src.lock().unwrap()));
+        b.set_manual(vec![rental(10.0, H)]);
+        b.set_owed(20.0 * T, 0);
+        let s = b.snapshot(0);
+        assert!((s.budget_tih - 50.0 * T).abs() < 1e-6);
+        assert!((s.capacity_tih - 60.0 * T).abs() < 1e-6);
+        assert_eq!(s.available_tih, Some((40.0 * T).floor() as u64));
+        // As the rental runs out the budget part holds.
+        let s = b.snapshot(H);
+        assert_eq!(s.available_tih, Some((30.0 * T).floor() as u64));
+        // A budget source that reports nonsense counts nothing.
+        *budget.lock().unwrap() = f64::NAN;
+        assert_eq!(b.snapshot(0).budget_tih, 0.0);
+        *budget.lock().unwrap() = -5.0;
+        assert_eq!(b.snapshot(0).budget_tih, 0.0);
+    }
+
+    #[test]
+    fn the_rental_budget_covers_owed_before_the_live_stock() {
+        let b = CapacityBook::new();
+        b.set_live_source(Arc::new(|| 10.0));
+        b.set_live_horizon(Some(2.0)).unwrap();
+        b.set_owed(30.0 * T, 0);
+        b.set_sold(0.0);
+        b.set_budget_source(Arc::new(|| 100.0 * T));
+        b.refresh_live(0);
+        let s = b.snapshot(0);
+        // The rigs' 20 THh stay for sale: the budget covers the 30 owed.
+        assert!((s.live.tih - 20.0 * T).abs() < 1.0, "{}", s.live.tih);
+        assert!(
+            (s.headroom_tih - 90.0 * T).abs() < 1.0,
+            "{}",
+            s.headroom_tih
+        );
+        b.restock_live(0).unwrap();
+        assert!((b.snapshot(0).live.tih - 20.0 * T).abs() < 1.0);
     }
 
     #[test]
