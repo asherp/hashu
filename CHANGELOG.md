@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #PRNUM Rigs state their efficiency: `eff=17.5` (J/TH) in the password
+  - Stripped before the pool; a figure typed on the card wins
+  - Card shows the rig's figure greyed when none is typed
+
 ## 2027.101.7
 
 - #368 Checkout: Continue opens the mine's wallet (app_url) to buy there

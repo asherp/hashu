@@ -8,6 +8,11 @@
 //! efficiency: nothing is assumed for it, and any figure it would feed
 //! into is null rather than estimated.
 //!
+//! A rig may also state its own efficiency with an `eff=J/TH` option in
+//! its password (see [`crate::home::rig_efficiency`]), recorded by
+//! [`RigEfficiency::report`]. The operator's figure for a worker wins over
+//! what its rig states; with neither, the rig has none.
+//!
 //! Two figures come out of it:
 //!
 //! - **Current efficiency** ([`RigEfficiency::current`]): the mine's
@@ -104,6 +109,9 @@ struct Record {
 #[derive(Debug, Default)]
 pub struct RigEfficiency {
     stated: Mutex<BTreeMap<String, f64>>,
+    /// What rigs state for themselves (`eff=`), by worker. Not saved: a
+    /// rig states it again each time it authorizes.
+    reported: Mutex<BTreeMap<String, f64>>,
     delivered: Mutex<HashMap<RedemptionId, Delivered>>,
     journal: OnceLock<Journal>,
 }
@@ -170,14 +178,42 @@ impl RigEfficiency {
         Ok(())
     }
 
-    /// The J/TH stated for `worker`, if any.
+    /// The J/TH used for `worker`: the operator's figure, else what the
+    /// rig states, else none.
     pub fn get(&self, worker: &str) -> Option<f64> {
-        lock(&self.stated).get(worker).copied()
+        let stated = lock(&self.stated).get(worker).copied();
+        stated.or_else(|| lock(&self.reported).get(worker).copied())
     }
 
-    /// Every stated efficiency, by worker name.
+    /// Every efficiency the operator stated, by worker name.
     pub fn stated(&self) -> BTreeMap<String, f64> {
         lock(&self.stated).clone()
+    }
+
+    /// Every efficiency rigs state for themselves (`eff=`), by worker.
+    pub fn reported(&self) -> BTreeMap<String, f64> {
+        lock(&self.reported).clone()
+    }
+
+    /// Record what `worker`'s rig states for itself as it authorizes:
+    /// `Some(J/TH)` from its `eff=` option, `None` if it gave none (the
+    /// latest authorize under a worker name wins). Out-of-range values and
+    /// bad names are ignored, as are new workers past [`MAX_RIGS`].
+    pub fn report(&self, worker: &str, j_per_th: Option<f64>) {
+        let mut reported = lock(&self.reported);
+        match j_per_th {
+            None => {
+                reported.remove(worker);
+            }
+            Some(j) => {
+                if validate(worker, j).is_err()
+                    || (!reported.contains_key(worker) && reported.len() >= MAX_RIGS)
+                {
+                    return;
+                }
+                reported.insert(worker.to_string(), j);
+            }
+        }
     }
 
     /// State `worker`'s efficiency, or with `None` stop stating one.
@@ -255,7 +291,6 @@ impl RigEfficiency {
     /// their hashrate-weighted J/TH, null unless every one has a stated
     /// efficiency.
     pub fn current(&self, rigs: &[(String, f64)]) -> Current {
-        let stated = lock(&self.stated);
         let mut c = Current::default();
         let mut watts = 0.0;
         for (w, hs) in rigs {
@@ -264,7 +299,7 @@ impl RigEfficiency {
             }
             c.rigs += 1;
             c.hashrate_hs += hs;
-            if let Some(j) = stated.get(w) {
+            if let Some(j) = self.get(w) {
                 c.rigs_stated += 1;
                 watts += hs / HASHES_PER_TH * j;
             }
@@ -429,5 +464,43 @@ mod tests {
         let e = RigEfficiency::new();
         // A directory where the file should be.
         assert!(e.persist_to(dir.path()).is_err());
+    }
+
+    #[test]
+    fn rig_stated_efficiency_fills_in_and_the_operator_wins() {
+        let e = RigEfficiency::new();
+        e.report("hashu.bitaxe", Some(17.5));
+        assert_eq!(e.get("hashu.bitaxe"), Some(17.5));
+        assert!(e.stated().is_empty(), "not the operator's statement");
+        assert_eq!(e.reported().get("hashu.bitaxe"), Some(&17.5));
+        let c = e.current(&[("hashu.bitaxe".into(), 1e12)]);
+        assert_eq!(c.j_per_th, Some(17.5));
+
+        e.set("hashu.bitaxe", Some(20.0)).unwrap();
+        assert_eq!(e.get("hashu.bitaxe"), Some(20.0));
+        e.record(rid(7), "hashu.bitaxe", 1e12);
+        assert_eq!(e.delivered(&rid(7)).unwrap().joules, 20.0);
+        e.set("hashu.bitaxe", None).unwrap();
+        assert_eq!(e.get("hashu.bitaxe"), Some(17.5));
+
+        // Bad values are ignored; an authorize without eff= clears it.
+        e.report("hashu.bitaxe", Some(0.0));
+        e.report(" bad", Some(17.0));
+        assert_eq!(e.get("hashu.bitaxe"), Some(17.5));
+        assert_eq!(e.get(" bad"), None);
+        e.report("hashu.bitaxe", None);
+        assert_eq!(e.get("hashu.bitaxe"), None);
+    }
+
+    #[test]
+    fn rig_stated_efficiencies_are_capped() {
+        let e = RigEfficiency::new();
+        for i in 0..MAX_RIGS {
+            e.report(&format!("w{i}"), Some(20.0));
+        }
+        e.report("one-more", Some(20.0));
+        assert_eq!(e.get("one-more"), None);
+        e.report("w0", Some(30.0));
+        assert_eq!(e.get("w0"), Some(30.0));
     }
 }

@@ -872,7 +872,7 @@ td.num, th.num { text-align: right; }
         <button class="act" id="btn-eff-add" type="button">Add</button>
         <button class="act primary" id="btn-eff" type="button">Save</button>
       </div>
-      <p class="note" id="eff-note">The mine measures hashrate, not power. State each rig's efficiency and the mine publishes its own (at <span class="mono">/v1/hashu/efficiency</span>, weighted by hashrate) so wallets can show hashes as energy and hashrate as watts. A blank rig has no efficiency: nothing is assumed, and the mine reports none until every rig filling its orders has one. Delivered work keeps the efficiency of the rigs that mined it, as stated when each share came in.</p>
+      <p class="note" id="eff-note">The mine measures hashrate, not power. State each rig's efficiency and the mine publishes its own (at <span class="mono">/v1/hashu/efficiency</span>, weighted by hashrate) so wallets can show hashes as energy and hashrate as watts. A rig can state its own with <span class="mono">eff=17.5</span> in its password; a number typed here wins. A blank rig stating none has no efficiency: nothing is assumed, and the mine reports none until every rig filling its orders has one. Delivered work keeps the efficiency of the rigs that mined it, as stated when each share came in.</p>
     </section>
 
     <section class="card" aria-labelledby="h-terms" id="terms-card">
@@ -2539,7 +2539,7 @@ function renderEff () {
   if (effState.dirty || $('eff-rigs').contains(document.activeElement)) return
   $('eff-rigs').innerHTML = (d.rigs || []).map((r) =>
     `<tr><td class="mono" style="word-break:break-all">${esc(r.worker)}</td><td style="white-space:nowrap">${r.hashrate_hs == null ? '—' : fmtRate(r.hashrate_hs)}</td>` +
-    `<td><input type="number" step="0.1" min="${d.j_per_th_min}" max="${d.j_per_th_max}" data-eff-worker="${esc(r.worker)}" value="${r.j_per_th ?? ''}" placeholder="none" aria-label="J/TH for ${esc(r.worker)}"></td></tr>`
+    `<td><input type="number" step="0.1" min="${d.j_per_th_min}" max="${d.j_per_th_max}" data-eff-worker="${esc(r.worker)}" value="${r.j_per_th ?? ''}" placeholder="${r.rig_j_per_th != null ? `${r.rig_j_per_th} (rig)` : 'none'}" aria-label="J/TH for ${esc(r.worker)}"></td></tr>`
   ).join('') || '<tr><td colspan="3" class="note">No rigs seen yet. Add a worker by name below.</td></tr>'
 }
 async function pollEff () {

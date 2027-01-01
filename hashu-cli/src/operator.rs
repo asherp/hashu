@@ -101,6 +101,8 @@
 //!   `{ "set": { "<worker>": J/TH | null } }` states or clears them (see
 //!   [`hashu_proxy::efficiency`]); a rig with none has no efficiency and
 //!   the mine assumes nothing for it. Saved with the settings below.
+//!   Each row's `rig_j_per_th` is what the rig states for itself with
+//!   `eff=` in its password (not saved); `j_per_th` wins over it.
 //!
 //! - `GET /api/miner-deliveries`: hashes each miner (supplier key)
 //!   delivered to redemptions, in total and per redemption (see
@@ -1863,10 +1865,12 @@ async fn rig_efficiency(State(s): State<Arc<OperatorState>>) -> Response {
 fn rig_efficiency_json(s: &OperatorState) -> Value {
     let eff = &s.controls.rig_efficiency;
     let stated = eff.stated();
+    let reported = eff.reported();
     let router = s.checkout.router.get();
     let rates = rates_by_worker(router.map(|r| r.operator_rig_rates()).unwrap_or_default());
     // Every rig worth a row: stated, measured now, or seen lately.
     let mut names: std::collections::BTreeSet<String> = stated.keys().cloned().collect();
+    names.extend(reported.keys().cloned());
     names.extend(rates.keys().cloned());
     if let Some(r) = router {
         names.extend(r.rig_work().into_iter().map(|(n, _)| n));
@@ -1877,6 +1881,8 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
             let rate = rates.get(&w);
             json!({
                 "j_per_th": stated.get(&w),
+                // What the rig states for itself (`eff=`); `j_per_th` wins.
+                "rig_j_per_th": reported.get(&w),
                 "hashrate_hs": rate.map(|r| r.0),
                 // Connections measured under this worker now (rentals
                 // sharing one pool profile authorize with the same name).

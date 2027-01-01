@@ -29,8 +29,12 @@
 //! NiceHash arrives as one large connection that refuses work below a
 //! minimum difficulty.
 //!
+//! `eff=J/TH` states the rig's efficiency, such as `eff=17.5` (see
+//! [`rig_efficiency`] and [`crate::efficiency`]): the mine uses it unless
+//! the operator typed a figure for that worker.
+//!
 //! Other password options (`d=512`, `x`) are kept and passed on; the
-//! `pool=`, `pw=` and `mindiff=` options are removed before any pool sees
+//! `pool=`, `pw=`, `mindiff=` and `eff=` options are removed before any pool sees
 //! the password. A `mindiff=N` becomes `d=N` for the pool, unless the
 //! password already gives a `d=`, so pools that read it start there.
 //!
@@ -188,7 +192,7 @@ pub struct HomePool {
 }
 
 /// Who a miner is, from its `mining.authorize`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MinerIdentity {
     /// Supplier key: the user up to the first `.` (a Bitcoin address,
     /// or an account name). Work delivered to redemptions is tallied
@@ -214,6 +218,10 @@ pub struct MinerIdentity {
     /// The `pw=` option: the supplier secret this rig proves its name with
     /// (see [`crate::suppliers`]). Never passed to a pool.
     pub secret: Option<String>,
+    /// The `eff=` option: the J/TH the rig states for itself, if it is a
+    /// number in [`crate::efficiency::J_PER_TH_RANGE`]. Never passed to a
+    /// pool.
+    pub efficiency: Option<f64>,
 }
 
 /// Why the proxy refuses a miner with nowhere to idle (no home pool and
@@ -243,7 +251,7 @@ impl MinerIdentity {
                 pool = pool.or(Some(p));
             } else if let Some(pw) = opt.strip_prefix("pw=") {
                 secret = secret.or_else(|| Some(pw.to_string()));
-            } else if !opt.starts_with(MIN_DIFF_OPTION) {
+            } else if !opt.starts_with(MIN_DIFF_OPTION) && !opt.starts_with(EFFICIENCY_OPTION) {
                 rest.push(opt);
             }
         }
@@ -277,6 +285,7 @@ impl MinerIdentity {
             previous_secret,
             supplier,
             secret,
+            efficiency: rig_efficiency(password),
             operator: by_secret,
             named_like_operator,
             home: upstream.map(|upstream| HomePool {
@@ -299,6 +308,22 @@ impl MinerIdentity {
 
 /// Password option that sets the miner's minimum difficulty.
 const MIN_DIFF_OPTION: &str = "mindiff=";
+
+/// Password option that states the rig's efficiency, J/TH.
+const EFFICIENCY_OPTION: &str = "eff=";
+
+/// The `eff=J/TH` option of a miner's password, such as `eff=17.5`: the
+/// efficiency the rig states for itself. `None` if absent, not a number,
+/// or outside [`crate::efficiency::J_PER_TH_RANGE`] (a typo, not a
+/// machine), so nothing is assumed.
+pub fn rig_efficiency(password: &str) -> Option<f64> {
+    password
+        .split(',')
+        .map(str::trim)
+        .find_map(|o| o.strip_prefix(EFFICIENCY_OPTION))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|j| j.is_finite() && crate::efficiency::J_PER_TH_RANGE.contains(j))
+}
 
 /// The `mindiff=N` option of a miner's password: the lowest difficulty
 /// the proxy hands that miner, whatever its pool asks for. `None` if
@@ -344,7 +369,7 @@ fn pool_password(rest: Vec<&str>, min: Option<f64>) -> String {
 }
 
 /// The password a pool should see: `password` without the proxy's own
-/// `pool=`, `pw=` and `mindiff=` options (`x` if nothing is left; a
+/// `pool=`, `pw=`, `mindiff=` and `eff=` options (`x` if nothing is left; a
 /// `mindiff=N` becomes `d=N`), or `None` if it has none of them and
 /// passes through unchanged.
 pub fn strip_proxy_options(password: &str) -> Option<String> {
@@ -353,8 +378,12 @@ pub fn strip_proxy_options(password: &str) -> Option<String> {
         .map(str::trim)
         .filter(|o| !o.is_empty())
         .collect();
-    let ours =
-        |o: &&str| o.starts_with("pool=") || o.starts_with("pw=") || o.starts_with(MIN_DIFF_OPTION);
+    let ours = |o: &&str| {
+        o.starts_with("pool=")
+            || o.starts_with("pw=")
+            || o.starts_with(MIN_DIFF_OPTION)
+            || o.starts_with(EFFICIENCY_OPTION)
+    };
     if !opts.iter().any(ours) {
         return None;
     }
@@ -675,6 +704,30 @@ mod tests {
         assert!(id.home.is_some());
         assert!(
             MinerIdentity::from_params(&serde_json::json!([]), &HomeConfig::default()).is_none()
+        );
+    }
+
+    #[test]
+    fn eff_option_states_the_rigs_efficiency_and_is_stripped() {
+        let id = MinerIdentity::from_authorize(
+            "alice.rig1",
+            "pw=s,eff=17.5,d=512,pool=public-pool.io:21496",
+            &HomeConfig::default(),
+        );
+        assert_eq!(id.efficiency, Some(17.5));
+        assert_eq!(id.home.unwrap().worker_password, "d=512");
+        assert_eq!(strip_proxy_options("eff=21"), Some("x".into()));
+        assert_eq!(strip_proxy_options("x, eff=21 ,d=8"), Some("x,d=8".into()));
+        assert_eq!(rig_efficiency("x,eff= 0.1"), Some(0.1));
+        assert_eq!(rig_efficiency("eff=1000"), Some(1000.0));
+        for bad in [
+            "x", "eff=", "eff=0", "eff=-3", "eff=1001", "eff=nan", "eff=inf", "eff=17J",
+        ] {
+            assert_eq!(rig_efficiency(bad), None, "{bad}");
+        }
+        assert_eq!(
+            MinerIdentity::from_authorize("bob.rig", "eff=abc", &HomeConfig::default()).efficiency,
+            None
         );
     }
 }
