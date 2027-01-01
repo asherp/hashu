@@ -144,6 +144,7 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
     <p class="note" id="redeem-by" hidden></p>
     <button class="act primary" id="btn-buy">Get invoice</button>
     <button class="linkish" id="btn-direct" type="button" hidden>Use another wallet</button>
+    <button class="linkish" id="btn-show-redeem" type="button" hidden>Redeem a voucher</button>
     <p class="note" id="paused" hidden>Sales are paused by the mine operator.</p>
     <div id="cap-bar" hidden></div>
     <p class="note" id="avail" hidden></p>
@@ -383,7 +384,17 @@ async function api (path, opts) {
 }
 const post = (path, body) => api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 function alertMsg (m) { $('alert').textContent = m || ''; $('alert').style.display = m ? 'block' : 'none' }
+// With the wallet hand-over on, buyers redeem in the wallet: the redeem
+// card stays behind "Redeem a voucher" unless a link or flow opens it.
+function syncRedeem () {
+  if (ORDER) return
+  const hide = handOff() && !st.showRedeem
+  $('s-redeem').hidden = hide
+  $('btn-show-redeem').hidden = !hide
+}
 function step (name) {
+  if (name !== 'buy') st.showRedeem = true
+  syncRedeem()
   const order = ['buy', 'pay', 'token', 'redeem']
   const i = order.indexOf(name)
   for (const s of $('steps').children) {
@@ -448,6 +459,7 @@ function updateBuy () {
   $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused || closed ? 'Sales paused' : wallet ? 'Continue' : st.method === 'btc' ? 'Get address' : 'Get invoice'
   $('btn-direct').hidden = !wallet
   $('steps').hidden = wallet
+  syncRedeem()
   $('methods-row').hidden = !i.methods.length || wallet
   $('seller-buy').hidden = wallet || !(i.seller && i.seller.name)
   $('onchain-note').hidden = wallet || st.method !== 'btc' || !i.onchain
@@ -568,6 +580,7 @@ async function loadInfo () {
 $('methods').addEventListener('click', (ev) => { const b = ev.target.closest('button'); if (!b) return; st.method = b.dataset.m; loadInfo() })
 
 $('btn-direct').addEventListener('click', () => { st.direct = true; updateBuy(); renderPrice() })
+$('btn-show-redeem').addEventListener('click', () => { step('redeem'); $('s-redeem').scrollIntoView({ behavior: 'smooth' }); $('r-token').focus() })
 $('btn-buy').addEventListener('click', async () => {
   if (handOff()) { location.href = walletCheckoutUrl(Math.floor(amt.tih)); return }
   if (!agreed('seller-buy')) return
