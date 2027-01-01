@@ -10,6 +10,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+- #361 Public info no longer shows rented TH/s or when rentals end
+- #360 A new redemption rents right away, not at the 3-hour check
+  - Fresh MRR prices read within a minute of it opening
 
 ## 2027.101.5
 
