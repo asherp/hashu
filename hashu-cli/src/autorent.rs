@@ -655,6 +655,8 @@ impl AutoRent {
         }
         json!({
             "settings": s,
+            // The shortest finish_within_hours the planner accepts.
+            "min_finish_within_hours": autorent::min_finish_within_hours(),
             "pool": pool,
             "has_key": (self.account)().is_some(),
             "now_ms": now,
@@ -993,6 +995,7 @@ mod tests {
         let s = a.status(1);
         assert_eq!(s["settings"]["auto"], false);
         assert_eq!(s["settings"]["max_sats_per_day"], 15_000);
+        assert_eq!(s["min_finish_within_hours"], 0.3);
         assert_eq!(s["pool"]["url"], "stratum+tcp://m:1");
         assert_eq!(s["pool"]["saved"], false);
         assert_eq!(s["has_key"], false);
@@ -1204,10 +1207,16 @@ mod tests {
         assert!(!s.to_string().contains("\"pw\""), "password never shown");
         // No pass keeps the saved one.
         a.set(&json!({ "pool": { "user": "op" } })).unwrap();
-        a.set(&json!({ "auto": true, "lanes": 2 })).unwrap();
+        assert!(a
+            .set(&json!({ "finish_within_hours": 0.1 }))
+            .unwrap_err()
+            .contains("at least 18 minutes"));
+        a.set(&json!({ "auto": true, "lanes": 2, "finish_within_hours": 3 }))
+            .unwrap();
         let b = AutoRent::load(Some(p.clone()), MrrClient::new(), none(), None).unwrap();
         assert!(b.settings().auto);
         assert_eq!(b.settings().lanes, 2);
+        assert_eq!(b.settings().finish_within_hours, 3.0);
         let s = b.status(1);
         assert_eq!(
             (s["pool"]["user"].as_str(), s["pool"]["pass_set"].as_bool()),

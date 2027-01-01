@@ -10,6 +10,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+- #370 Operator sets the redemption finish target on the renting card
+  - 18 minutes at least: rentals get 15 to connect
 
 ## 2027.101.7
 
