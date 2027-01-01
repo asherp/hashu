@@ -10,6 +10,12 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #364 Tests: locked trades between wallets (claim with preimage, refund after lock time)
   - Across an epoch switch and inside a future epoch
 
+## 2027.101.6
+
+- #361 Public info no longer shows rented TH/s or when rentals end
+- #360 A new redemption rents right away, not at the 3-hour check
+  - Fresh MRR prices read within a minute of it opening
+
 ## 2027.101.5
 
 - #358 Rentals: a password the mine won't count is refused; running rentals show if connected

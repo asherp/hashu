@@ -10,7 +10,8 @@
 //!   ([`lane_sizes`]: 96 TH/s on 3 rigs is about 14 + 27 + 55). When a
 //!   lane's rental is about to end, its next one starts. With nothing to
 //!   redeem the base mines into the default pool.
-//! - **Backlog check.** Every `check_every_hours` it compares the hashrate
+//! - **Backlog check.** Every `check_every_hours`, and as soon as a
+//!   redemption opens after the last one ([`State::new_order`]), it compares the hashrate
 //!   needed to finish the waiting redeemed work within `finish_within_hours`
 //!   with what is there, and rents the gap for that long, in doubling sizes
 //!   over at most `max_extra_rigs` rigs, within what the budget has left.
@@ -345,6 +346,17 @@ impl State {
         self.last_check
             .as_ref()
             .map(|c| c.at_ms + (s.check_every_hours * HOUR_MS as f64) as u64)
+    }
+
+    /// Whether a redemption the mine can route opened after the last
+    /// backlog check, so the check should run now rather than on schedule.
+    pub fn new_order(&self, inp: &Inputs) -> bool {
+        let Some(c) = &self.last_check else {
+            return false;
+        };
+        inp.orders
+            .iter()
+            .any(|o| o.routable && o.remaining > 0.0 && o.opened_ms.is_some_and(|t| t > c.at_ms))
     }
 
     /// The proposal named `worker`, if it may still be rented at `now`:
@@ -1029,7 +1041,7 @@ pub fn step(
 ) -> Vec<Entry> {
     st.rentals.retain(|r| r.end_ms + DAY_MS > now);
     let origin = *st.origin_ms.get_or_insert(now);
-    let due = st.next_check_ms(s).is_none_or(|t| now >= t);
+    let due = st.next_check_ms(s).is_none_or(|t| now >= t) || st.new_order(inp);
     // Extras from the last check stay until the next one.
     let kept: Vec<Entry> = if due {
         Vec::new()
@@ -2147,6 +2159,56 @@ mod tests {
             &mut namer(),
         );
         assert!(rents(&e).len() > 1);
+    }
+
+    #[test]
+    fn a_new_redemption_checks_at_once_not_on_schedule() {
+        let s = on();
+        let m = market();
+        let mut st = State::default();
+        // First check at 0 with nothing waiting; next one due at 3 h.
+        step(
+            &s,
+            &mut st,
+            0,
+            &replay_inputs(vec![], vec![own(7.0)]),
+            &m,
+            &mut namer(),
+        );
+        assert_eq!(st.last_check.as_ref().unwrap().at_ms, 0);
+        let work = 150.0 * TH * 6.0 * 3600.0;
+        let mut o = open(work);
+        o.opened_ms = Some(20 * 60_000);
+        let inp = replay_inputs(vec![o.clone()], vec![own(7.0)]);
+        // Unroutable, finished or undated orders don't count.
+        for x in [
+            OpenOrder {
+                routable: false,
+                ..o.clone()
+            },
+            OpenOrder {
+                remaining: 0.0,
+                ..o.clone()
+            },
+            OpenOrder {
+                opened_ms: None,
+                ..o.clone()
+            },
+        ] {
+            assert!(!st.new_order(&replay_inputs(vec![x], vec![])));
+        }
+        assert!(st.new_order(&inp));
+        let now = 21 * 60_000;
+        let e = step(&s, &mut st, now, &inp, &m, &mut namer());
+        assert!(!rents(&e).is_empty(), "{e:?}");
+        assert_eq!(st.last_check.as_ref().unwrap().at_ms, now);
+        // Seen now: the next pass keeps the proposals, no new check.
+        assert!(!st.new_order(&inp));
+        let again = step(&s, &mut st, now + 5 * 60_000, &inp, &m, &mut namer());
+        assert_eq!(st.last_check.as_ref().unwrap().at_ms, now);
+        assert_eq!(rents(&again), rents(&e));
+        // No check yet: the first pass checks anyway.
+        assert!(!State::default().new_order(&inp));
     }
 
     #[test]
