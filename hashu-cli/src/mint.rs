@@ -1757,6 +1757,31 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .map(|base| supplier_domain(&args).unwrap_or(base)),
             }),
     );
+    // Rented rigs mine mainnet: leftover rental time is valued at
+    // mainnet's hashprice, from the market source when that is it, else
+    // from a slow Esplora poll of its own.
+    let grid_hashprice: crate::autorent::HashpriceFn = {
+        let mainnet = args.price == PriceSource::Esplora
+            && parse_network(&args.network).ok() == Some(bitcoin::Network::Bitcoin);
+        let oracle: Arc<dyn HashpriceOracle + Send + Sync> = match controls.market_oracle() {
+            Some(o) if mainnet => o,
+            _ => {
+                let every = Duration::from_secs(30 * 60);
+                let o = esplora::EsploraOracle::new(8, every * 3);
+                o.spawn_poller(
+                    esplora::EsploraClient::new(),
+                    esplora::DEFAULT_WINDOW_BLOCKS,
+                    every,
+                );
+                Arc::new(o)
+            }
+        };
+        Arc::new(move || {
+            oracle
+                .sample_at(SystemTime::now())
+                .map(msat_per_pih_from_sats_per_ths)
+        })
+    };
     // Automatic MRR renting: proposes rentals once an MRR key is connected;
     // each waits for the operator's OK unless Auto purchase is on.
     let autorent = Arc::new(
@@ -1801,7 +1826,8 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 let router = router.clone();
                 Arc::new(move || router.connected_rigs())
             },
-        ),
+        )
+        .with_hashprice(grid_hashprice),
     );
     // Rentals send their own password; the router counts them as the
     // operator's rigs.
