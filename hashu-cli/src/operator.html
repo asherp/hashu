@@ -595,9 +595,10 @@ td.num, th.num { text-align: right; }
         <label>Budget <input type="number" id="ar-day" step="1000" min="0"> sats a day</label>
         <label>Base rigs <input type="number" id="ar-lanes" step="1" min="0" max="10"></label>
         <label>At most <input type="number" id="ar-rental" step="100" min="0"> sats a rental</label>
+        <label>Finish within <input type="number" id="ar-finish" step="any" min="0.3" max="24"> h</label>
         <button class="act" id="btn-ar-save" type="button">Save</button>
       </div>
-      <p class="note">Base rigs (if any) take half the budget, each twice the size of the one before. The rest rents the cheapest rigs that finish waiting redemptions in time.</p>
+      <p class="note">Base rigs (if any) take half the budget, each twice the size of the one before. The rest rents the cheapest rigs that finish each redemption within that time (<span id="ar-finish-min">18 min</span> at least: rentals get 15 min to connect).</p>
       <div class="row">
         <label>Pool <input type="text" id="ar-url" placeholder="stratum+tcp://host:port" spellcheck="false"></label>
         <label>Worker <input type="text" id="ar-user" placeholder="prefix" spellcheck="false" size="8"></label>
@@ -2684,6 +2685,11 @@ function renderAutorent () {
   if (!arState.dirty) {
     $('ar-lanes').value = s.lanes
     $('ar-rental').value = s.max_sats_per_rental; $('ar-day').value = s.max_sats_per_day
+    $('ar-finish').value = s.finish_within_hours
+    if (d.min_finish_within_hours) {
+      $('ar-finish').min = d.min_finish_within_hours
+      $('ar-finish-min').textContent = `${Math.round(d.min_finish_within_hours * 60)} min`
+    }
     $('ar-url').value = d.pool.url || ''; $('ar-user').value = d.pool.user || ''
     $('ar-pass').placeholder = d.pool.pass_auto ? 'set by the mine' : d.pool.pass_set ? 'saved' : ''
   }
@@ -2745,10 +2751,11 @@ async function setAutorent (body, btn) {
   if (btn) btn.disabled = true
   try { arState.data = await postJson('api/autorent', body); arState.dirty = false; renderAutorent(); alertMsg('') } catch (e) { alertMsg(e.message); renderAutorent() } finally { if (btn) btn.disabled = false }
 }
-for (const id of ['ar-lanes', 'ar-rental', 'ar-day', 'ar-url', 'ar-user', 'ar-pass']) $(id).addEventListener('input', () => { arState.dirty = true })
+for (const id of ['ar-lanes', 'ar-rental', 'ar-day', 'ar-finish', 'ar-url', 'ar-user', 'ar-pass']) $(id).addEventListener('input', () => { arState.dirty = true })
 $('btn-ar-save').addEventListener('click', () => setAutorent({
   lanes: Number($('ar-lanes').value),
   max_sats_per_rental: Number($('ar-rental').value), max_sats_per_day: Number($('ar-day').value),
+  finish_within_hours: Number($('ar-finish').value),
 }, $('btn-ar-save')))
 // Show: the rentals' password, for the signed-in operator.
 function arHidePass () { $('ar-pass').type = 'password'; $('ar-pass').value = ''; $('btn-ar-show').textContent = 'Show' }
