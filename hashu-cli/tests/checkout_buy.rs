@@ -408,6 +408,9 @@ async fn small_routes_answer() {
     assert!(info.is_object(), "{info}");
     // The mine's Stratum intake stays between it and its suppliers.
     assert!(info.get("stratum").is_none(), "{info}");
+    // Nor does it say how much hashrate is rented or when that ends.
+    assert!(info.get("rented_ths").is_none(), "{info}");
+    assert!(info.get("capacity_ends_ms").is_none(), "{info}");
 
     // A token that isn't one.
     let (code, _) = shop
