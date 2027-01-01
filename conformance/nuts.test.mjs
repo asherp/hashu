@@ -370,6 +370,86 @@ describe("NUT-14 HTLC", () => {
     const res = await swap(withPreimage, keyset);
     assert.ok(res.signatures.length > 0);
   });
+
+  // A locked trade: the seller locks to the buyer's key and an invoice's
+  // payment hash, with the seller's own key as the refund after a lock time.
+  const keypair = () => {
+    const priv = bytesToHex(randomBytes(32));
+    return { priv, pub: bytesToHex(getPubKeyFromPrivKey(Buffer.from(priv, "hex"))) };
+  };
+  /** Proofs of `minAmount` locked to `hash`, the buyer's key and a refund
+   * to the seller's key once `locktime` (unix seconds) has passed. */
+  async function lockTrade(hash, buyer, seller, locktime) {
+    const { proofs, keyset } = await mintProofs(minAmount, unit);
+    const tags = [
+      ["pubkeys", buyer.pub],
+      ["locktime", String(locktime)],
+      ["refund", seller.pub],
+    ];
+    const outputs = splitPow2(minAmount).map((a) => {
+      const secret = new TextEncoder().encode(createHTLCsecret(hash, tags));
+      const { B_, r } = blindMessage(secret);
+      return new OutputData({ amount: Amount.from(a), id: keyset.id, B_: B_.toHex(true) }, r, secret);
+    });
+    return { keyset, locked: (await swap(proofs.map(bare), keyset, outputs)).proofs };
+  }
+  /** A signature by `priv` on each proof's secret, with `preimage` if given. */
+  const witness = (proofs, priv, preimage) =>
+    proofs.map((p) => {
+      const signed = signP2PKProofs([{ ...bare(p), witness: undefined }], priv, undefined)[0];
+      const w = typeof signed.witness === "string" ? JSON.parse(signed.witness) : signed.witness;
+      const signatures = w?.signatures ?? [];
+      return { ...bare(p), witness: JSON.stringify(preimage ? { preimage, signatures } : { signatures }) };
+    });
+  const now = () => Math.floor(Date.now() / 1000);
+
+  test("a locked trade: the buyer claims with the preimage and their key", async (t) => {
+    if (skipUnless(t, 14)) return;
+    const { hash, preimage } = createHTLCHash();
+    const buyer = keypair();
+    const seller = keypair();
+    const { keyset, locked } = await lockTrade(hash, buyer, seller, now() + 3600);
+    // The preimage alone, the buyer's key alone, or a wrong preimage: refused.
+    const noSig = locked.map((p) => ({ ...bare(p), witness: JSON.stringify({ preimage, signatures: [] }) }));
+    assertErrorBody(await refusal(swap(noSig, keyset)));
+    assertErrorBody(await refusal(swap(witness(locked, buyer.priv), keyset)));
+    const wrong = createHTLCHash().preimage;
+    assertErrorBody(await refusal(swap(witness(locked, buyer.priv, wrong), keyset)));
+    // The seller can't take it back before the lock time.
+    assertErrorBody(await refusal(swap(witness(locked, seller.priv), keyset)));
+    const res = await swap(witness(locked, buyer.priv, preimage), keyset);
+    assert.equal(res.signatures.reduce((n, s) => n + Number(s.amount), 0), minAmount);
+  });
+
+  test("a locked trade: the seller takes it back after the lock time", async (t) => {
+    if (skipUnless(t, 14)) return;
+    const { hash } = createHTLCHash();
+    const buyer = keypair();
+    const seller = keypair();
+    const { keyset, locked } = await lockTrade(hash, buyer, seller, now() - 60);
+    // Someone else's key is still refused.
+    assertErrorBody(await refusal(swap(witness(locked, keypair().priv), keyset)));
+    const res = await swap(witness(locked, seller.priv), keyset);
+    assert.equal(res.signatures.reduce((n, s) => n + Number(s.amount), 0), minAmount);
+  });
+
+  test("a locked trade: after the lock time the buyer can still claim, and only one side wins", async (t) => {
+    if (skipUnless(t, 14)) return;
+    const { hash, preimage } = createHTLCHash();
+    const buyer = keypair();
+    const seller = keypair();
+    const { keyset, locked } = await lockTrade(hash, buyer, seller, now() - 60);
+    const results = await Promise.allSettled([
+      swap(witness(locked, buyer.priv, preimage), keyset),
+      swap(witness(locked, seller.priv), keyset),
+    ]);
+    const won = results.filter((r) => r.status === "fulfilled");
+    assert.equal(won.length, 1, `exactly one of claim and refund is signed: ${results.map((r) => r.status)}`);
+    const lost = results.find((r) => r.status === "rejected").reason;
+    assertErrorBody(lost);
+    const res = await post("/v1/checkstate", { Ys: locked.map(yOf) });
+    for (const s of res.states) assert.equal(s.state, "SPENT");
+  });
 });
 
 describe("NUT-17 WebSockets", () => {

@@ -34,6 +34,6 @@ Results go to stdout and to `conformance.xml` (JUnit). CI runs this as the `NUT 
 | 09 | Restore returns earlier signatures |
 | 10/11 | P2PK lock needs the key's signature |
 | 12 | DLEQ on mint and swap |
-| 14 | HTLC lock needs the preimage |
+| 14 | HTLC lock needs the preimage; locked trade: buyer claims with key + preimage, seller refunds only after the lock time, claim vs refund signs once |
 | 17 | Skipped unless subscriptions are declared |
 | 20 | Locked mint quote needs its signature |
