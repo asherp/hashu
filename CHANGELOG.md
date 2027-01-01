@@ -7,6 +7,7 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #355 Sales tab shows hashprice, last 24 h and all time
 - #353 For sale counts what the unspent rental budget would rent
   - Only with Auto purchase on; rigs cheaper than the sale price, 15 % margin
   - Holds steady as a rental runs out; rentals made from it count as time left
