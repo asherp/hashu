@@ -304,6 +304,26 @@ pub struct State {
     pub proposals: Vec<Entry>,
     /// Rentals made and refused, newest last.
     pub log: Vec<Entry>,
+    /// What the unspent budget would rent at the last pass, for sale.
+    pub for_sale: Option<ForSale>,
+}
+
+/// What the budget still unspent would rent now ([`State::for_sale`]):
+/// hashes the mine can sell against rentals it has not made yet.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ForSale {
+    pub at_ms: u64,
+    /// Sats the daily cap leaves for redemption rentals (after the base's
+    /// renewals and redemption rentals of the last 24 h).
+    pub sats_left: u64,
+    /// Held back for the base's renewals.
+    pub reserve_sats: u64,
+    pub rigs: u32,
+    pub ths: f64,
+    pub cost_sats: u64,
+    /// Hashes those rigs deliver within `finish_within_hours`, less
+    /// [`PLAN_MARGIN`].
+    pub tih: f64,
 }
 
 impl State {
@@ -385,6 +405,32 @@ impl State {
                 error,
             },
         });
+    }
+
+    /// Sats of redemption rentals started in the 24 h before `now`.
+    fn extra_spent_24h(&self, now: u64) -> u64 {
+        self.rentals
+            .iter()
+            .filter(|r| r.purpose == Purpose::Extra && r.start_ms + DAY_MS > now)
+            .map(|r| r.cost_sats)
+            .sum()
+    }
+
+    /// TiH to sell against the budget at `now`: 0 unless Auto purchase is
+    /// on (nothing rents by itself otherwise) and the last pass is at most
+    /// `max_age_ms` old. Rentals made since that pass take their share
+    /// off, so hashes just rented are not counted here and as a rental.
+    pub fn for_sale_tih(&self, s: &Settings, now: u64, max_age_ms: u64) -> f64 {
+        let Some(f) = self.for_sale.as_ref().filter(|_| s.auto) else {
+            return 0.0;
+        };
+        if now.saturating_sub(f.at_ms) > max_age_ms || f.sats_left == 0 {
+            return 0.0;
+        }
+        let left = s
+            .max_sats_per_day
+            .saturating_sub(f.reserve_sats + self.extra_spent_24h(now));
+        f.tih * (left as f64 / f.sats_left as f64).min(1.0)
     }
 
     fn push_log(&mut self, e: Entry) {
@@ -910,6 +956,62 @@ fn replay_plan(
     picked.into_iter().map(|i| pool[i].clone()).collect()
 }
 
+/// What the budget left for redemptions would rent now: rigs cheapest per
+/// delivered hash first, each under the price and per-rental caps and
+/// cheaper per hash than `sale` (msat per PiH), at most `max_extra_rigs`,
+/// within the daily cap. Counts what they deliver within
+/// `finish_within_hours`, less [`PLAN_MARGIN`].
+fn for_sale(cx: &Ctx<'_>, now: u64, sale: f64) -> ForSale {
+    let s = cx.s;
+    let sats_left = s.max_sats_per_day.saturating_sub(cx.spent + cx.reserve);
+    // Each listed rig not in use, under the price cap, for
+    // `finish_within_hours` (or its shortest length if that is longer).
+    let mut pool: Vec<(f64, ListedRig, f64, u64)> = cx
+        .listing
+        .iter()
+        .filter(|r| !cx.used.contains(&r.id) && r.ths > 0.0 && r.sats_per_th_day > 0.0)
+        .filter(|r| r.sats_per_th_day <= s.max_sats_per_th_day)
+        .filter_map(|r| {
+            let hours = if r.fits(s.finish_within_hours) {
+                s.finish_within_hours
+            } else {
+                r.min_hours.max(3.0)
+            };
+            if !r.fits(hours) || hours > 24.0 {
+                return None;
+            }
+            let cost = r.cost_sats(hours, s);
+            let delivered = r.ths * r.delivery(s) * hours.min(s.finish_within_hours);
+            let per_pih = cost as f64 * 1_000.0 / (delivered * 3_600e12 / PIH);
+            (cost <= s.max_sats_per_rental && per_pih <= sale)
+                .then(|| (per_pih, r.clone(), delivered, cost))
+        })
+        .collect();
+    pool.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+    let mut out = ForSale {
+        at_ms: now,
+        sats_left,
+        reserve_sats: cx.reserve,
+        ..ForSale::default()
+    };
+    let mut used: HashSet<u64> = HashSet::new();
+    let mut thh = 0.0;
+    for (_, r, delivered, cost) in pool {
+        if out.rigs >= s.max_extra_rigs {
+            break;
+        }
+        if out.cost_sats + cost > sats_left || !used.insert(r.id) {
+            continue;
+        }
+        out.rigs += 1;
+        out.ths += r.ths;
+        out.cost_sats += cost;
+        thh += delivered;
+    }
+    out.tih = thh * 3_600e12 / TIH * (1.0 - PLAN_MARGIN);
+    out
+}
+
 fn pool_cost(pool: &[(ListedRig, f64, u64)], picked: &[usize]) -> u64 {
     picked.iter().map(|i| pool[*i].2).sum()
 }
@@ -1029,6 +1131,15 @@ pub fn step(
         .map(|r| r.cost_sats)
         .sum::<u64>()
         + kept_rentals().map(|r| r.cost_sats).sum::<u64>();
+    // What the rest of the budget would rent, before this pass's extras:
+    // rented, they count as rentals instead.
+    st.for_sale = inp.sale_msat_per_pih.map(|sale| {
+        let spent = cx.spent;
+        cx.spent = st.extra_spent_24h(now);
+        let f = for_sale(&cx, now, sale);
+        cx.spent = spent;
+        f
+    });
 
     // Backlog check.
     if due {
@@ -1275,6 +1386,133 @@ mod tests {
         assert_eq!(rig(1, 60.0, 60.0).cost_sats(6.0, &s), 927);
         // Tiny rig: MRR charges at least 100 sats.
         assert_eq!(rig(1, 0.5, 50.0).cost_sats(3.0, &s), 103);
+    }
+
+    #[test]
+    fn the_unspent_budget_is_for_sale_with_auto_purchase_on() {
+        let s = Settings {
+            auto: true,
+            max_sats_per_day: 10_000,
+            ..on()
+        };
+        // 100 TH/s at 50 for 6 h = 1,250 sats + 3% = 1,288 sats for 600
+        // THh (≈ 1,918 PiH): about 671 msat/PiH. At 200 it is 2,685.
+        let m = vec![
+            rig(1, 100.0, 50.0),
+            rig(2, 100.0, 50.0),
+            rig(3, 100.0, 200.0),
+        ];
+        let mut st = State::default();
+        let t0 = 1_000 * HOUR_MS;
+        let inp = Inputs {
+            sale_msat_per_pih: Some(900.0),
+            ..Inputs::default()
+        };
+        step(&s, &mut st, t0, &inp, &m, &mut namer());
+        let f = st.for_sale.clone().unwrap();
+        // Only the two rigs under the sale price count.
+        assert_eq!((f.rigs, f.cost_sats, f.sats_left), (2, 2 * 1_288, 10_000));
+        let thh = 2.0 * 100.0 * 6.0;
+        let tih = thh * 3_600e12 / TIH * (1.0 - PLAN_MARGIN);
+        assert!((f.tih - tih).abs() < 1e-6, "{}", f.tih);
+        assert!((st.for_sale_tih(&s, t0, HOUR_MS) - tih).abs() < 1e-6);
+        // Auto purchase off: nothing rents by itself, so nothing counts.
+        let off = Settings {
+            auto: false,
+            ..s.clone()
+        };
+        assert_eq!(st.for_sale_tih(&off, t0, HOUR_MS), 0.0);
+        // Too old a pass counts nothing.
+        assert_eq!(st.for_sale_tih(&s, t0 + 2 * HOUR_MS, HOUR_MS), 0.0);
+        // A redemption rental made since takes its share off at once...
+        let mut r = Rental {
+            purpose: Purpose::Extra,
+            rig_id: 1,
+            ths: 100.0,
+            delivery: 1.0,
+            hours: 6.0,
+            start_ms: t0,
+            end_ms: t0 + 6 * HOUR_MS,
+            cost_sats: 0,
+            sats_per_th_day: 50.0,
+            msat_per_pih: 671.0,
+            above_sale_price: false,
+            worker: "mrr-w9".into(),
+            mrr_id: None,
+            pool_id: None,
+            profile_id: None,
+        };
+        r.cost_sats = 5_000;
+        st.rented(t0, r);
+        assert!((st.for_sale_tih(&s, t0, HOUR_MS) - tih / 2.0).abs() < 1e-6);
+        // ... and the next pass leaves its rig out and plans on what is left.
+        step(&s, &mut st, t0 + 60_000, &inp, &m, &mut namer());
+        let f = st.for_sale.clone().unwrap();
+        assert_eq!((f.sats_left, f.rigs), (5_000, 1));
+        // A day on, the budget is back.
+        step(&s, &mut st, t0 + DAY_MS, &inp, &m, &mut namer());
+        assert_eq!(st.for_sale.clone().unwrap().sats_left, 10_000);
+        // No sale price known: nothing is counted.
+        step(
+            &s,
+            &mut st,
+            t0 + DAY_MS,
+            &Inputs::default(),
+            &m,
+            &mut namer(),
+        );
+        assert_eq!(st.for_sale, None);
+        assert_eq!(st.for_sale_tih(&s, t0 + DAY_MS, HOUR_MS), 0.0);
+    }
+
+    #[test]
+    fn for_sale_stops_at_the_budget_and_rig_count_and_skips_the_base_share() {
+        let m: Vec<ListedRig> = (0..20).map(|i| rig(10 + i, 50.0, 50.0)).collect();
+        // 50 TH/s for 6 h = 644 sats each.
+        let sale = Inputs {
+            sale_msat_per_pih: Some(900.0),
+            ..Inputs::default()
+        };
+        let t0 = 1_000 * HOUR_MS;
+        let by_budget = Settings {
+            auto: true,
+            max_sats_per_day: 2_000,
+            ..on()
+        };
+        let mut st = State::default();
+        step(&by_budget, &mut st, t0, &sale, &m, &mut namer());
+        assert_eq!(st.for_sale.clone().unwrap().rigs, 3);
+        let by_count = Settings {
+            max_sats_per_day: 100_000,
+            max_extra_rigs: 4,
+            ..by_budget.clone()
+        };
+        let mut st = State::default();
+        step(&by_count, &mut st, t0, &sale, &m, &mut namer());
+        assert_eq!(st.for_sale.clone().unwrap().rigs, 4);
+        // With base rigs, their renewals are held back first.
+        let with_base = Settings {
+            lanes: 2,
+            max_sats_per_day: 20_000,
+            ..by_budget.clone()
+        };
+        let mut st = State::default();
+        step(&with_base, &mut st, t0, &sale, &m, &mut namer());
+        let f = st.for_sale.clone().unwrap();
+        assert!(f.reserve_sats > 0);
+        assert_eq!(f.sats_left, 20_000 - f.reserve_sats);
+        assert!(f.cost_sats <= f.sats_left);
+        // Nothing left after the reserve: nothing for sale.
+        let st = State {
+            for_sale: Some(ForSale {
+                sats_left: 0,
+                tih: 5.0,
+                at_ms: t0,
+                ..ForSale::default()
+            }),
+            ..State::default()
+        };
+        assert_eq!(st.for_sale_tih(&by_budget, t0, HOUR_MS), 0.0);
     }
 
     #[test]
