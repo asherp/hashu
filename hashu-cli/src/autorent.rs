@@ -218,6 +218,8 @@ struct Inner {
     /// The last pass's inputs and listing, to plan again when settings
     /// change.
     last: Option<(autorent::Inputs, Vec<ListedRig>)>,
+    /// The planned price by purchase size, from the last pass.
+    curve: Option<autorent::PriceCurve>,
 }
 
 pub struct AutoRent {
@@ -453,7 +455,32 @@ impl AutoRent {
         if let Err(e) = self.save(&g.saved) {
             tracing::warn!(error = %e, "could not save autorent.json");
         }
+        // The planned price replays a plan per size: outside the lock, so
+        // quotes don't wait on it.
+        let st = g.saved.state.clone();
+        drop(g);
+        let curve = autorent::price_curve(&s, &st, now, inp, listing);
+        self.inner.lock().unwrap().curve = curve;
         out
+    }
+
+    /// What the planner would pay per PiH, MRR's fee included, for the
+    /// rentals it would pick if a purchase of `tih` were redeemed now
+    /// ([`autorent::price_curve`]). `None` without an MRR key, when the
+    /// last pass failed or is two passes old, or when nothing would be
+    /// rented for it.
+    pub fn planned_msat_per_pih(&self, tih: f64, now: u64) -> Option<f64> {
+        let g = self.inner.lock().unwrap();
+        self.fresh_curve(&g, now)?.at(tih)
+    }
+
+    fn fresh_curve<'a>(&self, g: &'a Inner, now: u64) -> Option<&'a autorent::PriceCurve> {
+        if (self.account)().is_none() || g.error.is_some() {
+            return None;
+        }
+        g.curve
+            .as_ref()
+            .filter(|c| now.saturating_sub(c.at_ms) <= 2 * EVERY.as_millis() as u64)
     }
 
     /// Whether a redemption opened since the last backlog check
@@ -607,6 +634,8 @@ impl AutoRent {
             // sale now (0 with Auto purchase off).
             "for_sale": st.for_sale,
             "for_sale_tih": self.for_sale_in(&g, now),
+            // Planned price by purchase size (null when stale).
+            "price_curve": self.fresh_curve(&g, now),
             "base_ths": st.base_ths,
             "lane_ths": st.lane_ths,
             "last_check": st.last_check,
@@ -941,6 +970,102 @@ mod tests {
         assert_eq!(s["proposals"][0]["outcome"], "propose");
         assert_eq!(s["running"], json!([]));
         assert_eq!(s["spent_24h_sats"], 0);
+    }
+
+    #[test]
+    fn planned_price_needs_a_key_a_replay_and_a_fresh_pass() {
+        let inp = Inputs {
+            replay: Some(replay),
+            ..Inputs::default()
+        };
+        let m = [rig(1, 100.0, 50.0)];
+        let now = 1_000 * 3_600_000;
+        let tih = 1_024.0 * 1_024.0;
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            none(),
+            Some("stratum+tcp://m:1".into()),
+        )
+        .unwrap();
+        a.tick(now, &inp, &m);
+        assert_eq!(a.planned_msat_per_pih(tih, now), None);
+        assert!(a.status(now)["price_curve"].is_null());
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            at("http://127.0.0.1:9".into()),
+            Some("stratum+tcp://m:1".into()),
+        )
+        .unwrap();
+        // No replay, no planned price.
+        a.tick(now, &Inputs::default(), &m);
+        assert_eq!(a.planned_msat_per_pih(tih, now), None);
+        a.tick(now, &inp, &m);
+        // No rigs of its own: 1,024 PiH rents the 100 TH/s rig, at its
+        // price with MRR's 3% fee over the 99% it delivers.
+        let p = a.planned_msat_per_pih(tih, now).unwrap();
+        let want = autorent::msat_per_pih(50.0 * 1.03) / 0.99;
+        assert!((p / want - 1.0).abs() < 0.01, "{p} vs {want}");
+        let curve = &a.status(now)["price_curve"];
+        assert_eq!(curve["points"].as_array().unwrap().len(), 16);
+        // Stale or failed: none.
+        assert_eq!(
+            a.planned_msat_per_pih(tih, now + 3 * EVERY.as_millis() as u64),
+            None
+        );
+        a.failed("MRR listing: down".into());
+        assert_eq!(a.planned_msat_per_pih(tih, now), None);
+    }
+
+    /// The planned price on MRR's 2026-12-31 listing, with the own 7 TH/s
+    /// and an empty queue, then a 2,000 PiH order waiting: prints the
+    /// curve and how long it takes. `cargo test -p hashu --lib
+    /// planned_price_on_a_real_listing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn planned_price_on_a_real_listing() {
+        let raw = include_str!("../../hashu-proxy/tests/fixtures/mrr-sha256ab-2026-12-31.json");
+        let m: Vec<ListedRig> = serde_json::from_str(raw).unwrap();
+        let s = Settings::default();
+        let own = |ths: f64| autorent::LiveRig {
+            rate: ths * 1e12,
+            on: None,
+            user: Some("asherp.bitaxe".into()),
+        };
+        let pih = (1u64 << 50) as f64;
+        for waiting in [0.0, 2_000.0] {
+            let orders = if waiting > 0.0 {
+                vec![autorent::OpenOrder {
+                    size: waiting * pih,
+                    remaining: waiting * pih,
+                    routable: true,
+                    opened_ms: Some(0),
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            };
+            let inp = Inputs {
+                orders,
+                rigs: vec![own(5.5), own(1.5)],
+                replay: Some(replay),
+                ..Inputs::default()
+            };
+            let t = std::time::Instant::now();
+            let c = autorent::price_curve(&s, &State::default(), 0, &inp, &m).unwrap();
+            println!("waiting {waiting} PiH: {:?}", t.elapsed());
+            for p in c.points {
+                println!(
+                    "{:>8} PiH  {:>8}  {} rigs {:.0} TH/s {} sats",
+                    p.tih / 1_024.0,
+                    p.msat_per_pih.map_or("-".into(), |m| format!("{m:.0}")),
+                    p.rigs,
+                    p.ths,
+                    p.cost_sats
+                );
+            }
+        }
     }
 
     #[test]

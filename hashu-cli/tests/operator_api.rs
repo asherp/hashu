@@ -499,6 +499,18 @@ async fn controls_change_price_and_pause_and_are_saved() {
     assert_eq!(code, StatusCode::OK, "{v}");
     assert_eq!(v["price_source"], "rental");
     assert!(v["rental_msat_per_pih"].is_null());
+    // Planned + markup: no planner here, so no planned price yet.
+    let (code, v) = api
+        .post("/api/controls", json!({ "price_source": "planned" }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["price_source"], "planned");
+    assert!(v["planned_msat_per_pih"].is_null());
+    let (code, v) = api
+        .post("/api/controls", json!({ "price_source": "cheap" }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("planned"));
     let (code, _) = api
         .post("/api/controls", json!({ "price_source": "fixed" }))
         .await;

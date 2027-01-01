@@ -15,7 +15,7 @@
 //! - `GET /api/track?id=<redemption id>`: one redemption's delivered work
 //!   over time (the current redemption without `id`).
 //! - `POST /api/controls`: `{ "issuance_paused": bool, "markup_bps": int,
-//!   "heat_j_per_th": number, "price_source": "market" | "fixed",
+//!   "heat_j_per_th": number, "price_source": "market" | "rental" | "planned" | "fixed",
 //!   "fixed_msat_per_pih": number }`, every field optional. Pausing makes
 //!   every rail refuse new mint quotes; redemptions and the proxy keep
 //!   running. `price_source: "fixed"` sells at `fixed_msat_per_pih` as is
@@ -23,7 +23,10 @@
 //!   fixed price covering while the source is stale; `"rental"` follows
 //!   what the running MRR rentals cost (price paid plus MRR's fee, averaged
 //!   by TH/s) plus the markup, falling back to the market, then the fixed
-//!   price, while no rental cost is known. Quotes already issued
+//!   price, while no rental cost is known; `"planned"` prices each purchase
+//!   at what the rental planner would pay (fee included) for the rigs it
+//!   would rent if that purchase were redeemed at once, plus the markup,
+//!   as `"rental"` where it would rent nothing. Quotes already issued
 //!   keep their price.
 //!   `heat_j_per_th` is the J/TH assumed for rigs not named after a model.
 //!   `epoch_end_pause_hours` (with epochs on; default 24, 0 to 336): the
@@ -241,6 +244,11 @@ pub enum PriceMode {
     /// averaged by TH/s) plus the markup. With no rental cost known it
     /// falls back to the market, then the fixed price.
     Rental,
+    /// What the rental planner would pay, MRR's fee included, for the rigs
+    /// it would rent if the purchase were redeemed at once, plus the
+    /// markup: priced by purchase size. When it would rent nothing (the
+    /// rigs there finish it in time) or has no fresh plan, as [`Self::Rental`].
+    Planned,
 }
 
 impl PriceMode {
@@ -249,6 +257,7 @@ impl PriceMode {
             PriceMode::Market => "market",
             PriceMode::Fixed => "fixed",
             PriceMode::Rental => "rental",
+            PriceMode::Planned => "planned",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -256,6 +265,7 @@ impl PriceMode {
             "market" => Some(PriceMode::Market),
             "fixed" => Some(PriceMode::Fixed),
             "rental" => Some(PriceMode::Rental),
+            "planned" => Some(PriceMode::Planned),
             _ => None,
         }
     }
@@ -273,6 +283,24 @@ impl fmt::Debug for MarketSource {
         f.debug_struct("MarketSource")
             .field("name", &self.name)
             .finish_non_exhaustive()
+    }
+}
+
+/// The rental planner's price for a purchase of so many TiH, msat per PiH
+/// before markup (see [`PriceMode::Planned`]).
+pub type PlannedPriceFn = Arc<dyn Fn(f64) -> Option<f64> + Send + Sync>;
+
+/// [`PlannedPriceFn`], set once at start-up.
+#[derive(Default)]
+pub struct PlannedPrice(std::sync::OnceLock<PlannedPriceFn>);
+
+impl fmt::Debug for PlannedPrice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "PlannedPrice(set)"
+        } else {
+            "PlannedPrice(unset)"
+        })
     }
 }
 
@@ -315,6 +343,8 @@ pub struct MintControls {
     /// Shared mine miners' offers in the ops database (see
     /// [`crate::shared_mine`]); unset without one.
     pub offers: std::sync::OnceLock<Arc<crate::shared_mine::OfferStore>>,
+    /// The rental planner's price by purchase size; unset without one.
+    planned: PlannedPrice,
     /// The backup job's runs in the ops database (see
     /// [`crate::backups`]); unset without one.
     pub backups: std::sync::OnceLock<Arc<crate::backups::BackupLog>>,
@@ -525,6 +555,7 @@ impl MintControls {
             rig_efficiency: Arc::new(RigEfficiency::new()),
             miner_deliveries: Arc::new(MinerDeliveries::new()),
             offers: std::sync::OnceLock::new(),
+            planned: PlannedPrice::default(),
             backups: std::sync::OnceLock::new(),
             expired_pool: Mutex::new(None),
             expired_pool_env: Mutex::new(None),
@@ -878,6 +909,7 @@ impl MintControls {
         match self.price_mode.load(Ordering::Relaxed) {
             x if x == PriceMode::Fixed as u8 => PriceMode::Fixed,
             x if x == PriceMode::Rental as u8 => PriceMode::Rental,
+            x if x == PriceMode::Planned as u8 => PriceMode::Planned,
             _ => PriceMode::Market,
         }
     }
@@ -887,6 +919,15 @@ impl MintControls {
         self.capacity
             .rental_cost_sats_per_th(now_ms())
             .map(msat_per_pih_from_sats_per_ths)
+    }
+    /// Set where the planned price comes from. Once, at start-up.
+    pub fn set_planned_price(&self, f: PlannedPriceFn) {
+        let _ = self.planned.0.set(f);
+    }
+    /// What the rental planner would pay now for the rentals a purchase of
+    /// `tih` redeemed at once needs, before markup, in msat per PiH.
+    pub fn planned_msat_per_pih(&self, tih: f64) -> Option<f64> {
+        self.planned.0.get().and_then(|f| f(tih))
     }
     /// The fixed price in msat per PiH, if one is set.
     pub fn fixed_msat_per_pih(&self) -> Option<f64> {
@@ -1153,9 +1194,10 @@ impl ControlledOracle {
 }
 
 impl ControlledOracle {
-    /// In rental mode, what the running rentals cost, in sats per TH.
+    /// In rental mode (and planned mode, where the planner would rent
+    /// nothing), what the running rentals cost, in sats per TH.
     fn rental(&self) -> Option<f64> {
-        (self.0.price_mode() == PriceMode::Rental)
+        matches!(self.0.price_mode(), PriceMode::Rental | PriceMode::Planned)
             .then(|| self.0.capacity.rental_cost_sats_per_th(now_ms()))
             .flatten()
     }
@@ -1249,13 +1291,36 @@ impl ControlledPricer {
         if self.follows_hashprice && self.controls.price_mode() == PriceMode::Fixed {
             return Ok(base.max(1));
         }
-        let factor = 1.0 + self.controls.markup_bps() as f64 / 10_000.0;
-        let price = (base as f64 * factor).ceil();
+        let factor = (1.0 + self.controls.markup_bps() as f64 / 10_000.0)
+            * self.planned_ratio(amount_tih).unwrap_or(1.0);
+        // Rounded off a hair first, so float noise doesn't add a sat.
+        let price = ((base as f64 * factor * 1e9).round() / 1e9).ceil();
         if !price.is_finite() || price >= u64::MAX as f64 {
             return Err(PricingError::Overflow(amount_tih));
         }
         // Never bill zero: that would mint for free.
         Ok((price as u64).max(1))
+    }
+}
+
+impl ControlledPricer {
+    /// In planned mode, the planner's price for `amount_tih` over the
+    /// price the rail's base follows (running rentals, market, fixed), so
+    /// every rail priced from the hashprice scales the same. `None`: the
+    /// base price stands (no planned price, a rail with its own price, or
+    /// a future epoch, which nobody redeems right after buying).
+    fn planned_ratio(&self, amount_tih: u64) -> Option<f64> {
+        if !self.follows_hashprice
+            || self.controls.price_mode() != PriceMode::Planned
+            || crate::epochs::FUTURE_EPOCH_QUOTE.try_with(|_| ()).is_ok()
+        {
+            return None;
+        }
+        let planned = self.controls.planned_msat_per_pih(amount_tih as f64)?;
+        let follows = ControlledOracle(self.controls.clone())
+            .sample_at(SystemTime::now())
+            .map(msat_per_pih_from_sats_per_ths)?;
+        (follows > 0.0 && planned > 0.0).then(|| planned / follows)
     }
 }
 
@@ -1672,7 +1737,11 @@ async fn set_controls(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         None => None,
         Some(m) => match m.as_str().and_then(PriceMode::parse) {
             Some(m) => Some(m),
-            None => return bad("price_source must be \"market\", \"rental\" or \"fixed\"".into()),
+            None => {
+                return bad(
+                    "price_source must be \"market\", \"rental\", \"planned\" or \"fixed\"".into(),
+                )
+            }
         },
     };
     let fixed = match v.get("fixed_msat_per_pih").filter(|x| !x.is_null()) {
@@ -3187,6 +3256,9 @@ fn controls_json(s: &OperatorState) -> Value {
         "market": s.controls.market_name(),
         "market_msat_per_pih": s.controls.market_msat_per_pih(),
         "rental_msat_per_pih": s.controls.rental_msat_per_pih(),
+        // The planner's price for a 1,000 PiH purchase redeemed at once
+        // (the size the headline price is quoted at).
+        "planned_msat_per_pih": s.controls.planned_msat_per_pih(1_000.0 * TIH_PER_PIH as f64),
         "trusted_sat_mints": s.controls.trusted_sat_mints(),
         "trusted_ehash_mints": s.controls.trusted_ehash_mints(),
         "epoch_end_pause_hours": s.controls.epoch_end_pause_hours(),
@@ -4182,6 +4254,50 @@ mod tests {
         assert!((at(&o).unwrap() - 650.0).abs() < 1e-6);
         c.set_price(Some(PriceMode::Fixed), None).unwrap();
         assert!((at(&o).unwrap() - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn planned_price_scales_each_purchase_by_size_then_falls_back() {
+        let c = Arc::new(MintControls::new(2_500));
+        c.capacity.set_limit(Some(false));
+        c.set_price(Some(PriceMode::Planned), Some(500.0)).unwrap();
+        assert_eq!(PriceMode::parse("planned"), Some(PriceMode::Planned));
+        assert_eq!(PriceMode::Planned.as_str(), "planned");
+        let p = ControlledPricer::new(Arc::new(Flat(40)), c.clone());
+        let own = ControlledPricer::own_price(Arc::new(Flat(40)), c.clone());
+        // No planner: the fallback (fixed, here) stands, plus the markup.
+        assert_eq!(c.planned_msat_per_pih(8.0), None);
+        assert_eq!(p.quote(10).unwrap(), 500);
+        // 1,000 msat per PiH up to 8 TiH, nothing to rent above.
+        c.set_planned_price(Arc::new(|tih| (tih <= 8.0).then_some(1_000.0)));
+        assert_eq!(c.planned_msat_per_pih(8.0), Some(1_000.0));
+        // Twice the price it follows, then the markup.
+        assert_eq!(p.quote(8).unwrap(), 800);
+        assert_eq!(p.quote(10).unwrap(), 500);
+        // A rail with its own price keeps it.
+        assert_eq!(own.quote(8).unwrap(), 400);
+        // Future epochs aren't redeemed right after buying.
+        let future = crate::epochs::FUTURE_EPOCH_QUOTE.sync_scope((), || p.quote(8).unwrap());
+        assert_eq!(future, 400);
+        // Other modes ignore it.
+        c.set_price(Some(PriceMode::Rental), None).unwrap();
+        assert_eq!(p.quote(8).unwrap(), 400);
+        // The running rentals' cost comes before the fallback.
+        c.set_price(Some(PriceMode::Planned), None).unwrap();
+        let per_msat = 1.0 / msat_per_pih_from_sats_per_ths(1.0);
+        c.capacity.set_mrr(
+            Ok(vec![hashu_mint::capacity::Rental {
+                id: "1".into(),
+                label: String::new(),
+                ths: 10.0,
+                end_ms: now_ms() + 3_600_000,
+                sats_per_th: Some(800.0 * per_msat),
+            }]),
+            now_ms(),
+        );
+        let o = ControlledOracle(c.clone());
+        let at = msat_per_pih_from_sats_per_ths(o.sample_at(SystemTime::now()).unwrap());
+        assert!((at - 800.0).abs() < 1e-6);
     }
 
     #[test]
