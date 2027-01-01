@@ -1479,12 +1479,14 @@ function render () {
     $('t-avail-sub').textContent = !cap.limit ? 'sales not capped'
       : cap.below_min ? `${fmtH(cap.headroom_tih)} headroom, below the 1 PiH minimum`
       : [cap.rented_ths > 0 ? `${fmtTih(cap.rented_ths, 1)} TH/s rented${cap.ends_ms ? ` · ends in ${fmtDur((cap.ends_ms - op.now_ms) / 1000)}` : ''}` : '',
-          lv && lv.on ? `${fmtTih(lv.tih, 0)} TiH live stock` : ''].filter(Boolean).join(' · ') || 'no rentals or live hashrate: sold out'
+          lv && lv.on ? `${fmtTih(lv.tih, 0)} TiH live stock` : '',
+          cap.budget_tih > 0 ? `${fmtTih(cap.budget_tih, 0)} TiH rental budget` : ''].filter(Boolean).join(' · ') || 'no rentals or live hashrate: sold out'
     // With a live stock, sales are already taken out of it: total = allocated + available.
     $('cap-bar').innerHTML = capBar(lv && lv.on ? cap.owed_tih + Math.max(cap.headroom_tih, 0) : cap.capacity_tih, cap.owed_tih, Math.max(cap.headroom_tih, 0), (n) => fmtTih(n, 0))
     $('cap').innerHTML = kv([
       ['Rented now', `${fmtTih(cap.rented_ths, 2)} TH/s`],
       ['Live stock left', lv && lv.on ? `${fmtTih(lv.tih)} TiH` : 'off'],
+      ...(cap.budget_tih > 0 ? [['Rental budget', `${fmtTih(cap.budget_tih)} TiH`]] : []),
       ['Total capacity', fmtTih(cap.capacity_tih)],
       ['Allocated (sold, or still being delivered)', fmtTih(cap.owed_tih)],
       [cap.headroom_tih < 0 ? 'Oversold by' : 'Available to buy', cap.limit ? fmtTih(Math.abs(cap.headroom_tih)) + (cap.below_min ? ' (below the 1,024 TiH minimum purchase: sold out)' : '') : `${fmtTih(Math.max(cap.headroom_tih, 0))} (not enforced)`, 'total'],
@@ -2640,6 +2642,16 @@ function arRunning (d) {
   return `${fmtThs(ths)} TH/s on ${live.length} rental${live.length === 1 ? '' : 's'}` +
     (live.length ? `, ${mine} by the mine` : '')
 }
+// Hashes for sale against the unspent budget (counted only with Auto
+// purchase on).
+function arForSale (d) {
+  const f = d.for_sale
+  if (!f || !(f.tih > 0)) return []
+  if (d.settings.auto) {
+    return [['For sale', `${HashuAmount.fmtHashes(d.for_sale_tih || 0)} <span class="sub">on ${f.rigs} rig${f.rigs === 1 ? '' : 's'} the budget rents</span>`]]
+  }
+  return [['For sale', `<span class="sub">Auto purchase on: +${HashuAmount.fmtHashes(f.tih)}</span>`]]
+}
 function renderAutorent () {
   const d = arState.data
   if (!d) return
@@ -2658,6 +2670,7 @@ function renderAutorent () {
     ['Base', arBase(d)],
     ['Running', arRunning(d)],
     ['Spent, 24 h', `${d.spent_24h_sats.toLocaleString()} of ${s.max_sats_per_day.toLocaleString()} sats`],
+    ...arForSale(d),
     ['Last check', !c ? '—' : `${HashuAmount.fmtHashes(c.backlog_tih)} waiting · needs ${fmtThs(c.need_ths)} TH/s, has ${fmtThs(c.have_ths)}` +
       (d.next_check_ms ? ` <span class="sub">next ${fmtHM(d.next_check_ms)}</span>` : '')],
     ...(c && c.budget_for_gap_sats ? [['Redemptions', `<span style="color:var(--bad)">need a budget of about ${c.budget_for_gap_sats.toLocaleString()} sats a day</span>`]] : []),
