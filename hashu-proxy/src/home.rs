@@ -82,6 +82,10 @@ pub struct HomeConfig {
     /// `pw=` with [`HomeConfig::operator_secret_sha256`]'s secret. While
     /// set, it still keeps every other rig from being borrowed.
     pub operator_worker: Option<String>,
+    /// SHA-256 of the password the mine gives its own MRR rentals
+    /// (`pw=<it>`): a rig using it counts as Hashu's, like the operator's
+    /// rig secret. Set by the mine, never configured by hand.
+    pub rental_secret_sha256: Option<String>,
 }
 
 impl Default for HomeConfig {
@@ -95,6 +99,7 @@ impl Default for HomeConfig {
             operator_secret_sha256: None,
             operator_secret_previous_sha256: None,
             operator_worker: None,
+            rental_secret_sha256: None,
         }
     }
 }
@@ -108,6 +113,7 @@ impl HomeConfig {
             operator_secret_sha256: None,
             operator_secret_previous_sha256: None,
             operator_worker: None,
+            rental_secret_sha256: None,
         }
     }
 
@@ -262,7 +268,9 @@ impl MinerIdentity {
 
         let current = cfg.is_operator_secret(secret.as_deref());
         let previous_secret = !current && cfg.is_previous_operator_secret(secret.as_deref());
-        let by_secret = current || previous_secret;
+        let by_secret = current
+            || previous_secret
+            || hash_is(cfg.rental_secret_sha256.as_deref(), secret.as_deref());
         let named_like_operator = !by_secret && cfg.is_operator_worker(user);
         Self {
             user: user.to_string(),

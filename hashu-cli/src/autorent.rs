@@ -42,13 +42,18 @@ pub fn worker_name(taken: &HashSet<String>) -> String {
 
 /// Gives an MRR client for the connected key, if any.
 pub type AccountFn = Arc<dyn Fn() -> Option<MrrAccount> + Send + Sync>;
+/// Gives the worker prefix rentals use until one is saved (the operator's
+/// rig prefix or default pool account), if the mine has one.
+pub type PrefixFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Where rentals send their hashrate.
+/// Where rentals send their hashrate. An empty field follows the mine's
+/// own value ([`AutoRent::pool`]).
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Pool {
     /// `stratum+tcp://host:port`.
     pub url: String,
     /// Worker prefix; each rental mines as `<user>.<name>`.
+    #[serde(default)]
     pub user: String,
     #[serde(default)]
     pub pass: String,
@@ -100,6 +105,10 @@ struct Saved {
     state: State,
     #[serde(default)]
     pool: Option<Pool>,
+    /// The password rentals send (`pw=<it>`) so the mine counts them as its
+    /// own rigs. Made once, kept in this file (0600).
+    #[serde(default)]
+    rental_secret: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +134,7 @@ pub struct AutoRent {
     account: AccountFn,
     /// The pool shown until one is saved (the mine's Stratum address).
     default_pool_url: Option<String>,
+    default_prefix: PrefixFn,
     inner: Mutex<Inner>,
 }
 
@@ -143,23 +153,65 @@ impl AutoRent {
         account: AccountFn,
         default_pool_url: Option<String>,
     ) -> anyhow::Result<Self> {
-        let saved = match &path {
+        let mut saved: Saved = match &path {
             Some(p) if p.exists() => {
                 let text = std::fs::read_to_string(p)?;
                 serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?
             }
             _ => Saved::default(),
         };
-        Ok(Self {
+        let fresh = saved.rental_secret.is_none();
+        if fresh {
+            saved.rental_secret = Some(hex::encode(rand::random::<[u8; 16]>()));
+        }
+        let me = Self {
             path,
             client,
             account,
             default_pool_url,
+            default_prefix: Arc::new(|| None),
             inner: Mutex::new(Inner {
                 saved,
                 ..Inner::default()
             }),
-        })
+        };
+        if fresh {
+            me.save(&me.inner.lock().unwrap().saved)?;
+        }
+        Ok(me)
+    }
+
+    /// Where the worker prefix comes from until one is saved.
+    pub fn with_default_prefix(mut self, f: PrefixFn) -> Self {
+        self.default_prefix = f;
+        self
+    }
+
+    /// SHA-256 of the rentals' password, for the router to accept.
+    pub fn rental_secret_sha256(&self) -> String {
+        let g = self.inner.lock().unwrap();
+        hashu_proxy::suppliers::secret_hash(g.saved.rental_secret.as_deref().unwrap_or_default())
+    }
+
+    /// The pool rentals use: each saved field, else the mine's own (its
+    /// Stratum address, rig prefix and the rentals' password).
+    fn pool(&self, g: &Inner) -> Pool {
+        let saved = g.saved.pool.clone().unwrap_or_default();
+        let or = |v: String, d: Option<String>| {
+            if v.trim().is_empty() {
+                d.unwrap_or_default()
+            } else {
+                v
+            }
+        };
+        Pool {
+            url: or(saved.url, self.default_pool_url.clone()),
+            user: or(saved.user, (self.default_prefix)()),
+            pass: or(
+                saved.pass,
+                g.saved.rental_secret.as_ref().map(|s| format!("pw={s}")),
+            ),
+        }
     }
 
     pub fn settings(&self) -> Settings {
@@ -198,13 +250,11 @@ impl AutoRent {
                         .map(|s| s.trim().to_string())
                 };
                 let old = pool.clone().unwrap_or_default();
-                let p = Pool {
+                pool = Some(Pool {
                     url: field("url").unwrap_or(old.url),
                     user: field("user").unwrap_or(old.user),
                     pass: field("pass").unwrap_or(old.pass),
-                };
-                p.check()?;
-                pool = Some(p);
+                });
                 continue;
             }
             if v.get(k).is_none() {
@@ -214,8 +264,14 @@ impl AutoRent {
         }
         let new: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
         new.validate()?;
-        if new.auto && !g.saved.settings.auto && pool.is_none() {
-            return Err("set the pool rentals mine into first".into());
+        let old_pool = std::mem::replace(&mut g.saved.pool, pool.clone());
+        let usable = self.pool(&g).check();
+        g.saved.pool = old_pool;
+        if pool != g.saved.pool {
+            usable.clone()?;
+        }
+        if new.auto && !g.saved.settings.auto {
+            usable.map_err(|e| format!("set the pool rentals mine into first: {e}"))?;
         }
         if new.auto {
             g.paused_until = None;
@@ -259,11 +315,9 @@ impl AutoRent {
         let (r, pool) = {
             let mut g = self.inner.lock().unwrap();
             let r = g.saved.state.rentable(&g.saved.settings, now, worker)?;
-            let pool = g
-                .saved
-                .pool
-                .clone()
-                .ok_or("set the pool rentals mine into first")?;
+            let pool = self.pool(&g);
+            pool.check()
+                .map_err(|e| format!("set the pool rentals mine into first: {e}"))?;
             if !g.busy.insert(worker.to_string()) {
                 return Err(format!("{worker} is being rented"));
             }
@@ -323,18 +377,35 @@ impl AutoRent {
 
     /// What the operator page shows.
     pub fn status(&self, now: u64) -> Value {
+        self.status_with(now, false)
+    }
+
+    /// [`Self::status`]; with `reveal`, the pool password too (for the
+    /// signed-in operator's "show").
+    pub fn status_with(&self, now: u64, reveal: bool) -> Value {
         let g = self.inner.lock().unwrap();
         let (s, st) = (&g.saved.settings, &g.saved.state);
         let running: Vec<_> = st.running(now).cloned().collect();
         let log: Vec<&Entry> = st.log.iter().rev().take(SHOWN).collect();
-        let pool = match &g.saved.pool {
-            Some(p) => {
-                json!({ "url": p.url, "user": p.user, "pass_set": !p.pass.is_empty(), "saved": true })
-            }
-            None => {
-                json!({ "url": self.default_pool_url, "user": "", "pass_set": false, "saved": false })
-            }
-        };
+        let saved = g.saved.pool.clone().unwrap_or_default();
+        let p = self.pool(&g);
+        let mut pool = json!({
+            "url": p.url,
+            "user": p.user,
+            "default_url": self.default_pool_url,
+            "default_user": (self.default_prefix)(),
+            // Fields that follow the mine's own value.
+            "url_auto": saved.url.trim().is_empty(),
+            "user_auto": saved.user.trim().is_empty(),
+            "pass_auto": saved.pass.trim().is_empty(),
+            "pass_set": !p.pass.is_empty(),
+            // Ready to rent: no "Save pool" needed.
+            "ready": p.check().is_ok(),
+            "saved": g.saved.pool.is_some(),
+        });
+        if reveal {
+            pool["pass"] = json!(p.pass);
+        }
         json!({
             "settings": s,
             "pool": pool,
@@ -713,6 +784,64 @@ mod tests {
     }
 
     #[test]
+    fn pool_fills_in_from_the_mine_and_follows_it_until_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("autorent.json");
+        let prefix = Arc::new(Mutex::new(Some("asherp".to_string())));
+        let load = |prefix: Arc<Mutex<Option<String>>>| {
+            AutoRent::load(
+                Some(p.clone()),
+                MrrClient::new(),
+                none(),
+                Some("stratum+tcp://mine.example:3335".into()),
+            )
+            .unwrap()
+            .with_default_prefix(Arc::new(move || prefix.lock().unwrap().clone()))
+        };
+        let a = load(prefix.clone());
+        let v = a.status(0);
+        assert_eq!(v["pool"]["url"], "stratum+tcp://mine.example:3335");
+        assert_eq!(v["pool"]["user"], "asherp");
+        assert_eq!(v["pool"]["ready"], true, "no Save pool needed");
+        assert_eq!(v["pool"]["pass_auto"], true);
+        assert!(v["pool"].get("pass").is_none(), "hidden unless revealed");
+        let pass = a.status_with(0, true)["pool"]["pass"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let secret = pass.strip_prefix("pw=").unwrap();
+        assert_eq!(secret.len(), 32);
+        assert_eq!(
+            a.rental_secret_sha256(),
+            hashu_proxy::suppliers::secret_hash(secret)
+        );
+        // Kept across restarts.
+        drop(a);
+        let a = load(prefix.clone());
+        assert_eq!(a.status_with(0, true)["pool"]["pass"], pass.as_str());
+        // Auto purchase needs no saved pool.
+        a.set(&json!({ "auto": true })).unwrap();
+        // An unedited field follows the mine.
+        *prefix.lock().unwrap() = Some("hashu".into());
+        assert_eq!(a.status(0)["pool"]["user"], "hashu");
+        // A saved field wins; saving it empty goes back to the mine's.
+        let v = a.set(&json!({ "pool": { "user": "op" } })).unwrap();
+        assert_eq!(
+            (v["pool"]["user"].as_str(), v["pool"]["user_auto"].as_bool()),
+            (Some("op"), Some(false))
+        );
+        let v = a.set(&json!({ "pool": { "user": "" } })).unwrap();
+        assert_eq!(v["pool"]["user"], "hashu");
+        // No prefix anywhere: the pool isn't ready and can't be saved
+        // half-filled.
+        *prefix.lock().unwrap() = None;
+        assert_eq!(a.status(0)["pool"]["ready"], false);
+        assert!(a
+            .set(&json!({ "pool": { "url": "stratum+tcp://m:1" } }))
+            .is_err());
+    }
+
+    #[test]
     fn unreadable_file_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("autorent.json");
@@ -795,6 +924,30 @@ mod tests {
         let base = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         Fake { base, pools }
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_pool_rents_with_the_mines_own_values() {
+        let mrr = fake_mrr(1).await;
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            at(mrr.base.clone()),
+            Some("stratum+tcp://mine.example:3335".into()),
+        )
+        .unwrap()
+        .with_default_prefix(Arc::new(|| Some("asherp".into())));
+        a.set(&json!({ "lanes": 1 })).unwrap();
+        a.tick(now_ms(), &Inputs::default(), &[rig(1, 32.0, 60.0)]);
+        let w = a.status(0)["proposals"][0]["worker"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        a.rent(&w).await.unwrap();
+        let body = mrr.pool_body();
+        assert_eq!(body["user"], format!("asherp.{w}"));
+        assert_eq!(body["pass"], a.status_with(0, true)["pool"]["pass"]);
+        assert!(body["pass"].as_str().unwrap().starts_with("pw="));
     }
 
     #[tokio::test]

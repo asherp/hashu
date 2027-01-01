@@ -526,8 +526,10 @@ td.num, th.num { text-align: right; }
         <label>Pool <input type="text" id="ar-url" placeholder="stratum+tcp://host:port" spellcheck="false"></label>
         <label>Worker <input type="text" id="ar-user" placeholder="prefix" spellcheck="false" size="8"></label>
         <label>Password <input type="password" id="ar-pass" autocomplete="off" size="8"></label>
+        <button class="act" id="btn-ar-show" type="button">Show</button>
         <button class="act" id="btn-ar-pool" type="button">Save pool</button>
       </div>
+      <p class="note">Filled in from the mine. Save only to change them.</p>
       <div class="row">
         <label class="switch"><input type="checkbox" id="ar-auto"><span class="knob"></span><span>Auto purchase</span></label>
       </div>
@@ -2552,7 +2554,7 @@ function renderAutorent () {
     $('ar-lanes').value = s.lanes
     $('ar-rental').value = s.max_sats_per_rental; $('ar-day').value = s.max_sats_per_day
     $('ar-url').value = d.pool.url || ''; $('ar-user').value = d.pool.user || ''
-    $('ar-pass').placeholder = d.pool.pass_set ? 'saved' : ''
+    $('ar-pass').placeholder = d.pool.pass_auto ? 'set by the mine' : d.pool.pass_set ? 'saved' : ''
   }
   const c = d.last_check
   $('ar-kv').innerHTML = kv([
@@ -2563,7 +2565,7 @@ function renderAutorent () {
       (d.next_check_ms ? ` <span class="sub">next ${fmtHM(d.next_check_ms)}</span>` : '')],
     ...(c && c.budget_for_gap_sats ? [['Redemptions', `<span style="color:var(--bad)">need a budget of about ${c.budget_for_gap_sats.toLocaleString()} sats a day</span>`]] : []),
     ...(!d.has_key ? [['MRR key', 'Connect one under Account']] : []),
-    ...(!d.pool.saved ? [['Pool', 'Save the pool rentals mine into']] : []),
+    ...(!d.pool.ready ? [['Pool', 'Fill in the pool rentals mine into']] : []),
     ...(paused ? [['Auto purchase', `<span style="color:var(--bad)">paused after a refusal until ${fmtHM(paused)}</span>`]] : []),
     ...(d.error ? [['Error', `<span style="color:var(--bad)">${esc(d.error)}</span>`]] : []),
   ])
@@ -2604,10 +2606,24 @@ $('btn-ar-save').addEventListener('click', () => setAutorent({
   lanes: Number($('ar-lanes').value),
   max_sats_per_rental: Number($('ar-rental').value), max_sats_per_day: Number($('ar-day').value),
 }, $('btn-ar-save')))
+// Show: the rentals' password, for the signed-in operator.
+function arHidePass () { $('ar-pass').type = 'password'; $('ar-pass').value = ''; $('btn-ar-show').textContent = 'Show' }
+$('btn-ar-show').addEventListener('click', async () => {
+  if ($('ar-pass').type === 'text') return arHidePass()
+  try {
+    const d = await api('api/autorent?reveal=1')
+    $('ar-pass').value = d.pool.pass || ''; $('ar-pass').type = 'text'; $('btn-ar-show').textContent = 'Hide'
+    arState.shownPass = d.pool.pass
+  } catch (e) { alertMsg(e.message) }
+})
 $('btn-ar-pool').addEventListener('click', () => {
-  const pool = { url: $('ar-url').value, user: $('ar-user').value }
-  if ($('ar-pass').value) pool.pass = $('ar-pass').value
-  setAutorent({ pool }, $('btn-ar-pool')).then(() => { $('ar-pass').value = '' })
+  // A field left as the mine's value keeps following the mine.
+  const p = arState.data.pool
+  const own = (v, d) => (v.trim() === (d || '') ? '' : v.trim())
+  const pool = { url: own($('ar-url').value, p.default_url), user: own($('ar-user').value, p.default_user) }
+  const pass = $('ar-pass').value
+  if (pass && !(p.pass_auto && pass === arState.shownPass)) pool.pass = pass
+  setAutorent({ pool }, $('btn-ar-pool')).then(arHidePass)
 })
 $('ar-auto').addEventListener('change', (e) => setAutorent({ auto: e.target.checked }))
 // Rent asks once more on the button itself, showing the cost.
