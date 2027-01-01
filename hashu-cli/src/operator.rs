@@ -162,7 +162,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -2959,9 +2959,14 @@ async fn set_capacity(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
     Json(json!(snap)).into_response()
 }
 
-async fn autorent_status(State(s): State<Arc<OperatorState>>) -> Response {
+/// `?reveal=1` adds the rentals' pool password (the operator's "show").
+async fn autorent_status(
+    State(s): State<Arc<OperatorState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let reveal = q.get("reveal").is_some_and(|v| v == "1");
     match &s.autorent {
-        Some(a) => Json(a.status(now_ms())).into_response(),
+        Some(a) => Json(a.status_with(now_ms(), reveal)).into_response(),
         None => (StatusCode::NOT_FOUND, "automatic renting is not set up").into_response(),
     }
 }

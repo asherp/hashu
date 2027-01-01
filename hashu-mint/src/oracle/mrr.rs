@@ -165,23 +165,41 @@ impl MrrClient {
         max_min_hours: u32,
         pages: usize,
     ) -> Result<Vec<crate::autorent::ListedRig>, MrrError> {
+        self.fetch_listing_sized(max_min_hours, None, pages).await
+    }
+
+    /// [`Self::fetch_listing`] for rigs of `min..=max` TH/s only. The
+    /// cheapest rigs are big ones, so small rigs can sit past the pages read
+    /// unless the size is part of the query.
+    pub async fn fetch_listing_sized(
+        &self,
+        max_min_hours: u32,
+        ths: Option<(f64, f64)>,
+        pages: usize,
+    ) -> Result<Vec<crate::autorent::ListedRig>, MrrError> {
         let url = format!("{}/rig", self.base);
         let mut offset = 0usize;
         let mut out = Vec::new();
         for _ in 0..pages.max(1) {
+            let mut query = vec![
+                ("type", self.algo.clone()),
+                ("count", PAGE_SIZE.to_string()),
+                ("offset", offset.to_string()),
+                ("orderby", "price".into()),
+                ("orderdir", "asc".into()),
+                ("hash.type", "ph".into()),
+                ("minhours.max", max_min_hours.to_string()),
+            ];
+            if let Some((lo, hi)) = ths {
+                // In PH/s, the query's hash.type.
+                query.push(("hash.min", (lo / 1_000.0).to_string()));
+                query.push(("hash.max", (hi / 1_000.0).to_string()));
+            }
             let resp = self
                 .http
                 .get(&url)
                 .header("Accept", "application/json")
-                .query(&[
-                    ("type", self.algo.as_str()),
-                    ("count", &PAGE_SIZE.to_string()),
-                    ("offset", &offset.to_string()),
-                    ("orderby", "price"),
-                    ("orderdir", "asc"),
-                    ("hash.type", "ph"),
-                    ("minhours.max", &max_min_hours.to_string()),
-                ])
+                .query(&query)
                 .send()
                 .await?;
             let status = resp.status();
@@ -941,6 +959,23 @@ mod http_tests {
         let reqs = srv.requests();
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0].query["minhours.max"], "6");
+        assert_eq!(reqs[0].query["hash.type"], "ph");
+        assert!(!reqs[0].query.contains_key("hash.min"));
+    }
+
+    #[tokio::test]
+    async fn sized_listing_asks_for_the_size_in_ph() {
+        let srv = serve(|_| json(page(vec![rig(1, 0.00001, true)], 1))).await;
+        let c = MrrClient::with_base(srv.base.clone(), "sha256ab".into());
+        let l = c
+            .fetch_listing_sized(6, Some((16.0, 64.0)), 3)
+            .await
+            .unwrap();
+        assert_eq!(l.len(), 1);
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].query["hash.min"], "0.016");
+        assert_eq!(reqs[0].query["hash.max"], "0.064");
         assert_eq!(reqs[0].query["hash.type"], "ph");
     }
 
