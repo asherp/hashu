@@ -384,6 +384,24 @@ async fn public_status_hides_buyers_pools_until_signed_in() {
     assert!(r.get("worker_name").is_none(), "{v}");
     assert!(!v.to_string().contains("buyer-pool.example"));
     assert!(!v.to_string().contains("buyer.rig1"));
+    // That poll straight to the control port keeps the count the deploy
+    // script waits on.
+    assert_eq!(v["active_redemptions"], 1);
+
+    // Through the public proxy: only the build and the hashrate, nothing
+    // about redemptions.
+    let (code, p) = answer(
+        api.req(reqwest::Method::GET, "/status")
+            .header("x-forwarded-for", "203.0.113.7"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(p.get("redemptions").is_none(), "{p}");
+    assert!(p.get("active_redemptions").is_none(), "{p}");
+    assert!(p.get("metrics").is_none(), "{p}");
+    assert!(p.get("hashrate_hs").is_some(), "{p}");
+    assert!(p.get("available_hashrate_hs").is_some(), "{p}");
+    assert!(p["version"].is_string(), "{p}");
 
     // The operator sees them.
     sign_in(&mut api).await;
@@ -392,6 +410,13 @@ async fn public_status_hides_buyers_pools_until_signed_in() {
     let r = &v["redemptions"][0];
     assert_eq!(r["pool_url"], "stratum+tcp://buyer-pool.example:3333");
     assert_eq!(r["worker_name"], "buyer.rig1");
+    // Signed in through the proxy too.
+    let (_, v) = answer(
+        api.req(reqwest::Method::GET, "/status")
+            .header("x-forwarded-for", "203.0.113.7"),
+    )
+    .await;
+    assert_eq!(v["active_redemptions"], 1, "{v}");
 }
 
 #[tokio::test]
