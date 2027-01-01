@@ -10,7 +10,7 @@
 //! measured: how long a rental takes to start mining, how much of its
 //! advertised hashrate it delivers, and how often a rented rig never shows.
 
-use crate::eta::{finish_times_windowed, SimOrder, SimRig};
+use crate::eta::{finish_times_windowed, replay, SimOrder, SimRig};
 use serde::Deserialize;
 use std::time::Instant;
 
@@ -326,12 +326,17 @@ fn candidates(w: &World, target_h: f64) -> Vec<Cand> {
 /// delivered TH/s in its class, for `target`.
 fn today(w: &World, orders: &[f64], target_h: f64, budget: f64) -> Vec<Cand> {
     let need = orders.iter().sum::<f64>() * PIH / (target_h * HOUR) / TH;
-    let mut left = need - w.live_ths();
+    split_gap(w, need - w.live_ths(), target_h, budget, &[])
+}
+
+/// [`today`]'s split of a `left` TH/s gap, skipping rigs in `taken`.
+fn split_gap(w: &World, mut left: f64, target_h: f64, budget: f64, taken: &[usize]) -> Vec<Cand> {
     let mut out: Vec<Cand> = Vec::new();
     let biggest = w.l.iter().map(|r| r.ths).fold(0.0, f64::max);
     let pick = |lo: f64, hi: f64, out: &[Cand]| -> Result<Cand, &'static str> {
         let mut fit: Vec<usize> = (0..w.l.len())
-            .filter(|k| !w.base.contains(k) && !out.iter().any(|c| c.rig == *k))
+            .filter(|k| !w.base.contains(k) && !taken.contains(k))
+            .filter(|k| !out.iter().any(|c| c.rig == *k))
             .filter(|k| w.l[*k].ths > lo && w.l[*k].ths <= hi && w.l[*k].fits(target_h))
             .collect();
         if fit.is_empty() {
@@ -751,6 +756,459 @@ fn measure(targets: &[f64], scenarios: &[(&str, Vec<f64>)], draws: usize) -> Vec
     table
 }
 
+// ---- Days of redemptions ------------------------------------------------
+
+/// What an idle TH/s earns in the default pool, sats per day (hashprice
+/// 2026-12-30, assumed steady).
+const HASHPRICE: f64 = 49.9;
+/// An order is in time if filled within this of being redeemed.
+const IN_TIME: f64 = 6.0 * HOUR;
+/// Plan to finish this much sooner.
+const MARGIN: f64 = 0.15;
+/// The backlog check's period.
+const CHECK: f64 = 3.0 * HOUR;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Rule {
+    /// Replay search, on each redemption and each check.
+    Replay,
+    /// The backlog rule, on each check.
+    Today,
+}
+
+/// A rental made in a day run: planned and true.
+struct Made {
+    c: Cand,
+    at: f64,
+    from: f64,
+    until: f64,
+    true_rate: f64,
+}
+
+#[derive(Default, Debug)]
+struct DayStats {
+    orders: usize,
+    in_time: f64,
+    first_med_min: f64,
+    first_p90_min: f64,
+    small_med_min: f64,
+    small_p90_min: f64,
+    rentals: usize,
+    rental_sats_day: f64,
+    base_sats_day: f64,
+    earned_sats_day: f64,
+}
+
+/// Orders redeemed over `days`, `per_day` on average (Poisson), sizes
+/// log-uniform 1 to 3,000 PiH: (redeemed at, PiH).
+fn day_orders(per_day: f64, days: f64, rng: &mut Rng) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut t = 0.0;
+    loop {
+        t += -(1.0 - rng.next()).ln() * 86_400.0 / per_day;
+        if t >= days * 86_400.0 {
+            return out;
+        }
+        out.push((t, (3_000f64.ln() * rng.next()).exp()));
+    }
+}
+
+/// Late work with a deadline per order (seconds from now).
+fn late_by(sizes: &[f64], finish: &[f64], deadlines: &[f64]) -> f64 {
+    let all: f64 = sizes.iter().sum::<f64>().max(1e-9);
+    sizes
+        .iter()
+        .zip(finish)
+        .zip(deadlines)
+        .map(|((p, f), d)| p * ((f - d).max(0.0) / HOUR).min(1e4))
+        .sum::<f64>()
+        / all
+}
+
+/// Cheapest per delivered TH·h first, each kept only if it cuts late
+/// work, until nothing is late; then [`trim`]'s drop and swap.
+fn cheapest_first(
+    w: &World,
+    pool: &[Cand],
+    budget: f64,
+    eval: &mut dyn FnMut(&[Cand]) -> f64,
+) -> Vec<Cand> {
+    let mut order: Vec<&Cand> = pool.iter().collect();
+    order.sort_by(|a, b| {
+        let p = |c: &Cand| c.cost / (w.l[c.rig].ths * w.l[c.rig].delivery() * c.hours);
+        p(a).total_cmp(&p(b))
+    });
+    let mut s: Vec<Cand> = Vec::new();
+    let mut cur = eval(&s);
+    for c in order {
+        if cur == 0.0 {
+            break;
+        }
+        if s.iter().any(|x| x.rig == c.rig) || cost(&s) + c.cost > budget {
+            continue;
+        }
+        s.push(c.clone());
+        let l = eval(&s);
+        if l < cur - 1e-9 {
+            cur = l;
+        } else {
+            s.pop();
+        }
+    }
+    if cur == 0.0 {
+        s.sort_by(|a, b| b.cost.total_cmp(&a.cost));
+        let mut i = 0;
+        while i < s.len() {
+            let c = s.remove(i);
+            if eval(&s) > 0.0 {
+                s.insert(i, c);
+                i += 1;
+            }
+        }
+        for i in 0..s.len() {
+            let mut cheaper: Vec<&Cand> = pool
+                .iter()
+                .filter(|c| c.cost < s[i].cost && !s.iter().any(|x| x.rig == c.rig))
+                .collect();
+            cheaper.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+            for c in cheaper {
+                let old = std::mem::replace(&mut s[i], c.clone());
+                if eval(&s) == 0.0 {
+                    break;
+                }
+                s[i] = old;
+            }
+        }
+    }
+    s
+}
+
+fn pct(v: &mut [f64], q: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+/// `days` of `orders` with or without the base, one rule, one draw of the
+/// assumed truth.
+fn run_days(
+    l: &[Listed],
+    with_base: bool,
+    rule: Rule,
+    orders: &[(f64, f64)],
+    days: f64,
+    seed: u64,
+) -> DayStats {
+    let mut rng = Rng(seed);
+    let (base_rigs, reserve) = if with_base {
+        base(l)
+    } else {
+        (Vec::new(), 0.0)
+    };
+    let w = World { l, base: base_rigs };
+    let budget = DAILY_SATS - reserve;
+    let truth = |r: &Listed, rng: &mut Rng| match r.rpi {
+        Some(p) => ((p / 100.0) * rng.range(SCORED_TRUE)).min(1.05),
+        None => rng.range(NEW_RIG_TRUE),
+    };
+    // Rigs that never leave: (true rate, expected rate), H/s.
+    let mut fixed: Vec<(f64, f64)> = OWN.iter().map(|t| (t * TH, t * TH)).collect();
+    for k in &w.base {
+        let r = &l[*k];
+        fixed.push((r.ths * truth(r, &mut rng) * TH, r.ths * r.delivery() * TH));
+    }
+    let n_fixed = fixed.len();
+    let pool = candidates(&w, 6.0);
+    let sim_orders = |rem: Option<&[f64]>| -> Vec<SimOrder> {
+        orders
+            .iter()
+            .enumerate()
+            .map(|(i, (_, p))| SimOrder {
+                size: p * PIH,
+                remaining: rem.map_or(p * PIH, |r| r[i]),
+                rate_cap: None,
+                waited: 0.0,
+                routable: true,
+            })
+            .collect()
+    };
+    let true_rigs = |made: &[Made]| -> Vec<(SimRig, f64, f64)> {
+        let mut v: Vec<(SimRig, f64, f64)> = fixed
+            .iter()
+            .map(|(t, _)| (SimRig { on: None, rate: *t }, 0.0, f64::INFINITY))
+            .collect();
+        v.extend(made.iter().map(|m| {
+            (
+                SimRig {
+                    on: None,
+                    rate: m.true_rate,
+                },
+                m.from,
+                m.until,
+            )
+        }));
+        v
+    };
+    let arrive: Vec<f64> = orders.iter().map(|o| o.0).collect();
+    // Decision times: each redemption (replay rule) and each check.
+    let mut times: Vec<f64> = (0..)
+        .map(|i| i as f64 * CHECK)
+        .take_while(|t| *t < days * 86_400.0)
+        .collect();
+    if rule == Rule::Replay {
+        times.extend(arrive.iter().copied());
+    }
+    times.sort_by(f64::total_cmp);
+    let mut made: Vec<Made> = Vec::new();
+    for &tk in &times {
+        // Where things stand now, from the true run so far.
+        let now = replay(
+            sim_orders(None),
+            arrive.clone(),
+            true_rigs(&made),
+            tk,
+            1_000_000,
+            false,
+        );
+        let open: Vec<usize> = (0..orders.len())
+            .filter(|i| orders[*i].0 <= tk + 1e-6 && now.remaining[*i] > 0.0)
+            .collect();
+        if open.is_empty() {
+            continue;
+        }
+        let spent: f64 = made
+            .iter()
+            .filter(|m| m.at > tk - 86_400.0)
+            .map(|m| m.c.cost)
+            .sum();
+        let left = budget - spent;
+        let taken: Vec<usize> = made
+            .iter()
+            .filter(|m| m.until > tk)
+            .map(|m| m.c.rig)
+            .collect();
+        // The mine's view: expected rates, rentals it has with their times.
+        let mut view: Vec<(SimRig, f64, f64)> = fixed
+            .iter()
+            .map(|(_, e)| (SimRig { on: None, rate: *e }, 0.0, f64::INFINITY))
+            .collect();
+        for m in made.iter().filter(|m| m.until > tk) {
+            let r = &l[m.c.rig];
+            let from = (m.at + PLAN_CONNECT - tk).max(0.0);
+            view.push((
+                SimRig {
+                    on: None,
+                    rate: r.ths * r.delivery() * TH,
+                },
+                from,
+                m.until - tk,
+            ));
+        }
+        let new: Vec<Cand> = match rule {
+            Rule::Replay => {
+                let sizes: Vec<f64> = open.iter().map(|i| orders[*i].1).collect();
+                let deadlines: Vec<f64> = open
+                    .iter()
+                    .map(|i| orders[*i].0 + IN_TIME * (1.0 - MARGIN) - tk)
+                    .collect();
+                let os: Vec<SimOrder> = open
+                    .iter()
+                    .map(|i| SimOrder {
+                        size: orders[*i].1 * PIH,
+                        remaining: now.remaining[*i],
+                        rate_cap: None,
+                        waited: 0.0,
+                        routable: true,
+                    })
+                    .collect();
+                let free: Vec<Cand> = pool
+                    .iter()
+                    .filter(|c| !taken.contains(&c.rig))
+                    .cloned()
+                    .collect();
+                let mut eval = |s: &[Cand]| {
+                    let mut rigs = view.clone();
+                    for c in s {
+                        let r = &l[c.rig];
+                        rigs.push((
+                            SimRig {
+                                on: None,
+                                rate: r.ths * r.delivery() * TH,
+                            },
+                            PLAN_CONNECT,
+                            c.hours * HOUR,
+                        ));
+                    }
+                    let f = finish_times_windowed(os.clone(), rigs, 72.0 * HOUR, 20_000)
+                        .done
+                        .into_iter()
+                        .map(|d| d.unwrap_or(f64::INFINITY))
+                        .collect::<Vec<_>>();
+                    late_by(&sizes, &f, &deadlines)
+                };
+                cheapest_first(&w, &free, left, &mut eval)
+            }
+            Rule::Today => {
+                if (tk / CHECK).fract().abs() > 1e-9 {
+                    continue;
+                }
+                let owed: f64 = open.iter().map(|i| now.remaining[*i]).sum();
+                let need = owed / IN_TIME / TH;
+                let have: f64 = fixed.iter().map(|(_, e)| e / TH).sum::<f64>()
+                    + made
+                        .iter()
+                        .filter(|m| m.until > tk && m.at + PLAN_CONNECT > tk)
+                        .map(|m| l[m.c.rig].ths * l[m.c.rig].delivery())
+                        .sum::<f64>();
+                let mut gap = need - have;
+                // Rentals already mining are in the live rate.
+                gap -= made
+                    .iter()
+                    .filter(|m| m.until > tk && m.at + PLAN_CONNECT <= tk)
+                    .map(|m| m.true_rate / TH)
+                    .sum::<f64>();
+                split_gap(&w, gap, 6.0, left, &taken)
+            }
+        };
+        for c in new {
+            let r = &l[c.rig];
+            let shows = rng.next() >= NO_SHOW;
+            let rate = if shows {
+                r.ths * truth(r, &mut rng) * TH
+            } else {
+                0.0
+            };
+            made.push(Made {
+                from: tk + rng.range(CONNECT),
+                until: tk + c.hours * HOUR,
+                at: tk,
+                true_rate: rate,
+                c,
+            });
+        }
+    }
+    let end = replay(
+        sim_orders(None),
+        arrive.clone(),
+        true_rigs(&made),
+        30.0 * 86_400.0,
+        10_000_000,
+        true,
+    );
+    let mut st = DayStats {
+        orders: orders.len(),
+        rentals: made.len(),
+        ..Default::default()
+    };
+    let (mut first, mut small) = (Vec::new(), Vec::new());
+    for (i, (at, p)) in orders.iter().enumerate() {
+        let done = end.done[i].unwrap_or(f64::INFINITY);
+        st.in_time += (done - at <= IN_TIME) as u8 as f64;
+        if let Some(s) = end.started[i] {
+            first.push((s - at) / 60.0);
+        }
+        if *p < 30.0 {
+            small.push((done - at) / 60.0);
+        }
+    }
+    st.in_time /= orders.len().max(1) as f64;
+    st.first_med_min = pct(&mut first, 0.5);
+    st.first_p90_min = pct(&mut first, 0.9);
+    st.small_med_min = pct(&mut small, 0.5);
+    st.small_p90_min = pct(&mut small, 0.9);
+    st.rental_sats_day = made.iter().map(|m| m.c.cost).sum::<f64>() / days;
+    st.base_sats_day =
+        w.base.iter().map(|k| l[*k].cost(LANE_HOURS)).sum::<f64>() * 24.0 / LANE_HOURS;
+    // Idle hashrate mines to the default pool: base rigs over the days,
+    // rentals over their time, less what went on orders in that time.
+    let span = days * 86_400.0;
+    let mut within: Vec<Made> = Vec::new();
+    for m in &made {
+        within.push(Made {
+            c: m.c.clone(),
+            at: m.at,
+            from: m.from.min(span),
+            until: m.until.min(span),
+            true_rate: m.true_rate,
+        });
+    }
+    let by_end = replay(
+        sim_orders(None),
+        arrive.clone(),
+        true_rigs(&within),
+        span,
+        10_000_000,
+        false,
+    );
+    let mut idle = 0.0;
+    for k in 2..n_fixed {
+        idle += (fixed[k].0 * span - by_end.used[k]).max(0.0);
+    }
+    for (j, m) in within.iter().enumerate() {
+        let here = (m.until - m.from).max(0.0);
+        idle += (m.true_rate * here - by_end.used[n_fixed + j]).max(0.0);
+    }
+    st.earned_sats_day = idle / TH / 86_400.0 * HASHPRICE / days;
+    st
+}
+
+/// Average [`DayStats`] over seeds for each day type and setup.
+fn measure_days(
+    kinds: &[(&str, f64)],
+    days: f64,
+    seeds: &[u64],
+) -> Vec<(String, String, DayStats)> {
+    let l = listing();
+    let setups = [
+        ("half base, replay", true, Rule::Replay),
+        ("no base, replay", false, Rule::Replay),
+        ("half base, today's rule", true, Rule::Today),
+        ("no base, today's rule", false, Rule::Today),
+    ];
+    let mut out = Vec::new();
+    for (kind, per_day) in kinds {
+        for (name, with_base, rule) in setups {
+            let mut avg = DayStats::default();
+            for seed in seeds {
+                let orders = day_orders(*per_day, days, &mut Rng(*seed));
+                let s = run_days(&l, with_base, rule, &orders, days, seed ^ 0x9e37);
+                let k = seeds.len() as f64;
+                avg.orders += s.orders;
+                avg.in_time += s.in_time / k;
+                avg.first_med_min += s.first_med_min / k;
+                avg.first_p90_min += s.first_p90_min / k;
+                avg.small_med_min += s.small_med_min / k;
+                avg.small_p90_min += s.small_p90_min / k;
+                avg.rentals += s.rentals;
+                avg.rental_sats_day += s.rental_sats_day / k;
+                avg.base_sats_day += s.base_sats_day / k;
+                avg.earned_sats_day += s.earned_sats_day / k;
+            }
+            out.push((kind.to_string(), name.to_string(), avg));
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "measurement: cargo test -p hashu-proxy --release rent_days -- --ignored --nocapture"]
+fn rent_days() {
+    let kinds = [("quiet", 3.0), ("normal", 12.0), ("busy", 40.0)];
+    let seeds = [0x5eed, 0xbeef, 0xcafe];
+    println!("| day | setup | orders | in time | first share median / p90 min | small (<30 PiH) filled median / p90 min | rentals | rentals sats/day | base sats/day | idle earns sats/day | net sats/day |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
+    for (kind, name, s) in measure_days(&kinds, 3.0, &seeds) {
+        println!(
+            "| {kind} | {name} | {} | {:.0}% | {:.0} / {:.0} | {:.0} / {:.0} | {} | {:.0} | {:.0} | {:.0} | {:.0} |",
+            s.orders, s.in_time * 100.0, s.first_med_min, s.first_p90_min, s.small_med_min, s.small_p90_min,
+            s.rentals, s.rental_sats_day, s.base_sats_day, s.earned_sats_day,
+            s.rental_sats_day + s.base_sats_day - s.earned_sats_day
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,5 +1247,23 @@ mod tests {
         // A target no budget can meet still returns a best effort.
         let rows = measure(&[3.0], &[("huge", vec![30_000.0])], 2);
         assert!(rows.iter().all(|r| r.o.plan_late > 0.0));
+    }
+
+    #[test]
+    fn a_short_day_runs_every_setup() {
+        let rows = measure_days(&[("test", 6.0)], 0.5, &[7]);
+        assert_eq!(rows.len(), 4);
+        for (_, name, st) in &rows {
+            assert!((0.0..=1.0).contains(&st.in_time), "{name}");
+            assert!(
+                st.rental_sats_day >= 0.0 && st.earned_sats_day >= 0.0,
+                "{name}"
+            );
+            // Rentals stay within the daily cap (per half day here).
+            assert!(st.rental_sats_day * 0.5 <= DAILY_SATS, "{name}");
+        }
+        let with = |n: &str| &rows.iter().find(|r| r.1 == n).unwrap().2;
+        assert_eq!(with("no base, replay").base_sats_day, 0.0);
+        assert!(with("half base, replay").base_sats_day > 0.0);
     }
 }
