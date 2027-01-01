@@ -7,6 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+## 2027.101.1
+
 - #343 Checkout asks to agree to the Terms of Service; mine serves its terms at /terms.md
 - #345 Automatic renting: base rigs from half the daily budget, in doubling sizes
   - The other half covers waiting redemptions; says what budget would cover a gap
