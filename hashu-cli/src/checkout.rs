@@ -994,17 +994,9 @@ const ETA_WINDOW: Duration = Duration::from_secs(300);
 /// tools) it falls back to all accepted work over [`ETA_WINDOW`].
 fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
     let rig_queue = s.router.get().map(|r| r.rig_queue(None));
-    let (hashrate_hs, source, window) = if live.available {
-        (
-            Some(live.measured_ths * 1e12),
-            "operator_rigs",
-            hashu_proxy::router::RIG_RATE_TAU,
-        )
-    } else {
-        (s.meter.rate_over(ETA_WINDOW), "all_shares", ETA_WINDOW)
-    };
+    let (hashrate_hs, source, window) = live_rate(s, live);
     let planned = s.planned.get();
-    let extra_hs = planned.map_or(0.0, |p| (p.extra_ths)() * 1e12);
+    let available_hs = available_rate(s, hashrate_hs);
     let mut curve = s
         .router
         .get()
@@ -1019,7 +1011,7 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
         "hashrate_hs": hashrate_hs,
         // The hashrate now plus what the mine would rent with its unspent
         // budget (Auto purchase on); null when it would rent nothing.
-        "available_hashrate_hs": (extra_hs > 0.0).then(|| hashrate_hs.unwrap_or(0.0) + extra_hs),
+        "available_hashrate_hs": available_hs,
         // "operator_rigs": summed per-rig EWMA (window_s = its time
         // constant); "all_shares": every accepted share over window_s.
         "hashrate_source": source,
@@ -1047,6 +1039,40 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
         // Unix ms since every rig has been offline past DOWN_AFTER: the
         // mine refuses new redemptions until one reconnects. Null while up.
         "rigs_down_since_ms": s.rigs.as_ref().and_then(|r| r.down_since(None)),
+    })
+}
+
+/// The hashrate filling this mint's orders, H/s, where it comes from and
+/// over what window (see [`delivery_json`]).
+fn live_rate(s: &CheckoutState, live: &LiveView) -> (Option<f64>, &'static str, Duration) {
+    if live.available {
+        (
+            Some(live.measured_ths * 1e12),
+            "operator_rigs",
+            hashu_proxy::router::RIG_RATE_TAU,
+        )
+    } else {
+        (s.meter.rate_over(ETA_WINDOW), "all_shares", ETA_WINDOW)
+    }
+}
+
+/// `live_hs` plus what the mine would rent with its unspent budget (Auto
+/// purchase on), H/s; `None` when it would rent nothing.
+fn available_rate(s: &CheckoutState, live_hs: Option<f64>) -> Option<f64> {
+    let extra_hs = s.planned.get().map_or(0.0, |p| (p.extra_ths)() * 1e12);
+    (extra_hs > 0.0).then(|| live_hs.unwrap_or(0.0) + extra_hs)
+}
+
+/// What anyone may see of the mine's status: its build and how much
+/// hashrate it has now and could have (no redemptions, counts or sizes).
+pub(crate) fn public_status_json(s: &CheckoutState) -> Value {
+    let cap = s.controls.capacity.snapshot(hashu_mint::capacity::now_ms());
+    let (hashrate_hs, _, _) = live_rate(s, &cap.live);
+    json!({
+        "version": hashu_core::build::VERSION,
+        "commit": hashu_core::build::GIT_COMMIT,
+        "hashrate_hs": hashrate_hs,
+        "available_hashrate_hs": available_rate(s, hashrate_hs),
     })
 }
 

@@ -166,7 +166,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
@@ -1541,15 +1541,29 @@ pub fn router(state: Arc<OperatorState>) -> axum::Router {
         ))
 }
 
-/// `GET /status`: the control API's status. Without an operator session
-/// (the public `/control/status` route the MDK app polls) each redemption
-/// leaves out its pool and worker, which name the buyer's pool account.
+/// `GET /status`: the control API's status. Without an operator session:
+/// through a reverse proxy (it sets `X-Forwarded-For`; the public
+/// `/control/status` and `/operator/status` routes), only the build and
+/// the live and available hashrate ([`crate::checkout::public_status_json`]),
+/// nothing about redemptions; straight to the control port (the deploy
+/// script's wait, the bundled MDK app) the whole status, with each
+/// redemption's pool and worker left out, which name the buyer's pool
+/// account.
 async fn public_status(
     State(s): State<Arc<OperatorState>>,
     authed: Option<axum::Extension<crate::operator_auth::Authed>>,
+    headers: HeaderMap,
 ) -> Response {
+    let authed = authed.is_some_and(|a| a.0 .0);
+    if !authed && headers.contains_key("x-forwarded-for") {
+        return (
+            StatusCode::OK,
+            Json(crate::checkout::public_status_json(&s.checkout)),
+        )
+            .into_response();
+    }
     let (code, mut v) = control_route("GET", "/status", &[], &s.control);
-    if !authed.is_some_and(|a| a.0 .0) {
+    if !authed {
         redact_status(&mut v);
     }
     let code = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
