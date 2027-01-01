@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #364 Tests: locked trades between wallets (claim with preimage, refund after lock time)
+  - Across an epoch switch and inside a future epoch
+
 ## 2027.101.6
 
 - #361 Public info no longer shows rented TH/s or when rentals end

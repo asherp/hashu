@@ -1229,3 +1229,254 @@ async fn an_invoice_minted_after_the_switch_gets_the_new_epoch() {
     let v = h.get("/v1/hashu/epochs").await;
     assert_eq!(v["sales_closed"], false, "the new epoch sells");
 }
+
+/// Keys of keyset `id`, as a wallet reads them (NUT-01), past and future
+/// epochs included.
+async fn keys_of(h: &Harness, id: cdk::nuts::Id) -> cdk::nuts::Keys {
+    let v = h.get(&format!("/v1/keys/{id}")).await;
+    serde_json::from_value::<KeySet>(v["keysets"][0].clone())
+        .unwrap()
+        .keys
+}
+
+/// Swap `inputs` for `outputs` over HTTP: the new proofs, or the mine's
+/// error body.
+async fn swap_for(
+    h: &Harness,
+    inputs: &cdk::nuts::Proofs,
+    outputs: &PreMintSecrets,
+) -> Result<cdk::nuts::Proofs, serde_json::Value> {
+    let r = h
+        .http
+        .post(format!("{}/v1/swap", h.url))
+        .json(&serde_json::json!({ "inputs": inputs, "outputs": outputs.blinded_messages() }))
+        .send()
+        .await
+        .unwrap();
+    let ok = r.status().is_success();
+    let body: serde_json::Value = r.json().await.unwrap();
+    if !ok {
+        return Err(body);
+    }
+    let sigs: Vec<BlindSignature> = serde_json::from_value(body["signatures"].clone()).unwrap();
+    let keys = keys_of(h, outputs.keyset_id).await;
+    Ok(cdk::dhke::construct_proofs(sigs, outputs.rs(), outputs.secrets(), &keys).unwrap())
+}
+
+/// Plain outputs of `tih` on `keyset`.
+fn plain(keyset: cdk::nuts::Id, tih: u64) -> PreMintSecrets {
+    PreMintSecrets::random(
+        keyset,
+        Amount::from(tih),
+        &SplitTarget::default(),
+        &(0, denoms()).into(),
+    )
+    .unwrap()
+}
+
+/// A locked trade's outputs (NUT-14): spendable by `buyer` with
+/// `preimage`, or by `seller` once `locktime` (unix seconds) has passed.
+fn trade_lock(
+    keyset: cdk::nuts::Id,
+    tih: u64,
+    preimage: &str,
+    buyer: cdk::nuts::PublicKey,
+    seller: cdk::nuts::PublicKey,
+    locktime: u64,
+) -> PreMintSecrets {
+    // Built by hand: Conditions::new refuses a lock time already past,
+    // which the refund checks need.
+    let conditions = cdk::nuts::Conditions {
+        locktime: Some(locktime),
+        pubkeys: Some(vec![buyer]),
+        refund_keys: Some(vec![seller]),
+        num_sigs: None,
+        sig_flag: cdk::nuts::SigFlag::SigInputs,
+        num_sigs_refund: None,
+    };
+    PreMintSecrets::with_conditions(
+        keyset,
+        Amount::from(tih),
+        &SplitTarget::default(),
+        &cdk::nuts::SpendingConditions::new_htlc(preimage.into(), Some(conditions)).unwrap(),
+        &(0, denoms()).into(),
+    )
+    .unwrap()
+}
+
+/// `proofs` with `key`'s signature, and `preimage` when given.
+fn witnessed(
+    proofs: &cdk::nuts::Proofs,
+    key: &cdk::nuts::SecretKey,
+    preimage: Option<&str>,
+) -> cdk::nuts::Proofs {
+    proofs
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            if let Some(pre) = preimage {
+                p.add_preimage(pre.into());
+            }
+            p.sign_p2pk(key.clone()).unwrap();
+            p
+        })
+        .collect()
+}
+
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Locked trades between two wallets (NUT-14 with a refund key) hold
+/// across an epoch switch and inside a future epoch: the buyer claims with
+/// the invoice's preimage and their key, the seller takes the hashes back
+/// after the lock time, and only one of the two is ever signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_trades_hold_across_epochs() {
+    let h = harness().await;
+    h.sync().await;
+    let k10 = h.active();
+    let buyer = cdk::nuts::SecretKey::generate();
+    let seller = cdk::nuts::SecretKey::generate();
+    let preimage = hex::encode(rand::random::<[u8; 32]>());
+    let soon = now_s() + 3600;
+    let past = now_s() - 60;
+
+    // Epoch 10: the seller locks three lots, one still locked and two whose
+    // lock time has passed.
+    let wallet = h.wallet().await;
+    let mut lots = Vec::new();
+    for locktime in [soon, past, past] {
+        let bought = buy(&wallet, 1024).await;
+        let out = trade_lock(
+            k10,
+            1024,
+            &preimage,
+            buyer.public_key(),
+            seller.public_key(),
+            locktime,
+        );
+        lots.push(swap_for(&h, &bought, &out).await.unwrap());
+    }
+    let [trade, lapsed, raced]: [cdk::nuts::Proofs; 3] = lots.try_into().unwrap();
+
+    // Before the lock time: the preimage without the buyer's key, the
+    // buyer's key without the preimage, a wrong preimage and the seller's
+    // refund are all refused.
+    let mut bare_preimage = trade.clone();
+    for p in bare_preimage.iter_mut() {
+        p.add_preimage(preimage.clone());
+    }
+    let wrong = hex::encode(rand::random::<[u8; 32]>());
+    for (what, inputs) in [
+        ("preimage only", bare_preimage),
+        ("key only", witnessed(&trade, &buyer, None)),
+        ("wrong preimage", witnessed(&trade, &buyer, Some(&wrong))),
+        ("early refund", witnessed(&trade, &seller, None)),
+    ] {
+        assert!(
+            swap_for(&h, &inputs, &plain(k10, 1024)).await.is_err(),
+            "{what} was signed"
+        );
+    }
+
+    // The epoch ends while the lots are locked.
+    h.epochs.set_clock(tip_in(11));
+    h.sync().await;
+    let k11 = h.active();
+    assert_ne!(k11, k10);
+
+    // The buyer claims into the new epoch.
+    let claimed = swap_for(
+        &h,
+        &witnessed(&trade, &buyer, Some(&preimage)),
+        &plain(k11, 1024),
+    )
+    .await
+    .unwrap();
+    assert!(claimed.iter().all(|p| p.keyset_id == k11));
+    h.mint.verify_proofs(claimed).await.unwrap();
+
+    // The seller takes a lapsed lot back into the new epoch; someone
+    // else's key can't.
+    let stranger = cdk::nuts::SecretKey::generate();
+    assert!(
+        swap_for(&h, &witnessed(&lapsed, &stranger, None), &plain(k11, 1024))
+            .await
+            .is_err()
+    );
+    let refunded = swap_for(&h, &witnessed(&lapsed, &seller, None), &plain(k11, 1024))
+        .await
+        .unwrap();
+    h.mint.verify_proofs(refunded).await.unwrap();
+
+    // After the lock time both sides can spend: a claim and a refund sent
+    // at once, exactly one is signed.
+    let (claim_out, refund_out) = (plain(k11, 1024), plain(k11, 1024));
+    let claim_in = witnessed(&raced, &buyer, Some(&preimage));
+    let refund_in = witnessed(&raced, &seller, None);
+    let (a, b) = futures::join!(
+        swap_for(&h, &claim_in, &claim_out),
+        swap_for(&h, &refund_in, &refund_out)
+    );
+    assert!(a.is_ok() != b.is_ok(), "claim {a:?}, refund {b:?}");
+    let lost = a.err().or(b.err()).unwrap();
+    assert!(
+        [11001, 11002].contains(&lost["code"].as_u64().unwrap()),
+        "{lost}"
+    );
+
+    // A future epoch: vouchers dated to epoch 13 trade inside it before it
+    // starts, under the same rules.
+    let w2 = h.wallet().await;
+    buy(&w2, 2048).await;
+    let (_, forward) = h.convert(&w2, 13.into(), 2048).await;
+    let k13 = forward[0].keyset_id;
+    let locked_out = trade_lock(
+        k13,
+        2048,
+        &preimage,
+        buyer.public_key(),
+        seller.public_key(),
+        soon,
+    );
+    let locked = swap_for(&h, &forward, &locked_out).await.unwrap();
+    assert!(locked.iter().all(|p| p.keyset_id == k13));
+    for (what, inputs) in [
+        ("key only", witnessed(&locked, &buyer, None)),
+        ("early refund", witnessed(&locked, &seller, None)),
+    ] {
+        assert!(
+            swap_for(&h, &inputs, &plain(k13, 2048)).await.is_err(),
+            "{what} was signed in epoch 13"
+        );
+    }
+    let claim = witnessed(&locked, &buyer, Some(&preimage));
+    // The claim can't leave epoch 13 early...
+    let e = swap_for(&h, &claim, &plain(k11, 2048)).await.unwrap_err();
+    assert_eq!(e["code"], hashu_cli::epochs::FUTURE_EPOCH_CODE, "{e}");
+    // ...and stays in it.
+    let held = swap_for(&h, &claim, &plain(k13, 2048)).await.unwrap();
+    assert!(held.iter().all(|p| p.keyset_id == k13));
+
+    // A lapsed lock inside epoch 13 goes back to the seller, in epoch 13.
+    let w3 = h.wallet().await;
+    buy(&w3, 1024).await;
+    let (_, forward) = h.convert(&w3, 13.into(), 1024).await;
+    let out = trade_lock(
+        k13,
+        1024,
+        &preimage,
+        buyer.public_key(),
+        seller.public_key(),
+        past,
+    );
+    let lapsed = swap_for(&h, &forward, &out).await.unwrap();
+    let back = swap_for(&h, &witnessed(&lapsed, &seller, None), &plain(k13, 1024))
+        .await
+        .unwrap();
+    assert!(back.iter().all(|p| p.keyset_id == k13));
+}
