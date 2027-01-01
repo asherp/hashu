@@ -411,6 +411,28 @@ impl State {
         r
     }
 
+    /// Count redemption rental `r`, just rented, in the last backlog check,
+    /// so it stops showing the gap `r` fills until the next check. Lane
+    /// rentals are counted there already (as proposals).
+    pub fn count_in_check(&mut self, s: &Settings, r: &Rental) {
+        let Some(c) = self.last_check.as_mut() else {
+            return;
+        };
+        if r.purpose != Purpose::Extra || r.start_ms < c.at_ms {
+            return;
+        }
+        let window_ms = s.finish_within_hours * HOUR_MS as f64;
+        let span = r.end_ms.saturating_sub(r.start_ms) as f64;
+        c.have_ths += r.ths * r.delivery * (span / window_ms).min(1.0);
+        let gap = (c.need_ths - c.have_ths).max(0.0);
+        c.budget_for_gap_sats = c
+            .budget_for_gap_sats
+            .filter(|_| gap > 0.01 && c.gap_ths > 0.0)
+            .map(|b| (b as f64 * gap / c.gap_ths).ceil() as u64)
+            .filter(|b| *b > s.max_sats_per_day);
+        c.gap_ths = gap;
+    }
+
     /// Record that MRR refused proposal `r`; it leaves the proposals.
     pub fn failed(&mut self, now: u64, r: &Rental, error: String) {
         self.proposals
@@ -1831,6 +1853,91 @@ mod tests {
             "15 min passed"
         );
         assert!(!rents(&e3).is_empty());
+    }
+
+    #[test]
+    fn a_rented_extra_counts_in_the_last_check_at_once() {
+        let s = Settings { lanes: 0, ..on() };
+        let mut st = State::default();
+        let inp = Inputs {
+            backlog_tih: 100.0 * 1e12 * 6.0 * 3_600.0 / TIH,
+            live_ths: 4.0,
+            ..Default::default()
+        };
+        let e = step(&s, &mut st, 0, &inp, &market(), &mut namer());
+        let gap = st.last_check.as_ref().unwrap().gap_ths;
+        assert!(gap > 90.0, "{gap}");
+        let r = rents(&e)[0].clone();
+        let lane = Rental {
+            purpose: Purpose::Lane { lane: 0 },
+            ..r.clone()
+        };
+        let done = st.rented(HOUR_MS, r.clone());
+        st.count_in_check(&s, &done);
+        let c = st.last_check.clone().unwrap();
+        let got = r.ths * r.delivery * (r.hours / s.finish_within_hours).min(1.0);
+        assert!((c.have_ths - (4.0 + got)).abs() < 1e-9, "{c:?}");
+        assert!((c.gap_ths - (gap - got)).abs() < 1e-9, "{c:?}");
+        // Lane rentals were counted as proposals; one from before the
+        // check is in its live hashrate.
+        st.count_in_check(&s, &lane);
+        let old = Rental {
+            start_ms: 0,
+            ..done.clone()
+        };
+        st.last_check.as_mut().unwrap().at_ms = 1;
+        st.count_in_check(&s, &old);
+        assert_eq!(st.last_check.as_ref().unwrap().have_ths, c.have_ths);
+        // Filled: no gap and no budget hint left.
+        st.last_check.as_mut().unwrap().budget_for_gap_sats = Some(u64::MAX / 2);
+        st.last_check.as_mut().unwrap().need_ths = c.have_ths + 0.001;
+        st.last_check.as_mut().unwrap().gap_ths = 0.001 + got;
+        st.count_in_check(&s, &done);
+        let c = st.last_check.unwrap();
+        assert_eq!(c.gap_ths, 0.0);
+        assert_eq!(c.budget_for_gap_sats, None);
+        // No check yet: nothing to count.
+        State::default().count_in_check(&s, &done);
+    }
+
+    #[test]
+    fn a_partly_filled_gap_scales_the_budget_hint() {
+        let s = on();
+        let mut st = State {
+            last_check: Some(Check {
+                at_ms: 0,
+                backlog_tih: 0.0,
+                need_ths: 10.0,
+                have_ths: 0.0,
+                gap_ths: 10.0,
+                budget_for_gap_sats: Some(s.max_sats_per_day * 4),
+            }),
+            ..Default::default()
+        };
+        let r = Rental {
+            purpose: Purpose::Extra,
+            ths: 5.0,
+            delivery: 1.0,
+            hours: s.finish_within_hours,
+            start_ms: 0,
+            end_ms: (s.finish_within_hours * HOUR_MS as f64) as u64,
+            ..rents(&step(
+                &s,
+                &mut State::default(),
+                0,
+                &Inputs {
+                    backlog_tih: 1e6,
+                    ..Default::default()
+                },
+                &market(),
+                &mut namer(),
+            ))[0]
+                .clone()
+        };
+        st.count_in_check(&s, &r);
+        let c = st.last_check.unwrap();
+        assert_eq!(c.gap_ths, 5.0);
+        assert_eq!(c.budget_for_gap_sats, Some(s.max_sats_per_day * 2));
     }
 
     #[test]

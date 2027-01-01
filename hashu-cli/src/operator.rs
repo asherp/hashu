@@ -1287,14 +1287,21 @@ impl ControlledPricer {
 
     /// What `amount_tih` would cost now, ignoring a pause.
     pub fn quote(&self, amount_tih: u64) -> Result<u64, PricingError> {
+        self.quote_as(amount_tih, amount_tih)
+    }
+
+    /// What `amount_tih` would cost at the price of a purchase of
+    /// `priced_as` TiH (the planned price depends on purchase size).
+    fn quote_as(&self, amount_tih: u64, priced_as: u64) -> Result<u64, PricingError> {
         let base = self.inner.price(amount_tih)?;
         if self.follows_hashprice && self.controls.price_mode() == PriceMode::Fixed {
             return Ok(base.max(1));
         }
         let factor = (1.0 + self.controls.markup_bps() as f64 / 10_000.0)
-            * self.planned_ratio(amount_tih).unwrap_or(1.0);
-        // Rounded off a hair first, so float noise doesn't add a sat.
-        let price = ((base as f64 * factor * 1e9).round() / 1e9).ceil();
+            * self.planned_ratio(priced_as).unwrap_or(1.0);
+        // Less a hair first, so float noise doesn't add a sat.
+        let exact = base as f64 * factor;
+        let price = (exact - exact.abs() * 1e-12).ceil();
         if !price.is_finite() || price >= u64::MAX as f64 {
             return Err(PricingError::Overflow(amount_tih));
         }
@@ -1410,6 +1417,53 @@ impl TihPricer for ControlledPricer {
 /// the sats for 1,000 PiH are the msat for one (#90).
 pub fn msat_per_pih(sats: &ControlledPricer) -> Option<u64> {
     sats.quote(1_000 * TIH_PER_PIH).ok()
+}
+
+/// The Lightning price by purchase size, from a pricer that bills sats:
+/// `[{ "up_to_tih": n | null, "msat_per_pih": m }]`, smallest first. A
+/// purchase pays the first tier whose `up_to_tih` is at least its amount
+/// (the last, `null`, has no cap). One tier unless the price is planned
+/// ([`PriceMode::Planned`]); empty with no price.
+pub fn msat_tiers(sats: &ControlledPricer) -> Vec<Value> {
+    tiers(sats, 1_000, "msat_per_pih", |q| json!(q))
+}
+
+/// [`msat_tiers`] for a stablecoin rail, from a pricer that bills
+/// micro-dollars: `[{ "up_to_tih", "usdt_per_pih" }]`.
+pub fn usdt_tiers(micro: &ControlledPricer) -> Vec<Value> {
+    tiers(micro, 1_000_000, "usdt_per_pih", |q| json!(q as f64 / 1e12))
+}
+
+/// Price tiers: `pih` PiH quoted at each planned size (so the quote is
+/// the price per PiH in the rail's unit), merged where equal.
+fn tiers(p: &ControlledPricer, pih: u64, key: &str, price: fn(u64) -> Value) -> Vec<Value> {
+    let at = |tih: u64| p.quote_as(pih * TIH_PER_PIH, tih).ok();
+    let mut tiers: Vec<(u64, u64)> = Vec::new();
+    let planned = p.follows_hashprice && p.controls.price_mode() == PriceMode::Planned;
+    if planned {
+        for size in hashu_mint::autorent::PRICE_SIZES_PIH {
+            let tih = size as u64 * TIH_PER_PIH;
+            let Some(q) = at(tih) else {
+                return Vec::new();
+            };
+            match tiers.last_mut() {
+                Some(last) if last.1 == q => last.0 = tih,
+                _ => tiers.push((tih, q)),
+            }
+        }
+    } else if let Some(q) = at(1_000 * TIH_PER_PIH) {
+        tiers.push((u64::MAX, q));
+    }
+    let n = tiers.len();
+    tiers
+        .into_iter()
+        .enumerate()
+        .map(|(i, (up_to, q))| {
+            let mut t = json!({ "up_to_tih": (i + 1 < n).then_some(up_to) });
+            t[key] = price(q);
+            t
+        })
+        .collect()
 }
 
 /// Current stablecoin price in dollars per PiH, from a pricer that bills
@@ -4268,6 +4322,55 @@ mod tests {
         assert!((at(&o).unwrap() - 650.0).abs() < 1e-6);
         c.set_price(Some(PriceMode::Fixed), None).unwrap();
         assert!((at(&o).unwrap() - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn price_tiers_by_purchase_size() {
+        let c = Arc::new(MintControls::new(0));
+        c.capacity.set_limit(Some(false));
+        c.set_price(Some(PriceMode::Planned), Some(500.0)).unwrap();
+        // Flat(1): 1 sat per TiH, so 1,000 PiH quotes 1,024,000.
+        let p = ControlledPricer::new(Arc::new(Flat(1)), c.clone());
+        let micro = ControlledPricer::new(Arc::new(Flat(1)), c.clone());
+        // No planner: one tier, no cap.
+        assert_eq!(
+            msat_tiers(&p),
+            vec![json!({ "up_to_tih": null, "msat_per_pih": 1_024_000 })]
+        );
+        // Twice the price up to 64 PiH, the same as now above.
+        c.set_planned_price(Arc::new(|tih| {
+            Some(if tih <= 64.0 * 1024.0 { 1_000.0 } else { 500.0 })
+        }));
+        assert_eq!(
+            msat_tiers(&p),
+            vec![
+                json!({ "up_to_tih": 64 * 1024, "msat_per_pih": 2_048_000 }),
+                json!({ "up_to_tih": null, "msat_per_pih": 1_024_000 }),
+            ]
+        );
+        assert_eq!(
+            usdt_tiers(&micro)[0]["usdt_per_pih"],
+            json!(2_048_000_000.0 / 1e12)
+        );
+        // A tier's price is what a quote of that size pays per PiH.
+        assert_eq!(p.quote(64 * 1024).unwrap(), 2 * 64 * 1024);
+        assert_eq!(p.quote(65 * 1024).unwrap(), 65 * 1024);
+        // A rail with its own price, or another mode: one tier.
+        let own = ControlledPricer::own_price(Arc::new(Flat(1)), c.clone());
+        assert_eq!(usdt_tiers(&own).len(), 1);
+        c.set_price(Some(PriceMode::Rental), None).unwrap();
+        assert_eq!(msat_tiers(&p).len(), 1);
+        // No price at all: none.
+        let none = ControlledPricer::new(Arc::new(NoPrice), c);
+        assert!(msat_tiers(&none).is_empty());
+    }
+
+    #[derive(Debug)]
+    struct NoPrice;
+    impl TihPricer for NoPrice {
+        fn price(&self, _: u64) -> Result<u64, PricingError> {
+            Err(PricingError::Paused)
+        }
     }
 
     #[test]

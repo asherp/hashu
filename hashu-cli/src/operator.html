@@ -2649,13 +2649,20 @@ function arBase (d) {
   const r = (x) => (x < 10 ? x.toFixed(1) : String(Math.round(x)))
   return `${sizes.map(r).join(' + ')} TH/s, ${d.settings.lane_hours} h each`
 }
-// Every running rental on the account, and how many the mine made.
+// Every running rental on the account.
 function arRunning (d) {
   const live = (d.rentals || []).filter((x) => !x.ended)
   const ths = live.reduce((a, x) => a + (x.ths || 0), 0)
-  const mine = (d.running || []).length
-  return `${fmtThs(ths)} TH/s on ${live.length} rental${live.length === 1 ? '' : 's'}` +
-    (live.length ? `, ${mine} by the mine` : '')
+  return `${fmtThs(ths)} TH/s on ${live.length} rental${live.length === 1 ? '' : 's'}`
+}
+// "Placed" row: running rentals by who placed them, "1 auto, 0 manual"
+// (plus those from before the mine recorded it). None running: no row.
+function arPlacedCounts (d) {
+  const live = (d.rentals || []).filter((x) => !x.ended)
+  if (!live.length) return []
+  const n = (p) => live.filter((x) => x.placed === p).length
+  const unknown = n(undefined)
+  return [['Placed', `${n('auto')} auto, ${n('manual')} manual` + (unknown ? `, ${unknown} unknown` : '')]]
 }
 // Hashes for sale against the unspent budget (counted only with Auto
 // purchase on).
@@ -2685,6 +2692,7 @@ function renderAutorent () {
   $('ar-kv').innerHTML = kv([
     ['Base', arBase(d)],
     ['Running', arRunning(d)],
+    ...arPlacedCounts(d),
     ['Spent, 24 h', `${d.spent_24h_sats.toLocaleString()} of ${s.max_sats_per_day.toLocaleString()} sats`],
     ...arForSale(d),
     ['Last check', !c ? '—' : `${HashuAmount.fmtHashes(c.backlog_tih)} waiting · needs ${fmtThs(c.need_ths)} TH/s, has ${fmtThs(c.have_ths)}` +

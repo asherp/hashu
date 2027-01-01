@@ -923,7 +923,11 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         // Prices per PiH (2^50 hashes = 1,024 TiH, #90), plus the same
         // Lightning price in sats per TH/s per day for comparison.
         "msat_per_pih": s.sats.as_deref().and_then(crate::operator::msat_per_pih),
+        // The Lightning price by purchase size (one tier unless priced
+        // from planned rentals): `[{up_to_tih, msat_per_pih}]`.
+        "price_tiers": s.sats.as_deref().map(crate::operator::msat_tiers).unwrap_or_default(),
         "usdt_per_pih": s.usdt.as_deref().and_then(crate::operator::usdt_per_pih),
+        "usdt_price_tiers": s.usdt.as_deref().map(crate::operator::usdt_tiers).unwrap_or_default(),
         "sats_per_th_day": s.sats.as_deref().and_then(crate::operator::msat_per_pih).map(|m| hashu_core::denom::sats_per_th_day(m as f64)),
         "tih_per_pih": hashu_core::denom::TIH_PER_PIH,
         "tih_per_thh": hashu_core::denom::TIH_PER_THH,
