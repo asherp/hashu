@@ -278,7 +278,10 @@ function showRate(i) {
   const queue = d.hashrate_hs > 0
     ? (n ? `redeeming: ${fmtHashes(d.queue_tih || 0)} to go` : 'idle, ready to redeem')
     : 'no rigs connected';
-  $('s-rate').innerHTML = `${r.v} <small>${r.u}</small><div class="sub">${avg}</div><div class="sub">${queue}</div>`;
+  // What the mine could bring online with its rental budget (Auto purchase).
+  const a = d.available_hashrate_hs > d.hashrate_hs ? fmtRate(d.available_hashrate_hs) : null;
+  const avail = a ? ` <small>(${a.v} ${a.u} available)</small>` : '';
+  $('s-rate').innerHTML = `${r.v} <small>${r.u}</small>${avail}<div class="sub">${avg}</div><div class="sub">${queue}</div>`;
   $('s-rate').title = `${fmt(d.hashrate_hs / 1e12, 3)} TH/s`;
 }
 

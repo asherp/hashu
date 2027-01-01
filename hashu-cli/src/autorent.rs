@@ -514,6 +514,31 @@ impl AutoRent {
             .for_sale_tih(&g.saved.settings, now, 2 * EVERY.as_millis() as u64)
     }
 
+    /// TH/s the budget would bring online ([`autorent::State::for_sale_ths`]),
+    /// on top of the rigs mining now: 0 whenever [`Self::for_sale_tih`] is.
+    pub fn for_sale_ths(&self, now: u64) -> f64 {
+        let g = self.inner.lock().unwrap();
+        if self.for_sale_in(&g, now) <= 0.0 {
+            return 0.0;
+        }
+        g.saved
+            .state
+            .for_sale_ths(&g.saved.settings, now, 2 * EVERY.as_millis() as u64)
+    }
+
+    /// Seconds until a redemption of `tih` opened now is filled, counting
+    /// the rentals the mine would make for it
+    /// ([`autorent::PriceCurve::finish_s`]). `None` unless Auto purchase
+    /// is on (only then does it rent without asking) and the curve is
+    /// fresh, not paused, and covers `tih`.
+    pub fn planned_finish_s(&self, tih: f64, now: u64) -> Option<f64> {
+        let g = self.inner.lock().unwrap();
+        if !g.saved.settings.auto || g.paused_until.is_some_and(|t| t > now) {
+            return None;
+        }
+        self.fresh_curve(&g, now)?.finish_s(tih)
+    }
+
     /// Rent proposal `worker` on MRR now: the operator confirmed it
     /// ([`Placed::Manual`]) or Auto purchase did ([`Placed::Auto`]).
     pub async fn rent(&self, worker: &str, by: Placed) -> Result<Value, String> {
@@ -1009,6 +1034,17 @@ mod tests {
         assert!((p / want - 1.0).abs() < 0.01, "{p} vs {want}");
         let curve = &a.status(now)["price_curve"];
         assert_eq!(curve["points"].as_array().unwrap().len(), 16);
+        // The ETA counts that rental only with Auto purchase on.
+        assert_eq!(a.planned_finish_s(tih, now), None);
+        let mut on = pool();
+        on["auto"] = json!(true);
+        a.set(&on).unwrap();
+        a.tick(now, &inp, &m);
+        let eta = a.planned_finish_s(tih, now).unwrap();
+        assert!(eta > 0.0 && eta < 6.0 * 3_600.0, "{eta}");
+        a.inner.lock().unwrap().paused_until = Some(now + 1);
+        assert_eq!(a.planned_finish_s(tih, now), None);
+        a.inner.lock().unwrap().paused_until = None;
         // Stale or failed: none.
         assert_eq!(
             a.planned_msat_per_pih(tih, now + 3 * EVERY.as_millis() as u64),
@@ -1057,12 +1093,14 @@ mod tests {
             println!("waiting {waiting} PiH: {:?}", t.elapsed());
             for p in c.points {
                 println!(
-                    "{:>8} PiH  {:>8}  {} rigs {:.0} TH/s {} sats",
+                    "{:>8} PiH  {:>8}  {} rigs {:.0} TH/s {} sats  done in {}",
                     p.tih / 1_024.0,
                     p.msat_per_pih.map_or("-".into(), |m| format!("{m:.0}")),
                     p.rigs,
                     p.ths,
-                    p.cost_sats
+                    p.cost_sats,
+                    p.finish_s
+                        .map_or("-".into(), |s| format!("{:.0} min", s / 60.0))
                 );
             }
         }
@@ -1107,14 +1145,20 @@ mod tests {
         let tih = a.for_sale_tih(now);
         assert!(tih > 0.0);
         assert_eq!(a.status(now)["for_sale_tih"].as_f64(), Some(tih));
+        // It would bring the rig online at what it delivers.
+        let ths = a.for_sale_ths(now);
+        assert!((ths - 100.0 * m[0].delivery(&Settings::default())).abs() < 1e-9);
         // Two passes old: not counted.
         assert_eq!(a.for_sale_tih(now + 3 * EVERY.as_millis() as u64), 0.0);
+        assert_eq!(a.for_sale_ths(now + 3 * EVERY.as_millis() as u64), 0.0);
         // A failed pass or a pause after a refusal stops it.
         a.failed("MRR listing: down".into());
         assert_eq!(a.for_sale_tih(now), 0.0);
+        assert_eq!(a.for_sale_ths(now), 0.0);
         a.tick(now, &inp, &m);
         a.inner.lock().unwrap().paused_until = Some(now + 1);
         assert_eq!(a.for_sale_tih(now), 0.0);
+        assert_eq!(a.for_sale_ths(now), 0.0);
     }
 
     #[test]

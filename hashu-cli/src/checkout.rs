@@ -292,6 +292,16 @@ pub struct Seller {
     pub terms_url: Option<String>,
 }
 
+/// What the mine's rentals would add to delivery (Auto purchase; see
+/// [`crate::autorent::AutoRent`]).
+pub struct Planned {
+    /// TH/s the unspent budget would bring online (0: none).
+    pub extra_ths: Box<dyn Fn() -> f64 + Send + Sync>,
+    /// Seconds until a redemption of that many TiH opened now is filled,
+    /// with the rentals the mine would make for it.
+    pub finish_s: Box<dyn Fn(f64) -> Option<f64> + Send + Sync>,
+}
+
 pub struct CheckoutState {
     /// URL the throwaway wallets reach the mint on (loopback).
     pub internal_url: String,
@@ -322,6 +332,9 @@ pub struct CheckoutState {
     /// The proxy router, once built: when waiting orders should get a
     /// rig (see [`hashu_proxy::router::RigQueue`]).
     pub router: std::sync::OnceLock<Arc<hashu_proxy::router::Router>>,
+    /// What Auto purchase would add, once the mine plans rentals: see
+    /// [`Planned`].
+    pub planned: std::sync::OnceLock<Planned>,
     /// The on-chain rail, when on: where each order's payment stands.
     pub onchain: Option<OnchainPayments>,
     /// The mine's epochs, when on: payment requests refuse vouchers dated
@@ -379,6 +392,7 @@ impl CheckoutState {
             redeem_pools: Default::default(),
             rigs: None,
             router: std::sync::OnceLock::new(),
+            planned: std::sync::OnceLock::new(),
             onchain: None,
             epochs: None,
             redeem_requests: Default::default(),
@@ -996,8 +1010,23 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
     } else {
         (s.meter.rate_over(ETA_WINDOW), "all_shares", ETA_WINDOW)
     };
+    let planned = s.planned.get();
+    let extra_hs = planned.map_or(0.0, |p| (p.extra_ths)() * 1e12);
+    let mut curve = s
+        .router
+        .get()
+        .map(|r| finish_curve(r, s.min_redeem_tih, CURVE_MAX_TIH))
+        .unwrap_or_default();
+    if let Some(p) = planned {
+        with_rentals(&mut curve, s.min_redeem_tih, CURVE_MAX_TIH, |tih| {
+            (p.finish_s)(tih)
+        });
+    }
     json!({
         "hashrate_hs": hashrate_hs,
+        // The hashrate now plus what the mine would rent with its unspent
+        // budget (Auto purchase on); null when it would rent nothing.
+        "available_hashrate_hs": (extra_hs > 0.0).then(|| hashrate_hs.unwrap_or(0.0) + extra_hs),
         // "operator_rigs": summed per-rig EWMA (window_s = its time
         // constant); "all_shares": every accepted share over window_s.
         "hashrate_source": source,
@@ -1020,7 +1049,9 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
         // comes in, under the router's rules (whole rigs, turns, shares
         // by size). Amounts double from the smallest redemption; it stops where there is no estimate. Read an amount's ETA off it by interpolating. Empty
         // without a router or rigs.
-        "finish_curve": s.router.get().map(|r| finish_curve(r, s.min_redeem_tih, CURVE_MAX_TIH)).unwrap_or_default(),
+        // With Auto purchase on, each point counts the rigs the mine would
+        // rent for that redemption.
+        "finish_curve": curve,
         // Unix ms since every rig has been offline past DOWN_AFTER: the
         // mine refuses new redemptions until one reconnects. Null while up.
         "rigs_down_since_ms": s.rigs.as_ref().and_then(|r| r.down_since(None)),
@@ -1062,6 +1093,37 @@ fn curve_points(
         .zip(finishes(&hashes))
         .map_while(|(a, f)| Some([*a as f64, f?]))
         .collect()
+}
+
+/// Takes the sooner of each `curve` point and `planned` (seconds with the
+/// rentals the mine would make for that many TiH), and adds points
+/// `planned` reaches past the curve's end (no rigs now, or too slow).
+fn with_rentals(
+    curve: &mut Vec<[f64; 2]>,
+    min_tih: u64,
+    max_tih: u64,
+    planned: impl Fn(f64) -> Option<f64>,
+) {
+    let router: Vec<[f64; 2]> = std::mem::take(curve);
+    let mut a = min_tih.max(1);
+    let mut i = 0;
+    loop {
+        let tih = a as f64;
+        let here = router.get(i).filter(|p| p[0] == tih).map(|p| p[1]);
+        if here.is_some() {
+            i += 1;
+        }
+        let best = match (here, planned(tih)) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        let Some(sec) = best else { break };
+        curve.push([tih, sec]);
+        if a >= max_tih {
+            break;
+        }
+        a = a.saturating_mul(2).min(max_tih);
+    }
 }
 
 async fn buy(State(s): State<Arc<CheckoutState>>, body: Bytes) -> Response {
@@ -3346,6 +3408,57 @@ mod tests {
             ));
             // No rigs: none either.
             assert!(finish_curve(&r, 1024, 1 << 40).is_empty());
+            // Auto purchase: the budget's rigs on top of the live rate, and
+            // the ETAs with the rentals the mine would make.
+            assert!(v["delivery"]["available_hashrate_hs"].is_null(), "{v}");
+            let _ = s.planned.set(Planned {
+                extra_ths: Box::new(|| 100.0),
+                finish_s: Box::new(|tih| (tih <= 4096.0).then_some(600.0)),
+            });
+            let Json(v) = info(State(s.clone())).await;
+            assert_eq!(v["delivery"]["available_hashrate_hs"], 101.5e12);
+            let c = v["delivery"]["finish_curve"].as_array().unwrap().clone();
+            assert_eq!(c[0], json!([s.min_redeem_tih as f64, 600.0]));
+        }
+
+        #[test]
+        fn rentals_shorten_the_finish_table_and_extend_it() {
+            let router = |n: usize| {
+                let mut c = curve_points(1024, 1 << 20, |h| {
+                    h.iter().map(|x| Some(x / HASHES_PER_TIH as f64)).collect()
+                });
+                c.truncate(n);
+                c
+            };
+            // Sooner of the two per point; the router's past the plan.
+            let mut c = router(11);
+            with_rentals(&mut c, 1024, 1 << 20, |tih| {
+                (tih <= 4096.0).then_some(1500.0)
+            });
+            assert_eq!(c.len(), 11);
+            assert_eq!(c[0], [1024.0, 1024.0]);
+            assert_eq!(c[1], [2048.0, 1500.0]);
+            assert_eq!(c[2], [4096.0, 1500.0]);
+            assert_eq!(c[3], [8192.0, 8192.0]);
+            // No rigs now: the plan alone, as far as it reaches.
+            let mut c = Vec::new();
+            with_rentals(&mut c, 1024, 1 << 20, |tih| {
+                (tih <= 4096.0).then_some(1500.0)
+            });
+            assert_eq!(
+                c,
+                vec![[1024.0, 1500.0], [2048.0, 1500.0], [4096.0, 1500.0]]
+            );
+            // The router's table running out: the plan carries on.
+            let mut c = router(1);
+            with_rentals(&mut c, 1024, 1 << 20, |tih| {
+                (tih <= 2048.0).then_some(5000.0)
+            });
+            assert_eq!(c, vec![[1024.0, 1024.0], [2048.0, 5000.0]]);
+            // No plan: unchanged.
+            let mut c = router(11);
+            with_rentals(&mut c, 1024, 1 << 20, |_| None);
+            assert_eq!(c, router(11));
         }
 
         #[test]

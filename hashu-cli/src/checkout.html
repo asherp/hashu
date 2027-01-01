@@ -137,6 +137,7 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
     <div class="slider" id="amount-slider-wrap" hidden><input type="range" id="amount-slider" min="0" max="1000" step="1" aria-label="Amount"><div class="ends" id="amount-ends"><span></span><span></span></div></div>
     <div class="row" id="methods-row"><span class="note">Pay with</span><div class="seg" id="methods"></div></div>
     <div class="price"><b id="price">—</b><span class="note" id="price-label"></span></div>
+    <p class="note" id="buy-eta" hidden></p>
     <p class="note" id="onchain-note" hidden></p>
     <p class="note seller" id="seller-buy" hidden></p>
     <p class="note" id="redeem-by" hidden></p>
@@ -398,6 +399,10 @@ function renderPrice () {
       : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${i.msat_per_pih.toLocaleString()} msat per PiH`
     $('price').textContent = `${Math.ceil(n * i.msat_per_pih / TIH_PER_PIH / 1000).toLocaleString()} sats`
   } else { $('price').textContent = '—' }
+  // How long it takes if redeemed right after buying.
+  const eta = etaText(n)
+  $('buy-eta').textContent = eta
+  $('buy-eta').hidden = !eta
   updateBuy()
 }
 // Capacity split: allocated (sold, or still being delivered) + available
@@ -464,15 +469,18 @@ function etaText (n) {
   const d = st.info && st.info.delivery
   if (!d) return ''
   const hs = d.hashrate_hs || 0
-  if (!(hs > 0)) return 'No hashrate on the mine right now; delivery starts when its miners are back.'
+  // With Auto purchase on, the curve counts the rigs the mine would rent.
+  const avail = d.available_hashrate_hs > hs ? d.available_hashrate_hs : 0
+  const curve = curveEta(d.finish_curve, n)
+  if (!(hs > 0) && curve == null) return 'No hashrate on the mine right now; delivery starts when its miners are back.'
   // The mine's replay of its rules (finish_curve); older mines: rigs
   // shared by size, a new one finishing last, none under min_run_s.
-  const rate = hs
-  const total = curveEta(d.finish_curve, n) ?? Math.max((d.start_in_s || 0) + (d.min_run_s || 0), (d.queue_tih + n) * HASHES_PER_TIH / hs)
+  const rate = avail ? `${fmtRate(hs)} (${fmtRate(avail)} available)` : fmtRate(hs)
+  const total = curve ?? Math.max((d.start_in_s || 0) + (d.min_run_s || 0), (d.queue_tih + n) * HASHES_PER_TIH / hs)
   const ahead = d.queue_tih > 0.0005 ? `, sharing rigs with ${d.open_redemptions} open redemption${d.open_redemptions === 1 ? '' : 's'}` : ''
   const done = new Date(Date.now() + Math.round(total / 60) * 60000)
   const clock = done.toLocaleTimeString([], total > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
-  return `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${fmtRate(rate)}${ahead}.`
+  return `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${rate}${ahead}.`
 }
 // The seller of this mint's vouchers and their terms of sale. With a
 // terms link, buying and redeeming each need the box ticked first.
