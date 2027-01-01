@@ -890,8 +890,9 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         // left); allocated is TiH already sold or still being delivered.
         "capacity_tih": cap.capacity_tih,
         "allocated_tih": cap.owed_tih,
-        "rented_ths": cap.rented_ths,
-        "capacity_ends_ms": cap.ends_ms,
+        // No rented TH/s or rental end time here: this page is public,
+        // and those would show resellers how much hashrate is rented and
+        // when it runs out. The operator API has both.
         "issuance_paused": s.controls.issuance_paused(),
         // With epochs on: the epoch a purchase here buys, when it ends
         // (estimated: redeem by then), and when its sales close before
