@@ -472,10 +472,7 @@ function etaText (n) {
   const ahead = d.queue_tih > 0.0005 ? `, sharing rigs with ${d.open_redemptions} open redemption${d.open_redemptions === 1 ? '' : 's'}` : ''
   const done = new Date(Date.now() + Math.round(total / 60) * 60000)
   const clock = done.toLocaleTimeString([], total > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
-  let t = `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${fmtRate(rate)}${ahead}.`
-  const i = st.info
-  if (i.capacity_ends_ms && Date.now() + total * 1000 > i.capacity_ends_ms) t += ' Runs past the current rental.'
-  return t
+  return `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${fmtRate(rate)}${ahead}.`
 }
 // The seller of this mint's vouchers and their terms of sale. With a
 // terms link, buying and redeeming each need the box ticked first.
@@ -525,9 +522,8 @@ async function loadInfo () {
     const av = st.info.available_tih
     $('avail').hidden = av == null || (av > 0 && st.info.capacity_tih != null)
     if (av != null) {
-      const ends = st.info.capacity_ends_ms ? `, mining for another ${Math.max(0, (st.info.capacity_ends_ms - Date.now()) / 3.6e6).toFixed(1)} h` : ''
       const min = (st.info.min_buy_tih || 1).toLocaleString()
-      $('avail').textContent = av > 0 ? `${fmtAmount(av)} available now (${(st.info.rented_ths || 0).toFixed(1)} TH/s rented${ends}).`
+      $('avail').textContent = av > 0 ? `${fmtAmount(av)} available now.`
         : st.info.below_min ? `Sold out: ${fmtTih(st.info.headroom_tih, 0)} TiH of headroom left, below the ${min} TiH minimum purchase. Capacity counts the mint's declared hashrate rentals × hours left, not live hashrate. Purchases reopen when more is rented; this page updates on its own.`
         : 'Sold out: the mine has no hashrate available to sell right now. Purchases reopen when new hashrate is rented; this page updates on its own.'
     }
