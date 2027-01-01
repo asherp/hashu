@@ -6,6 +6,15 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Tests here pick a free port, drop it and hand it to a relay; run in
+/// parallel, another test could take that port first, and a connect would
+/// reach the wrong listener. One at a time, nothing else grabs it.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn relay(listen: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_hashu-relay"));
     c.args([
@@ -24,6 +33,7 @@ fn relay(listen: &str) -> Command {
 
 #[test]
 fn listens_and_stops_on_sigterm() {
+    let _serial = serial();
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -50,6 +60,7 @@ fn listens_and_stops_on_sigterm() {
 
 #[test]
 fn a_taken_port_is_an_error() {
+    let _serial = serial();
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap().to_string();
     let status = relay(&addr).status().unwrap();
@@ -60,6 +71,7 @@ fn a_taken_port_is_an_error() {
 /// that certificate (the handshake needs no daemon).
 #[test]
 fn serves_tls_with_cert_files() {
+    let _serial = serial();
     use std::io::{Read, Write};
     use std::sync::Arc;
 
@@ -126,6 +138,7 @@ fn serves_tls_with_cert_files() {
 
 #[test]
 fn tls_flags_need_their_pair() {
+    let _serial = serial();
     for args in [
         &["--tls-cert", "/x.pem"][..],
         &["--tls-key", "/x.pem"][..],
@@ -141,6 +154,7 @@ fn tls_flags_need_their_pair() {
 /// serves plain Stratum (and logs that TLS waits for one).
 #[test]
 fn starts_before_caddy_has_a_certificate() {
+    let _serial = serial();
     let data = tempfile::tempdir().unwrap();
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
