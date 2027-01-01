@@ -1759,15 +1759,34 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     );
     // Automatic MRR renting: proposes rentals once an MRR key is connected;
     // each waits for the operator's OK unless Auto purchase is on.
-    let autorent = Arc::new(crate::autorent::AutoRent::load(
-        Some(args.data_dir.join("autorent.json")),
-        hashu_mint::oracle::mrr::MrrClient::new(),
-        {
-            let ms = mrr_sync.clone();
-            Arc::new(move || ms.current().map(|c| ms.account(&c)))
-        },
-        args.stratum_url.clone(),
-    )?);
+    let autorent = Arc::new(
+        crate::autorent::AutoRent::load(
+            Some(args.data_dir.join("autorent.json")),
+            hashu_mint::oracle::mrr::MrrClient::new(),
+            {
+                let ms = mrr_sync.clone();
+                Arc::new(move || ms.current().map(|c| ms.account(&c)))
+            },
+            args.stratum_url.clone(),
+        )?
+        // Until a prefix is saved, rentals use the operator's rig prefix, else
+        // the default pool account's user.
+        .with_default_prefix({
+            let (router, controls) = (router.clone(), controls.clone());
+            Arc::new(move || {
+                let from_rigs = router.rig_naming()["worker_prefix"]
+                    .as_str()
+                    .map(str::to_string);
+                from_rigs
+                    .or_else(|| controls.default_pool().and_then(|(p, _)| p.account))
+                    .and_then(|a| a.split('.').next().map(|u| u.trim().to_string()))
+                    .filter(|u| !u.is_empty() && !u.contains(char::is_whitespace))
+            })
+        }),
+    );
+    // Rentals send their own password; the router counts them as the
+    // operator's rigs.
+    router.set_rental_secret(Some(autorent.rental_secret_sha256()));
     {
         let (mint, ledger, router, sats) = (
             mint.clone(),
