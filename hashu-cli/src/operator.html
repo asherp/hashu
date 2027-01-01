@@ -603,6 +603,7 @@ td.num, th.num { text-align: right; }
         <label>Worker <input type="text" id="ar-user" placeholder="prefix" spellcheck="false" size="8"></label>
         <label>Password <input type="password" id="ar-pass" autocomplete="off" size="8"></label>
         <button class="act" id="btn-ar-show" type="button">Show</button>
+        <button class="act" id="btn-ar-copy" type="button">Copy</button>
         <button class="act" id="btn-ar-pool" type="button">Save pool</button>
         <button class="act" id="btn-ar-reset" type="button" hidden>Use the mine's password</button>
       </div>
@@ -2757,6 +2758,13 @@ $('btn-ar-pool').addEventListener('click', () => {
   const pass = $('ar-pass').value
   if (pass && !(p.pass_auto && pass === arState.shownPass)) pool.pass = pass
   setAutorent({ pool }, $('btn-ar-pool')).then(arHidePass)
+})
+// Copy the rentals' password (to paste into a rental on MRR).
+$('btn-ar-copy').addEventListener('click', async () => {
+  try {
+    const d = await api('api/autorent?reveal=1')
+    await copyText(d.pool.pass || '', $('btn-ar-copy'))
+  } catch (e) { $('btn-ar-copy').textContent = 'Could not copy' }
 })
 // Drop a typed password: rentals use the one the mine made.
 $('btn-ar-reset').addEventListener('click', () => {

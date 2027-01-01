@@ -3886,6 +3886,8 @@ mod tests {
             page.contains("id=\"btn-ar-reset\" type=\"button\" hidden>Use the mine's password<")
         );
         assert!(page.contains("setAutorent({ pool: { pass: '' } }"));
+        assert!(page.contains("id=\"btn-ar-copy\""));
+        assert!(page.contains("copyText(d.pool.pass || '', $('btn-ar-copy'))"));
         for k in ["counted:", "uncounted:", "offline:"] {
             assert!(page.contains(k), "{k}");
         }
