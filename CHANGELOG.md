@@ -9,6 +9,11 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
 - #370 Operator sets the redemption finish target on the renting card
   - 18 minutes at least: rentals get 15 to connect
+
+## 2027.101.7
+
+- #368 Checkout: Continue opens the mine's wallet (app_url) to buy there
+  - "Use another wallet" keeps buying on the page
 - #366 Renting card updates right after a rental; Placed row counts auto / manual
   - Last check counts the new rental; rentals list reads MRR again at once
 - #364 Tests: locked trades between wallets (claim with preimage, refund after lock time)
