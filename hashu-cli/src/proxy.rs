@@ -170,6 +170,7 @@ impl HomePoolArgs {
             operator_secret_sha256,
             operator_secret_previous_sha256: None,
             operator_worker,
+            rental_secret_sha256: None,
         })
     }
 }
