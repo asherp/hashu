@@ -51,6 +51,7 @@ textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-siz
 button.act, a.act { text-decoration: none; display: inline-block; border: 1px solid var(--line); background: transparent; color: var(--ink); border-radius: 8px; padding: 10px 18px; cursor: pointer; font: inherit; }
 button.act.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); font-weight: 600; }
 button.act:disabled { opacity: 0.5; cursor: default; }
+button.linkish { display: block; margin-top: 8px; border: 0; background: none; padding: 0; color: var(--ink-3); font: inherit; font-size: 13px; text-decoration: underline; cursor: pointer; }
 .price { display: flex; flex-direction: column; align-items: center; gap: 2px; border-top: 1px solid var(--line); padding-top: 14px; text-align: center; }
 .price b { font-size: 34px; line-height: 1.1; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pay-amt { text-align: center; font-size: 34px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
@@ -141,6 +142,7 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
     <p class="note seller" id="seller-buy" hidden></p>
     <p class="note" id="redeem-by" hidden></p>
     <button class="act primary" id="btn-buy">Get invoice</button>
+    <button class="linkish" id="btn-direct" type="button" hidden>Use another wallet</button>
     <p class="note" id="paused" hidden>Sales are paused by the mine operator.</p>
     <div id="cap-bar" hidden></div>
     <p class="note" id="avail" hidden></p>
@@ -309,6 +311,11 @@ const st = { info: null, method: null, checkout: null, redemption: null, pollT: 
 const appUrl = () => { const u = st.info && st.info.app_url; return u && /^https?:\/\//.test(u) ? u.replace(/\/+$/, '') : '' }
 const appHost = () => { try { return new URL(appUrl()).host } catch { return '' } }
 const walletName = () => appHost() || 'Cashu.me'
+// With a wallet to hand over to, Buy opens its checkout: the wallet buys
+// the hashes itself (and asks for the terms), so they never live here.
+// "Use another wallet" keeps the purchase on this page.
+const handOff = () => !!(appUrl() && st.info && /^https?:\/\//.test(st.info.mint_url || '') && !st.direct)
+const walletCheckoutUrl = (tih) => `${appUrl()}/checkout?mint=${encodeURIComponent(st.info.mint_url)}&amount=${tih}`
 // Point an "Open in wallet" link at the wallet's receive screen.
 function walletLink (a, token) {
   const u = appUrl()
@@ -419,11 +426,16 @@ function updateBuy () {
   const n = amt.tih
   const soldOut = av === 0
   const over = av != null && av > 0 && n > av
-  const small = onchainTooSmall(n)
+  const wallet = handOff()
+  const small = !wallet && onchainTooSmall(n)
   const closed = !!(i.epoch && i.epoch.closed)
   $('btn-buy').disabled = !!st.buying || i.issuance_paused || closed || !i.methods.length || soldOut || over || small || n < 1
-  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused || closed ? 'Sales paused' : st.method === 'btc' ? 'Get address' : 'Get invoice'
-  $('onchain-note').hidden = st.method !== 'btc' || !i.onchain
+  $('btn-buy').textContent = soldOut ? 'Sold out' : i.issuance_paused || closed ? 'Sales paused' : wallet ? 'Continue' : st.method === 'btc' ? 'Get address' : 'Get invoice'
+  $('btn-direct').hidden = !wallet
+  $('steps').hidden = wallet
+  $('methods-row').hidden = !i.methods.length || wallet
+  $('seller-buy').hidden = wallet || !(i.seller && i.seller.name)
+  $('onchain-note').hidden = wallet || st.method !== 'btc' || !i.onchain
   if (i.onchain) {
     const k = i.onchain.confirmations
     $('onchain-note').textContent = small
@@ -538,7 +550,9 @@ async function loadInfo () {
 }
 $('methods').addEventListener('click', (ev) => { const b = ev.target.closest('button'); if (!b) return; st.method = b.dataset.m; loadInfo() })
 
+$('btn-direct').addEventListener('click', () => { st.direct = true; updateBuy(); renderPrice() })
 $('btn-buy').addEventListener('click', async () => {
+  if (handOff()) { location.href = walletCheckoutUrl(Math.floor(amt.tih)); return }
   if (!agreed('seller-buy')) return
   const amount = amt.tih
   st.buying = true; updateBuy()
