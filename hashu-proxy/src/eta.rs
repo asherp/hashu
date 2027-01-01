@@ -57,21 +57,98 @@ pub struct SimRig {
 struct Sim {
     orders: Vec<SimOrder>,
     rigs: Vec<SimRig>,
+    /// Per rig: seconds from now it is here from and until (`0, ∞` for
+    /// the mine's rigs; a rental arrives later and ends).
+    win: Vec<(f64, f64)>,
+    /// Per rig: hashes it put on orders.
+    used: Vec<f64>,
+    /// Per order: seconds from now it is redeemed (0 = open now).
+    arrive: Vec<f64>,
+    /// Per order: when it first had a rig.
+    started: Vec<Option<f64>>,
+    /// Rig-by-rig passes stop here.
+    stop: f64,
     /// Seconds from now.
     t: f64,
     done: Vec<Option<f64>>,
+}
+
+/// What [`finish_times_windowed`] gives back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replay {
+    /// As [`finish_times`].
+    pub done: Vec<Option<f64>>,
+    /// Per rig given: hashes it put on orders in the rig-by-rig part.
+    pub used: Vec<f64>,
+    /// Per order: seconds from now it first had a rig, if it did in the
+    /// rig-by-rig part.
+    pub started: Vec<Option<f64>>,
+    /// Per order: hashes still owed where the replay stopped.
+    pub remaining: Vec<f64>,
 }
 
 /// Seconds from now until each order (same order as `orders`) should be
 /// filled; `None` when it never should be within [`HORIZON`] (no rig
 /// rates, no pool, or too far off).
 pub fn finish_times(orders: Vec<SimOrder>, rigs: Vec<SimRig>) -> Vec<Option<f64>> {
+    let rigs = rigs.into_iter().map(|r| (r, 0.0, f64::INFINITY)).collect();
+    finish_times_windowed(orders, rigs, DISCRETE_FOR, MAX_STEPS).done
+}
+
+/// [`finish_times`] with each rig here only from `.1` until `.2` seconds
+/// from now (a rental not yet mining, or one that ends), running rig by
+/// rig for `discrete_for` seconds or `max_steps` passes. The averaged tail
+/// counts only rigs that never leave. For planning rentals: which rigs to
+/// add so that orders finish in time.
+pub fn finish_times_windowed(
+    orders: Vec<SimOrder>,
+    rigs: Vec<(SimRig, f64, f64)>,
+    discrete_for: f64,
+    max_steps: usize,
+) -> Replay {
+    let arrive = vec![0.0; orders.len()];
+    replay(orders, arrive, rigs, discrete_for, max_steps, true)
+}
+
+/// [`finish_times_windowed`] with orders redeemed `arrive` seconds from
+/// now, and without the averaged tail when `tail` is false (the replay
+/// then stops at `discrete_for`, and `remaining` says where it got to).
+pub fn replay(
+    orders: Vec<SimOrder>,
+    arrive: Vec<f64>,
+    rigs: Vec<(SimRig, f64, f64)>,
+    discrete_for: f64,
+    max_steps: usize,
+    tail: bool,
+) -> Replay {
     let n = orders.len();
+    assert_eq!(arrive.len(), n);
+    let given = rigs.len();
+    let keep: Vec<usize> = (0..given)
+        .filter(|i| rigs[*i].0.rate > 0.0 && rigs[*i].2 > rigs[*i].1)
+        .collect();
     let mut s = Sim {
         done: vec![None; n],
         orders,
-        rigs: rigs.into_iter().filter(|r| r.rate > 0.0).collect(),
+        win: keep.iter().map(|i| (rigs[*i].1, rigs[*i].2)).collect(),
+        used: vec![0.0; keep.len()],
+        rigs: keep.iter().map(|i| rigs[*i].0.clone()).collect(),
+        started: vec![None; n],
+        arrive,
+        stop: discrete_for,
         t: 0.0,
+    };
+    let out = |s: Sim| {
+        let mut used = vec![0.0; given];
+        for (k, i) in keep.iter().enumerate() {
+            used[*i] = s.used[k];
+        }
+        Replay {
+            done: s.done,
+            used,
+            started: s.started,
+            remaining: s.orders.iter().map(|o| o.remaining.max(0.0)).collect(),
+        }
     };
     for (i, o) in s.orders.iter().enumerate() {
         if o.remaining <= 0.0 {
@@ -83,28 +160,63 @@ pub fn finish_times(orders: Vec<SimOrder>, rigs: Vec<SimRig>) -> Vec<Option<f64>
             r.on = None;
         }
     }
+    for r in 0..s.rigs.len() {
+        if let Some(k) = s.rigs[r].on {
+            if s.here(r) && s.arrive[k] <= 0.0 {
+                s.started[k] = Some(0.0);
+            }
+        }
+    }
     if s.rigs.is_empty() {
-        return s.done;
+        return out(s);
     }
     let mut steps = 0;
-    while s.open().next().is_some() && s.t < DISCRETE_FOR && steps < MAX_STEPS {
+    while s.pending() && s.t < discrete_for && steps < max_steps {
         steps += 1;
+        s.leave();
         s.pass();
         if !s.advance() {
             break;
         }
     }
-    s.tail();
-    s.done
+    if tail {
+        s.tail();
+    }
+    out(s)
 }
 
 impl Sim {
     fn open(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.orders.len()).filter(|i| self.done[*i].is_none() && self.orders[*i].routable)
+        (0..self.orders.len()).filter(|i| {
+            self.done[*i].is_none() && self.orders[*i].routable && self.arrive[*i] <= self.t + 1e-9
+        })
+    }
+
+    /// An order open now or still to be redeemed.
+    fn pending(&self) -> bool {
+        (0..self.orders.len()).any(|i| self.done[i].is_none() && self.orders[i].routable)
+    }
+
+    /// Rig `r` is mining now.
+    fn here(&self, r: usize) -> bool {
+        let (from, until) = self.win[r];
+        self.t >= from && self.t < until
+    }
+
+    /// Rigs not here now drop their orders.
+    fn leave(&mut self) {
+        for r in 0..self.rigs.len() {
+            if !self.here(r) {
+                self.rigs[r].on = None;
+            }
+        }
     }
 
     fn total(&self) -> f64 {
-        self.rigs.iter().map(|r| r.rate).sum()
+        (0..self.rigs.len())
+            .filter(|r| self.here(*r))
+            .map(|r| self.rigs[r].rate)
+            .sum()
     }
 
     /// Per order: rigs on it and their summed rate.
@@ -143,7 +255,7 @@ impl Sim {
     /// One router pass: free rigs placed, placed rigs moved.
     fn pass(&mut self) {
         let target = self.targets();
-        let mut by_rate: Vec<usize> = (0..self.rigs.len()).collect();
+        let mut by_rate: Vec<usize> = (0..self.rigs.len()).filter(|r| self.here(*r)).collect();
         by_rate.sort_by(|a, b| {
             self.rigs[*a]
                 .rate
@@ -165,6 +277,7 @@ impl Sim {
             if let Some(k) = to {
                 self.rigs[r].on = Some(k);
                 self.orders[k].waited = 0.0;
+                self.started[k].get_or_insert(self.t);
             }
         }
     }
@@ -179,7 +292,7 @@ impl Sim {
         }
         // An order keeps its fastest rig.
         let fastest = (0..self.rigs.len())
-            .filter(|x| self.rigs[*x].on == Some(j))
+            .filter(|x| self.rigs[*x].on == Some(j) && self.here(*x))
             .min_by(|a, b| {
                 self.rigs[*b]
                     .rate
@@ -262,10 +375,39 @@ impl Sim {
         if open.len() > 1 {
             dt = dt.min(STEP);
         }
+        if self.stop > self.t + 1e-9 {
+            dt = dt.min(self.stop - self.t);
+        }
+        // An order redeemed.
+        for (i, a) in self.arrive.iter().enumerate() {
+            if *a > self.t + 1e-9 && self.done[i].is_none() {
+                dt = dt.min(a - self.t);
+            }
+        }
+        // A rig arriving or leaving.
+        for &(from, until) in &self.win {
+            for edge in [from, until] {
+                if edge > self.t + 1e-9 && edge.is_finite() {
+                    dt = dt.min(edge - self.t);
+                }
+            }
+        }
         if !dt.is_finite() {
             return false;
         }
         let dt = dt.max(1e-3);
+        for r in 0..self.rigs.len() {
+            if let Some(k) = self.rigs[r].on {
+                // An order filled part way through the step took only
+                // what it still owed.
+                let (n, rate) = (load[k].0, load[k].1);
+                let owed = self.orders[k].remaining.max(0.0);
+                let got = (rate * dt).min(owed);
+                if n > 0 && rate > 0.0 {
+                    self.used[r] += got * self.rigs[r].rate / rate;
+                }
+            }
+        }
         for k in open {
             let got = load[k].1;
             let o = &mut self.orders[k];
@@ -300,20 +442,23 @@ impl Sim {
         let load = self.loads();
         let mut serving: Vec<bool> = (0..self.orders.len()).map(|k| load[k].0 > 0).collect();
         let run = TARGET_RUN.as_secs_f64();
-        let total = self.total();
-        let slowest = self
-            .rigs
-            .iter()
-            .map(|r| r.rate)
+        let stays = |r: usize| self.win[r].1 == f64::INFINITY;
+        let total: f64 = (0..self.rigs.len())
+            .filter(|r| stays(*r))
+            .map(|r| self.rigs[r].rate)
+            .sum();
+        let slowest = (0..self.rigs.len())
+            .filter(|r| stays(*r))
+            .map(|r| self.rigs[r].rate)
             .fold(f64::INFINITY, f64::min);
         if total <= 0.0 {
             return;
         }
         while self.t < HORIZON {
             let open: Vec<usize> = self.open().collect();
-            let mut room = self
-                .rigs
-                .len()
+            let mut room = (0..self.rigs.len())
+                .filter(|r| stays(*r))
+                .count()
                 .saturating_sub(open.iter().filter(|k| serving[**k]).count());
             for k in &open {
                 if room > 0 && !serving[*k] {
@@ -526,6 +671,85 @@ mod tests {
         let f = finish_times(vec![order(500.0 * PIH), order(PIH)], rigs);
         near(f[1], 10.0 + PIH / (0.69 * TH), 2.0);
         near(f[0], 501.0 * PIH / (7.02 * TH), 60.0);
+    }
+
+    #[test]
+    fn a_rig_counts_only_while_it_is_here() {
+        // 1 h of 10 TH/s work; the rig arrives after 30 min.
+        let size = 3600.0 * 10.0 * TH;
+        let r = finish_times_windowed(
+            vec![order(size)],
+            vec![(rig(10.0, None), 1800.0, f64::INFINITY)],
+            DISCRETE_FOR,
+            MAX_STEPS,
+        );
+        near(r.done[0], 5400.0, 1.0);
+        // Two rigs, the second leaving after 10 min: 12,000 TH done by
+        // then, the other 24,000 on one rig.
+        let r = finish_times_windowed(
+            vec![order(size)],
+            vec![
+                (rig(10.0, None), 0.0, f64::INFINITY),
+                (rig(10.0, None), 0.0, 600.0),
+            ],
+            DISCRETE_FOR,
+            MAX_STEPS,
+        );
+        near(r.done[0], 3000.0, 1.0);
+        assert!((r.used[0] / TH - 30_000.0).abs() < 1.0, "{:?}", r.used);
+        assert!((r.used[1] / TH - 6_000.0).abs() < 1.0, "{:?}", r.used);
+    }
+
+    #[test]
+    fn rigs_with_no_rate_or_no_time_are_left_out_but_keep_their_place() {
+        let r = finish_times_windowed(
+            vec![order(600.0 * 10.0 * TH)],
+            vec![
+                (rig(0.0, None), 0.0, f64::INFINITY),
+                (rig(5.0, None), 100.0, 100.0),
+                (rig(10.0, None), 0.0, f64::INFINITY),
+            ],
+            DISCRETE_FOR,
+            MAX_STEPS,
+        );
+        near(r.done[0], 600.0, 1.0);
+        assert_eq!(r.used.len(), 3);
+        assert_eq!((r.used[0], r.used[1]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_later_order_waits_to_be_redeemed_and_a_replay_can_stop_part_way() {
+        // One 10 TH/s rig; 10 min of work redeemed at 0 and another at
+        // 30 min. The first is filled at 600 s, the second starts at 1800 s.
+        let unit = 600.0 * 10.0 * TH;
+        let rigs = || vec![(rig(10.0, None), 0.0, f64::INFINITY)];
+        let r = replay(
+            vec![order(unit), order(unit)],
+            vec![0.0, 1800.0],
+            rigs(),
+            86_400.0,
+            MAX_STEPS,
+            true,
+        );
+        near(r.done[0], 600.0, 1.0);
+        near(r.started[1], 1800.0, 1.0);
+        near(r.done[1], 2400.0, 1.0);
+        // Stopped at 2100 s with no tail: half of the second is left.
+        let r = replay(
+            vec![order(unit), order(unit)],
+            vec![0.0, 1800.0],
+            rigs(),
+            2100.0,
+            MAX_STEPS,
+            false,
+        );
+        assert_eq!(r.done[1], None);
+        assert!(
+            (r.remaining[1] / unit - 0.5).abs() < 1e-3,
+            "{:?}",
+            r.remaining
+        );
+        assert_eq!(r.remaining[0], 0.0);
     }
 
     #[test]

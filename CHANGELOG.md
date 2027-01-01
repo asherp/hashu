@@ -10,6 +10,10 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+- #347 Automatic renting: rents the cheapest rigs that finish waiting redemptions in time
+  - Replays the rig-sharing rules with candidate rigs, planned 15 % early
+  - No base rigs by default: the whole budget is for redemptions
+  - Simulation on a real MRR listing (cargo test rent_search / rent_days)
 
 ## 2027.101.1
 

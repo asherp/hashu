@@ -1829,10 +1829,14 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 (mint.clone(), ledger.clone(), router.clone(), sats.clone());
             async move {
                 let o = operator::obligations(&mint, &ledger).await?;
+                let (orders, rigs) = crate::autorent::plan_input(router.plan_input());
                 Ok(hashu_mint::autorent::Inputs {
                     backlog_tih: o.open_remaining_tih,
                     live_ths: router.operator_hashrate() / 1e12,
                     sale_msat_per_pih: operator::msat_per_pih(&sats).map(|m| m as f64),
+                    orders,
+                    rigs,
+                    replay: Some(crate::autorent::replay),
                 })
             }
         }));
