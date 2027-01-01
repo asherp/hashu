@@ -106,6 +106,12 @@ pub type AccountFn = Arc<dyn Fn() -> Option<MrrAccount> + Send + Sync>;
 /// Gives the worker prefix rentals use until one is saved (the operator's
 /// rig prefix or default pool account), if the mine has one.
 pub type PrefixFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// Whether the mine counts a rig using this Stratum password as its own
+/// (the rentals' `pw=`, or the operator's rig secret).
+pub type CountsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// The mine's connected rigs: authorize user, and whether it counts as
+/// the mine's own.
+pub type RigsFn = Arc<dyn Fn() -> Vec<(String, bool)> + Send + Sync>;
 
 /// Where rentals send their hashrate. An empty field follows the mine's
 /// own value ([`AutoRent::pool`]).
@@ -170,7 +176,29 @@ struct Saved {
     /// own rigs. Made once, kept in this file (0600).
     #[serde(default)]
     rental_secret: Option<String>,
+    /// Who placed each rental the mine made, by MRR rental id, oldest
+    /// first (at most [`PLACED_KEEP`]).
+    #[serde(default)]
+    placed: Vec<(String, Placed)>,
+    /// When the mine began recording [`Saved::placed`]. Rentals it didn't
+    /// record that started after this were made on MRR by hand; older ones
+    /// are unknown.
+    #[serde(default)]
+    placed_since_ms: Option<u64>,
 }
+
+/// Who placed a rental.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placed {
+    /// Auto purchase rented it.
+    Auto,
+    /// The operator tapped Rent, or rented it on MRR.
+    Manual,
+}
+
+/// Placements kept in `autorent.json` (well past the rentals shown).
+const PLACED_KEEP: usize = 1_000;
 
 #[derive(Debug, Default)]
 struct Inner {
@@ -196,12 +224,36 @@ pub struct AutoRent {
     /// The pool shown until one is saved (the mine's Stratum address).
     default_pool_url: Option<String>,
     default_prefix: PrefixFn,
+    counts: CountsFn,
+    rigs: RigsFn,
     inner: Mutex<Inner>,
 }
 
 impl std::fmt::Debug for AutoRent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AutoRent").finish_non_exhaustive()
+    }
+}
+
+/// How a running rental of the mine's, mining as `<prefix>.<worker>`,
+/// reaches the mine now: `"counted"` (connected, one of the mine's own),
+/// `"uncounted"` (connected with a password the mine doesn't count) or
+/// `"offline"` (not connected).
+fn link(rigs: &[(String, bool)], worker: &str) -> &'static str {
+    let suffix = format!(".{worker}");
+    let mut seen = false;
+    for (user, counted) in rigs {
+        if user.ends_with(&suffix) || user == worker {
+            if *counted {
+                return "counted";
+            }
+            seen = true;
+        }
+    }
+    if seen {
+        "uncounted"
+    } else {
+        "offline"
     }
 }
 
@@ -221,9 +273,12 @@ impl AutoRent {
             }
             _ => Saved::default(),
         };
-        let fresh = saved.rental_secret.is_none();
-        if fresh {
+        let fresh = saved.rental_secret.is_none() || saved.placed_since_ms.is_none();
+        if saved.rental_secret.is_none() {
             saved.rental_secret = Some(hex::encode(rand::random::<[u8; 16]>()));
+        }
+        if saved.placed_since_ms.is_none() {
+            saved.placed_since_ms = Some(now_ms());
         }
         let me = Self {
             path,
@@ -231,6 +286,8 @@ impl AutoRent {
             account,
             default_pool_url,
             default_prefix: Arc::new(|| None),
+            counts: Arc::new(|_| true),
+            rigs: Arc::new(Vec::new),
             inner: Mutex::new(Inner {
                 saved,
                 ..Inner::default()
@@ -246,6 +303,36 @@ impl AutoRent {
     pub fn with_default_prefix(mut self, f: PrefixFn) -> Self {
         self.default_prefix = f;
         self
+    }
+
+    /// How the mine tells its own rigs by password, and which rigs are
+    /// connected: a typed password the mine wouldn't count is refused, and
+    /// each running rental says whether it is mining here.
+    pub fn with_rigs(mut self, counts: CountsFn, rigs: RigsFn) -> Self {
+        self.counts = counts;
+        self.rigs = rigs;
+        self
+    }
+
+    /// A typed password on the mine's own pool must be one the mine
+    /// counts, or rentals mine uncounted.
+    fn counted(&self, g: &Inner) -> Result<(), String> {
+        let saved = g.saved.pool.clone().unwrap_or_default();
+        if saved.pass.trim().is_empty() {
+            return Ok(());
+        }
+        let p = self.pool(g);
+        let own = self
+            .default_pool_url
+            .as_deref()
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case(p.url.trim()));
+        if own && !(self.counts)(&p.pass) {
+            return Err(
+                "the mine won't count rentals with that password; leave it empty to use the mine's"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// SHA-256 of the rentals' password, for the router to accept.
@@ -326,7 +413,7 @@ impl AutoRent {
         let new: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
         new.validate()?;
         let old_pool = std::mem::replace(&mut g.saved.pool, pool.clone());
-        let usable = self.pool(&g).check();
+        let usable = self.pool(&g).check().and_then(|()| self.counted(&g));
         g.saved.pool = old_pool;
         if pool != g.saved.pool {
             usable.clone()?;
@@ -391,8 +478,9 @@ impl AutoRent {
             .for_sale_tih(&g.saved.settings, now, 2 * EVERY.as_millis() as u64)
     }
 
-    /// Rent proposal `worker` on MRR now (the operator confirmed it).
-    pub async fn rent(&self, worker: &str) -> Result<Value, String> {
+    /// Rent proposal `worker` on MRR now: the operator confirmed it
+    /// ([`Placed::Manual`]) or Auto purchase did ([`Placed::Auto`]).
+    pub async fn rent(&self, worker: &str, by: Placed) -> Result<Value, String> {
         let now = now_ms();
         let (r, pool) = {
             let mut g = self.inner.lock().unwrap();
@@ -413,8 +501,16 @@ impl AutoRent {
             Ok(done) => {
                 tracing::info!(
                     rental = ?done.mrr_id, rig = done.rig_id, ths = done.ths, hours = done.hours,
-                    sats = done.cost_sats, worker = %done.worker, "rented an MRR rig"
+                    sats = done.cost_sats, worker = %done.worker, ?by, "rented an MRR rig"
                 );
+                if let Some(id) = &done.mrr_id {
+                    let p = &mut g.saved.placed;
+                    p.push((id.clone(), by));
+                    if p.len() > PLACED_KEEP {
+                        let drop = p.len() - PLACED_KEEP;
+                        p.drain(..drop);
+                    }
+                }
                 g.saved.state.rented(now, done);
                 Ok(())
             }
@@ -521,6 +617,7 @@ impl AutoRent {
         let mut list: Vec<&RentalRecord> = g.rentals.iter().collect();
         list.sort_by_key(|r| (!r.ended && r.end_ms.is_none_or(|e| e > now), r.start_ms));
         list.reverse();
+        let rigs = (self.rigs)();
         list.into_iter()
             .map(|r| {
                 let ours = g
@@ -541,6 +638,12 @@ impl AutoRent {
                 if let Some(x) = ours {
                     v["worker"] = json!(x.worker);
                     v["purpose"] = json!(x.purpose);
+                    if !v["ended"].as_bool().unwrap_or(true) {
+                        v["link"] = json!(link(&rigs, &x.worker));
+                    }
+                }
+                if let Some(by) = placed(g, r, ours.is_some()) {
+                    v["placed"] = json!(by);
                 }
                 v
             })
@@ -649,7 +752,7 @@ impl AutoRent {
                 .collect()
         };
         for w in workers {
-            if let Err(e) = self.rent(&w).await {
+            if let Err(e) = self.rent(&w, Placed::Auto).await {
                 // A cap the spend has reached is not a refusal.
                 if !e.contains("cap") {
                     self.inner.lock().unwrap().paused_until = Some(now_ms() + PAUSE_MS);
@@ -658,6 +761,16 @@ impl AutoRent {
             }
         }
     }
+}
+
+/// Who placed rental `r`: as recorded, else made on MRR by hand if it is
+/// not the mine's and started after recording began; `None` when unknown.
+fn placed(g: &Inner, r: &RentalRecord, ours: bool) -> Option<Placed> {
+    if let Some((_, by)) = g.saved.placed.iter().rev().find(|(id, _)| *id == r.id) {
+        return Some(*by);
+    }
+    let since = g.saved.placed_since_ms?;
+    (!ours && r.start_ms.is_some_and(|s| s >= since)).then_some(Placed::Manual)
 }
 
 /// Plan every [`EVERY`]. `inputs` reads backlog, hashrate and price.
@@ -978,6 +1091,47 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_password_the_mine_wont_count_is_refused() {
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            none(),
+            Some("stratum+tcp://mine.example:3335".into()),
+        )
+        .unwrap()
+        .with_default_prefix(Arc::new(|| Some("hashu".into())))
+        .with_rigs(Arc::new(|p: &str| p == "pw=op"), Arc::new(Vec::new));
+        let e = a.set(&json!({ "pool": { "pass": "x" } })).unwrap_err();
+        assert!(e.contains("won't count"), "{e}");
+        assert_eq!(a.status(0)["pool"]["pass_auto"], true, "not saved");
+        // The rig secret counts.
+        let v = a.set(&json!({ "pool": { "pass": "pw=op" } })).unwrap();
+        assert_eq!(v["pool"]["pass_auto"], false);
+        // Empty goes back to the mine's own.
+        let v = a.set(&json!({ "pool": { "pass": "" } })).unwrap();
+        assert_eq!(v["pool"]["pass_auto"], true);
+        assert!(a.status_with(0, true)["pool"]["pass"]
+            .as_str()
+            .unwrap()
+            .starts_with("pw="));
+        // Another pool takes any password.
+        a.set(&json!({ "pool": { "url": "stratum+tcp://other.example:3333", "pass": "x" } }))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_running_rental_says_how_it_reaches_the_mine() {
+        let rigs = vec![
+            ("hashu.mrr-accio-lumos".to_string(), true),
+            ("hashu.mrr-nox-reparo".to_string(), false),
+            ("asherp.bitaxe".to_string(), true),
+        ];
+        assert_eq!(link(&rigs, "mrr-accio-lumos"), "counted");
+        assert_eq!(link(&rigs, "mrr-nox-reparo"), "uncounted");
+        assert_eq!(link(&rigs, "mrr-lumos"), "offline");
+    }
+
+    #[test]
     fn pool_fills_in_from_the_mine_and_follows_it_until_edited() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("autorent.json");
@@ -1056,6 +1210,47 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("MRR listing"));
+    }
+
+    fn record(id: &str, start_ms: u64) -> RentalRecord {
+        RentalRecord {
+            id: id.into(),
+            rig_id: None,
+            rig_name: "S19".into(),
+            ths: 32.0,
+            avg_ths: None,
+            paid_btc: None,
+            hours: 6.0,
+            start_ms: Some(start_ms),
+            end_ms: None,
+            ended: false,
+        }
+    }
+
+    #[test]
+    fn placed_is_recorded_else_manual_on_mrr_else_unknown() {
+        let mut g = Inner::default();
+        g.saved.placed = vec![("1".into(), Placed::Auto), ("2".into(), Placed::Manual)];
+        // Recording never began: only what was recorded.
+        assert_eq!(placed(&g, &record("1", 5), true), Some(Placed::Auto));
+        assert_eq!(placed(&g, &record("2", 5), true), Some(Placed::Manual));
+        assert_eq!(placed(&g, &record("3", 5), false), None);
+        g.saved.placed_since_ms = Some(100);
+        // Made on MRR after recording began.
+        assert_eq!(placed(&g, &record("3", 100), false), Some(Placed::Manual));
+        // Before it, or the mine's own but unrecorded: unknown.
+        assert_eq!(placed(&g, &record("3", 99), false), None);
+        assert_eq!(placed(&g, &record("4", 200), true), None);
+    }
+
+    #[test]
+    fn recording_starts_once_and_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("autorent.json");
+        let a = AutoRent::load(Some(p.clone()), MrrClient::new(), none(), None).unwrap();
+        let since = a.inner.lock().unwrap().saved.placed_since_ms.unwrap();
+        let b = AutoRent::load(Some(p), MrrClient::new(), none(), None).unwrap();
+        assert_eq!(b.inner.lock().unwrap().saved.placed_since_ms, Some(since));
     }
 
     /// A fake MRR: rents `ok_rig`, refuses every other rig.
@@ -1137,7 +1332,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        a.rent(&w).await.unwrap();
+        a.rent(&w, Placed::Manual).await.unwrap();
         let body = mrr.pool_body();
         assert_eq!(body["user"], format!("asherp.{w}"));
         assert_eq!(body["pass"], a.status_with(0, true)["pool"]["pass"]);
@@ -1155,11 +1350,14 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            a.rent(&w).await.unwrap_err().contains("pool"),
+            a.rent(&w, Placed::Manual)
+                .await
+                .unwrap_err()
+                .contains("pool"),
             "needs a pool"
         );
         a.set(&pool()).unwrap();
-        let s = a.rent(&w).await.unwrap();
+        let s = a.rent(&w, Placed::Manual).await.unwrap();
         assert_eq!(s["proposals"], json!([]));
         assert_eq!(s["running"][0]["mrr_id"], "555");
         assert_eq!(s["running"][0]["worker"], w);
@@ -1172,7 +1370,7 @@ mod tests {
         assert_eq!(body["port"], 3335);
         assert_eq!(body["pass"], "pw");
         // Gone: no second rent.
-        assert!(a.rent(&w).await.is_err());
+        assert!(a.rent(&w, Placed::Manual).await.is_err());
         // Running and finished rentals from MRR; the mine's own is named.
         let acct = (a.account)().unwrap();
         a.read_rentals(&acct).await;
@@ -1185,12 +1383,17 @@ mod tests {
         );
         assert_eq!(r[0]["worker"], w);
         assert_eq!(r[0]["purpose"]["kind"], "lane");
+        assert_eq!(r[0]["placed"], "manual");
+        assert_eq!(r[0]["link"], "offline", "no rig connected");
+        assert!(r[1].get("link").is_none(), "ended");
         assert_eq!(
             (r[1]["id"].as_str(), r[1]["ended"].as_bool()),
             (Some("400"), Some(true))
         );
         assert_eq!(r[1]["cost_sats"], 515);
         assert!(r[1].get("worker").is_none());
+        // Not the mine's, but from before it recorded who placed rentals.
+        assert!(r[1].get("placed").is_none());
         // A failed read shows.
         let dead = MrrAccount::with_base(
             "http://127.0.0.1:9".into(),
@@ -1222,6 +1425,10 @@ mod tests {
         let s = a.status(now_ms());
         assert_eq!(s["running"].as_array().unwrap().len(), 1);
         assert_eq!(s["paused_until_ms"], Value::Null);
+        assert_eq!(
+            a.inner.lock().unwrap().saved.placed,
+            vec![("555".to_string(), Placed::Auto)]
+        );
         // A refused rig pauses auto purchase.
         let mut st = a.inner.lock().unwrap().saved.state.clone();
         st.proposals.clear();

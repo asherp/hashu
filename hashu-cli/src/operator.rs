@@ -2985,7 +2985,7 @@ async fn set_autorent(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         let Some(w) = w.as_str() else {
             return bad("rent must be a proposal's name".into());
         };
-        return match a.rent(w).await {
+        return match a.rent(w, crate::autorent::Placed::Manual).await {
             Ok(st) => Json(st).into_response(),
             Err(e) => (StatusCode::CONFLICT, e).into_response(),
         };
@@ -3874,6 +3874,22 @@ mod tests {
         for path in ["api/rig-secret", "api/default-pool", "api/sat-mints"] {
             assert!(page.contains(&format!("api('{path}')")), "{path} GET");
             assert!(page.contains(&format!("postJson('{path}'")), "{path} POST");
+        }
+    }
+
+    /// The renting card can go back to the mine's own rentals password,
+    /// and says whether each running rental is mining here.
+    #[test]
+    fn renting_card_resets_the_password_and_shows_the_link() {
+        let page = PAGE_HTML.as_str();
+        assert!(
+            page.contains("id=\"btn-ar-reset\" type=\"button\" hidden>Use the mine's password<")
+        );
+        assert!(page.contains("setAutorent({ pool: { pass: '' } }"));
+        assert!(page.contains("id=\"btn-ar-copy\""));
+        assert!(page.contains("copyText(d.pool.pass || '', $('btn-ar-copy'))"));
+        for k in ["counted:", "uncounted:", "offline:"] {
+            assert!(page.contains(k), "{k}");
         }
     }
 

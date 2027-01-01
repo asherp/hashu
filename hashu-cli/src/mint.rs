@@ -1782,7 +1782,26 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                     .and_then(|a| a.split('.').next().map(|u| u.trim().to_string()))
                     .filter(|u| !u.is_empty() && !u.contains(char::is_whitespace))
             })
-        }),
+        })
+        // A typed password the mine wouldn't count is refused; running
+        // rentals say whether they're connected.
+        .with_rigs(
+            {
+                let router = router.clone();
+                Arc::new(move |pass: &str| {
+                    hashu_proxy::home::MinerIdentity::from_authorize(
+                        "rental",
+                        pass,
+                        &router.home_config(),
+                    )
+                    .operator
+                })
+            },
+            {
+                let router = router.clone();
+                Arc::new(move || router.connected_rigs())
+            },
+        ),
     );
     // Rentals send their own password; the router counts them as the
     // operator's rigs.

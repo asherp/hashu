@@ -7,6 +7,11 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #358 Rentals: a password the mine won't count is refused; running rentals show if connected
+  - Dashboard: "Use the mine's password" button
+- #357 Rentals list says who placed each rental: Auto or Manual
+  - Older rentals, from before the mine recorded it, show no label
+
 ## 2027.101.4
 
 - #355 Sales tab shows hashprice, last 24 h and all time
