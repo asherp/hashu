@@ -2990,7 +2990,7 @@ async fn set_autorent(State(s): State<Arc<OperatorState>>, body: Bytes) -> Respo
         let Some(w) = w.as_str() else {
             return bad("rent must be a proposal's name".into());
         };
-        return match a.rent(w).await {
+        return match a.rent(w, crate::autorent::Placed::Manual).await {
             Ok(st) => Json(st).into_response(),
             Err(e) => (StatusCode::CONFLICT, e).into_response(),
         };
