@@ -5,7 +5,7 @@
 //! Run: `cargo test -p hashu-proxy --release rent_search -- --ignored --nocapture`.
 //!
 //! Listings are a snapshot of MiningRigRentals' public sha256ab list taken
-//! 2026-12-31 (`tests/data/mrr-sha256ab-2026-12-31.json`: online,
+//! 2026-12-31 (`tests/fixtures/mrr-sha256ab-2026-12-31.json`: online,
 //! available rigs with a BTC price). Orders are made up. Assumed, not
 //! measured: how long a rental takes to start mining, how much of its
 //! advertised hashrate it delivers, and how often a rented rig never shows.
@@ -73,7 +73,7 @@ impl Listed {
 }
 
 fn listing() -> Vec<Listed> {
-    let raw = include_str!("../tests/data/mrr-sha256ab-2026-12-31.json");
+    let raw = include_str!("../tests/fixtures/mrr-sha256ab-2026-12-31.json");
     serde_json::from_str::<Vec<Listed>>(raw)
         .unwrap()
         .into_iter()
