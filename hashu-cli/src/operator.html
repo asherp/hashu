@@ -603,7 +603,9 @@ td.num, th.num { text-align: right; }
         <label>Worker <input type="text" id="ar-user" placeholder="prefix" spellcheck="false" size="8"></label>
         <label>Password <input type="password" id="ar-pass" autocomplete="off" size="8"></label>
         <button class="act" id="btn-ar-show" type="button">Show</button>
+        <button class="act" id="btn-ar-copy" type="button">Copy</button>
         <button class="act" id="btn-ar-pool" type="button">Save pool</button>
+        <button class="act" id="btn-ar-reset" type="button" hidden>Use the mine's password</button>
       </div>
       <p class="note">Filled in from the mine. Save only to change them.</p>
       <div class="row">
@@ -2676,6 +2678,7 @@ function renderAutorent () {
     $('ar-url').value = d.pool.url || ''; $('ar-user').value = d.pool.user || ''
     $('ar-pass').placeholder = d.pool.pass_auto ? 'set by the mine' : d.pool.pass_set ? 'saved' : ''
   }
+  $('btn-ar-reset').hidden = !(d.pool.pass_set && d.pool.pass_auto === false)
   const c = d.last_check
   $('ar-kv').innerHTML = kv([
     ['Base', arBase(d)],
@@ -2703,13 +2706,20 @@ function renderAutorent () {
   }).join('') || '<tr><td colspan="4" class="sub">Nothing to rent.</td></tr>'
   // Running and finished rentals on the MRR account, the mine's own named.
   const AR_PLACED = { auto: 'Auto', manual: 'Manual' }
+  const AR_LINK = {
+    counted: '<span class="sub">connected</span>',
+    uncounted: '<span style="color:var(--bad)">wrong password, not counted</span>',
+    offline: '<span style="color:var(--bad)">not connected</span>',
+  }
   $('ar-rentals').innerHTML = (d.rentals || []).map((x) => {
     const at = (ms) => (Date.now() - ms > 20 * 3600e3 ? `${fmtDate(ms)} ` : '') + fmtHM(ms)
     const when = x.start_ms ? `${at(x.start_ms)}<br><span class="sub">${x.ended ? 'ended' : `until ${fmtHM(x.end_ms)}`}</span>` : '—'
     const avg = x.avg_ths ? ` · avg ${fmtThs(x.avg_ths)}` : ''
     // Who placed it: Auto purchase, or by hand (Rent here or on MRR); unknown for older ones.
     const by = AR_PLACED[x.placed] ? ` · ${AR_PLACED[x.placed]}` : ''
-    const who = x.worker ? `<span class="sub mono">${esc(x.worker)}</span><br><span class="sub">${arFor(x.purpose)}${by}</span>` : `<span class="sub">${esc(x.rig_name || `rental ${x.id}`)}${by}</span>`
+    // Whether a running rental of the mine's is mining here now.
+    const link = AR_LINK[x.link] ? `<br>${AR_LINK[x.link]}` : ''
+    const who = x.worker ? `<span class="sub mono">${esc(x.worker)}</span><br><span class="sub">${arFor(x.purpose)}${by}</span>${link}` : `<span class="sub">${esc(x.rig_name || `rental ${x.id}`)}${by}</span>`
     const cost = x.cost_sats != null ? `${x.cost_sats.toLocaleString()} sats` : '—'
     return `<tr${x.ended ? ' class="sub"' : ''}><td style="white-space:nowrap">${when}</td><td>${fmtThs(x.ths)} TH/s · ${x.hours} h${avg}<br>${who}</td><td>${cost}</td></tr>`
   }).join('') || `<tr><td colspan="3" class="sub">${d.has_key ? 'None yet.' : 'Connect an MRR key to see rentals.'}</td></tr>`
@@ -2748,6 +2758,17 @@ $('btn-ar-pool').addEventListener('click', () => {
   const pass = $('ar-pass').value
   if (pass && !(p.pass_auto && pass === arState.shownPass)) pool.pass = pass
   setAutorent({ pool }, $('btn-ar-pool')).then(arHidePass)
+})
+// Copy the rentals' password (to paste into a rental on MRR).
+$('btn-ar-copy').addEventListener('click', async () => {
+  try {
+    const d = await api('api/autorent?reveal=1')
+    await copyText(d.pool.pass || '', $('btn-ar-copy'))
+  } catch (e) { $('btn-ar-copy').textContent = 'Could not copy' }
+})
+// Drop a typed password: rentals use the one the mine made.
+$('btn-ar-reset').addEventListener('click', () => {
+  setAutorent({ pool: { pass: '' } }, $('btn-ar-reset')).then(arHidePass)
 })
 $('ar-auto').addEventListener('change', (e) => setAutorent({ auto: e.target.checked }))
 // Rent asks once more on the button itself, showing the cost.

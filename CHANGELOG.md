@@ -10,6 +10,11 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+
+## 2027.101.5
+
+- #358 Rentals: a password the mine won't count is refused; running rentals show if connected
+  - Dashboard: "Use the mine's password" button
 - #357 Rentals list says who placed each rental: Auto or Manual
   - Older rentals, from before the mine recorded it, show no label
 

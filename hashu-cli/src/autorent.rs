@@ -106,6 +106,12 @@ pub type AccountFn = Arc<dyn Fn() -> Option<MrrAccount> + Send + Sync>;
 /// Gives the worker prefix rentals use until one is saved (the operator's
 /// rig prefix or default pool account), if the mine has one.
 pub type PrefixFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// Whether the mine counts a rig using this Stratum password as its own
+/// (the rentals' `pw=`, or the operator's rig secret).
+pub type CountsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// The mine's connected rigs: authorize user, and whether it counts as
+/// the mine's own.
+pub type RigsFn = Arc<dyn Fn() -> Vec<(String, bool)> + Send + Sync>;
 
 /// Where rentals send their hashrate. An empty field follows the mine's
 /// own value ([`AutoRent::pool`]).
@@ -218,12 +224,36 @@ pub struct AutoRent {
     /// The pool shown until one is saved (the mine's Stratum address).
     default_pool_url: Option<String>,
     default_prefix: PrefixFn,
+    counts: CountsFn,
+    rigs: RigsFn,
     inner: Mutex<Inner>,
 }
 
 impl std::fmt::Debug for AutoRent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AutoRent").finish_non_exhaustive()
+    }
+}
+
+/// How a running rental of the mine's, mining as `<prefix>.<worker>`,
+/// reaches the mine now: `"counted"` (connected, one of the mine's own),
+/// `"uncounted"` (connected with a password the mine doesn't count) or
+/// `"offline"` (not connected).
+fn link(rigs: &[(String, bool)], worker: &str) -> &'static str {
+    let suffix = format!(".{worker}");
+    let mut seen = false;
+    for (user, counted) in rigs {
+        if user.ends_with(&suffix) || user == worker {
+            if *counted {
+                return "counted";
+            }
+            seen = true;
+        }
+    }
+    if seen {
+        "uncounted"
+    } else {
+        "offline"
     }
 }
 
@@ -256,6 +286,8 @@ impl AutoRent {
             account,
             default_pool_url,
             default_prefix: Arc::new(|| None),
+            counts: Arc::new(|_| true),
+            rigs: Arc::new(Vec::new),
             inner: Mutex::new(Inner {
                 saved,
                 ..Inner::default()
@@ -271,6 +303,36 @@ impl AutoRent {
     pub fn with_default_prefix(mut self, f: PrefixFn) -> Self {
         self.default_prefix = f;
         self
+    }
+
+    /// How the mine tells its own rigs by password, and which rigs are
+    /// connected: a typed password the mine wouldn't count is refused, and
+    /// each running rental says whether it is mining here.
+    pub fn with_rigs(mut self, counts: CountsFn, rigs: RigsFn) -> Self {
+        self.counts = counts;
+        self.rigs = rigs;
+        self
+    }
+
+    /// A typed password on the mine's own pool must be one the mine
+    /// counts, or rentals mine uncounted.
+    fn counted(&self, g: &Inner) -> Result<(), String> {
+        let saved = g.saved.pool.clone().unwrap_or_default();
+        if saved.pass.trim().is_empty() {
+            return Ok(());
+        }
+        let p = self.pool(g);
+        let own = self
+            .default_pool_url
+            .as_deref()
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case(p.url.trim()));
+        if own && !(self.counts)(&p.pass) {
+            return Err(
+                "the mine won't count rentals with that password; leave it empty to use the mine's"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// SHA-256 of the rentals' password, for the router to accept.
@@ -351,7 +413,7 @@ impl AutoRent {
         let new: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
         new.validate()?;
         let old_pool = std::mem::replace(&mut g.saved.pool, pool.clone());
-        let usable = self.pool(&g).check();
+        let usable = self.pool(&g).check().and_then(|()| self.counted(&g));
         g.saved.pool = old_pool;
         if pool != g.saved.pool {
             usable.clone()?;
@@ -555,6 +617,7 @@ impl AutoRent {
         let mut list: Vec<&RentalRecord> = g.rentals.iter().collect();
         list.sort_by_key(|r| (!r.ended && r.end_ms.is_none_or(|e| e > now), r.start_ms));
         list.reverse();
+        let rigs = (self.rigs)();
         list.into_iter()
             .map(|r| {
                 let ours = g
@@ -575,6 +638,9 @@ impl AutoRent {
                 if let Some(x) = ours {
                     v["worker"] = json!(x.worker);
                     v["purpose"] = json!(x.purpose);
+                    if !v["ended"].as_bool().unwrap_or(true) {
+                        v["link"] = json!(link(&rigs, &x.worker));
+                    }
                 }
                 if let Some(by) = placed(g, r, ours.is_some()) {
                     v["placed"] = json!(by);
@@ -1025,6 +1091,47 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_password_the_mine_wont_count_is_refused() {
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            none(),
+            Some("stratum+tcp://mine.example:3335".into()),
+        )
+        .unwrap()
+        .with_default_prefix(Arc::new(|| Some("hashu".into())))
+        .with_rigs(Arc::new(|p: &str| p == "pw=op"), Arc::new(Vec::new));
+        let e = a.set(&json!({ "pool": { "pass": "x" } })).unwrap_err();
+        assert!(e.contains("won't count"), "{e}");
+        assert_eq!(a.status(0)["pool"]["pass_auto"], true, "not saved");
+        // The rig secret counts.
+        let v = a.set(&json!({ "pool": { "pass": "pw=op" } })).unwrap();
+        assert_eq!(v["pool"]["pass_auto"], false);
+        // Empty goes back to the mine's own.
+        let v = a.set(&json!({ "pool": { "pass": "" } })).unwrap();
+        assert_eq!(v["pool"]["pass_auto"], true);
+        assert!(a.status_with(0, true)["pool"]["pass"]
+            .as_str()
+            .unwrap()
+            .starts_with("pw="));
+        // Another pool takes any password.
+        a.set(&json!({ "pool": { "url": "stratum+tcp://other.example:3333", "pass": "x" } }))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_running_rental_says_how_it_reaches_the_mine() {
+        let rigs = vec![
+            ("hashu.mrr-accio-lumos".to_string(), true),
+            ("hashu.mrr-nox-reparo".to_string(), false),
+            ("asherp.bitaxe".to_string(), true),
+        ];
+        assert_eq!(link(&rigs, "mrr-accio-lumos"), "counted");
+        assert_eq!(link(&rigs, "mrr-nox-reparo"), "uncounted");
+        assert_eq!(link(&rigs, "mrr-lumos"), "offline");
+    }
+
+    #[test]
     fn pool_fills_in_from_the_mine_and_follows_it_until_edited() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("autorent.json");
@@ -1277,6 +1384,8 @@ mod tests {
         assert_eq!(r[0]["worker"], w);
         assert_eq!(r[0]["purpose"]["kind"], "lane");
         assert_eq!(r[0]["placed"], "manual");
+        assert_eq!(r[0]["link"], "offline", "no rig connected");
+        assert!(r[1].get("link").is_none(), "ended");
         assert_eq!(
             (r[1]["id"].as_str(), r[1]["ended"].as_bool()),
             (Some("400"), Some(true))
