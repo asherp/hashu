@@ -138,6 +138,7 @@ details.words summary { cursor: pointer; color: var(--ink-2, inherit); font-size
     <div class="slider" id="amount-slider-wrap" hidden><input type="range" id="amount-slider" min="0" max="1000" step="1" aria-label="Amount"><div class="ends" id="amount-ends"><span></span><span></span></div></div>
     <div class="row" id="methods-row"><span class="note">Pay with</span><div class="seg" id="methods"></div></div>
     <div class="price"><b id="price">—</b><span class="note" id="price-label"></span></div>
+    <p class="note" id="buy-eta" hidden></p>
     <p class="note" id="onchain-note" hidden></p>
     <p class="note seller" id="seller-buy" hidden></p>
     <p class="note" id="redeem-by" hidden></p>
@@ -327,10 +328,18 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const fmtTih = (x, d) => { if (!Number.isFinite(x)) return '—'; d = d ?? (Math.abs(x) < 10 ? 2 : Math.abs(x) < 100 ? 1 : 0); return x.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) }
 // What the order costs, in sats (Lightning) or the stablecoin, rounded up
 // the way the mint quotes it. null without a price.
+// The price per PiH for an order of `tih`: its size tier when the mine
+// prices by size (cheaper for bigger orders), else its one price.
+function tierFor (tiers, tih, one) {
+  const t = (tiers || []).find((x) => x.up_to_tih == null || tih <= x.up_to_tih)
+  return t ? (t.msat_per_pih ?? t.usdt_per_pih) : one
+}
+const msatFor = (tih) => tierFor(st.info && st.info.price_tiers, tih, st.info && st.info.msat_per_pih)
+const usdtFor = (tih) => tierFor(st.info && st.info.usdt_price_tiers, tih, st.info && st.info.usdt_per_pih)
 function priceOf (tih) {
   const i = st.info; if (!i) return null
-  if (STABLES[st.method]) return i.usdt_per_pih != null ? Number((tih * i.usdt_per_pih / TIH_PER_PIH).toFixed(2)) : null
-  return i.msat_per_pih != null ? Math.ceil(tih * i.msat_per_pih / TIH_PER_PIH / 1000) : null
+  if (STABLES[st.method]) return usdtFor(tih) != null ? Number((tih * usdtFor(tih) / TIH_PER_PIH).toFixed(2)) : null
+  return msatFor(tih) != null ? Math.ceil(tih * msatFor(tih) / TIH_PER_PIH / 1000) : null
 }
 // The amount box, its unit toggle and the stock-sized chips (assets/amount.js,
 // shared with the operator's test mint form).
@@ -391,20 +400,26 @@ function renderPrice () {
   const i = st.info; if (!i) return
   const n = Math.max(1, amt.tih)
   const coin = STABLES[st.method]
-  if (coin && i.usdt_per_pih != null) {
+  const usdt = usdtFor(n)
+  const msat = msatFor(n)
+  if (coin && usdt != null) {
     const sc = amountScale()
     $('price-label').textContent = sc.unit === 'rate'
-      ? `${(i.usdt_per_pih * sc.f / TIH_PER_PIH).toFixed(4)} ${coin} per ${sc.label}`
-      : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${(i.usdt_per_pih).toFixed(6)} ${coin} per PiH`
-    $('price').textContent = `${(n * i.usdt_per_pih / TIH_PER_PIH).toFixed(2)} ${coin}`
-  } else if (i.msat_per_pih != null) {
+      ? `${(usdt * sc.f / TIH_PER_PIH).toFixed(4)} ${coin} per ${sc.label}`
+      : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${(usdt).toFixed(6)} ${coin} per PiH`
+    $('price').textContent = `${(n * usdt / TIH_PER_PIH).toFixed(2)} ${coin}`
+  } else if (msat != null) {
     const sc = amountScale()
-    const perUnit = i.msat_per_pih * sc.f / TIH_PER_PIH / 1000
+    const perUnit = msat * sc.f / TIH_PER_PIH / 1000
     $('price-label').textContent = sc.unit === 'rate'
       ? `${perUnit >= 1 ? `${fmtUnits(perUnit, 3)} sats` : `${fmtUnits(perUnit * 1000, 3)} msat`} per ${sc.label}`
-      : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${i.msat_per_pih.toLocaleString()} msat per PiH`
-    $('price').textContent = `${Math.ceil(n * i.msat_per_pih / TIH_PER_PIH / 1000).toLocaleString()} sats`
+      : `${sc.unit === 'money' ? `${fmtHashes(n)} at ` : ''}${msat.toLocaleString()} msat per PiH`
+    $('price').textContent = `${Math.ceil(n * msat / TIH_PER_PIH / 1000).toLocaleString()} sats`
   } else { $('price').textContent = '—' }
+  // How long it takes if redeemed right after buying.
+  const eta = etaText(n)
+  $('buy-eta').textContent = eta
+  $('buy-eta').hidden = !eta
   updateBuy()
 }
 // Capacity split: allocated (sold, or still being delivered) + available
@@ -476,15 +491,17 @@ function etaText (n) {
   const d = st.info && st.info.delivery
   if (!d) return ''
   const hs = d.hashrate_hs || 0
-  if (!(hs > 0)) return 'No hashrate on the mine right now; delivery starts when its miners are back.'
+  // With Auto purchase on, the curve counts the rigs the mine would rent.
+  const avail = d.available_hashrate_hs > hs ? d.available_hashrate_hs : 0
+  const curve = curveEta(d.finish_curve, n)
+  if (!(hs > 0) && curve == null) return 'No hashrate on the mine right now; delivery starts when its miners are back.'
   // The mine's replay of its rules (finish_curve); older mines: rigs
   // shared by size, a new one finishing last, none under min_run_s.
-  const rate = hs
-  const total = curveEta(d.finish_curve, n) ?? Math.max((d.start_in_s || 0) + (d.min_run_s || 0), (d.queue_tih + n) * HASHES_PER_TIH / hs)
-  const ahead = d.queue_tih > 0.0005 ? `, sharing rigs with ${d.open_redemptions} open redemption${d.open_redemptions === 1 ? '' : 's'}` : ''
+  const rate = avail ? `${fmtRate(hs)} (${fmtRate(avail)} available)` : fmtRate(hs)
+  const total = curve ?? Math.max((d.start_in_s || 0) + (d.min_run_s || 0), ((d.queue_tih || 0) + n) * HASHES_PER_TIH / hs)
   const done = new Date(Date.now() + Math.round(total / 60) * 60000)
   const clock = done.toLocaleTimeString([], total > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
-  return `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${fmtRate(rate)}${ahead}.`
+  return `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${rate}.`
 }
 // The seller of this mint's vouchers and their terms of sale. With a
 // terms link, buying and redeeming each need the box ticked first.

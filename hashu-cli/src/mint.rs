@@ -1813,6 +1813,22 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             a.for_sale_tih(hashu_mint::capacity::now_ms())
         }));
     }
+    // Available hashrate + ETAs with the rentals Auto purchase would make.
+    {
+        let (a, b) = (autorent.clone(), autorent.clone());
+        let _ = checkout.planned.set(crate::checkout::Planned {
+            extra_ths: Box::new(move || a.for_sale_ths(hashu_mint::capacity::now_ms())),
+            finish_s: Box::new(move |tih| b.planned_finish_s(tih, hashu_mint::capacity::now_ms())),
+        });
+    }
+    // Planned price: what the planner would rent for a purchase redeemed
+    // at once.
+    {
+        let a = autorent.clone();
+        controls.set_planned_price(Arc::new(move |tih| {
+            a.planned_msat_per_pih(tih, hashu_mint::capacity::now_ms())
+        }));
+    }
     {
         let (mint, ledger, router, sats) = (
             mint.clone(),

@@ -142,7 +142,7 @@ details.how p { margin: 6px 0 0; }
 .switch input:checked + .knob { background: var(--brand); }
 .switch input:checked + .knob::after { transform: translateX(16px); }
 .switch input:focus-visible + .knob { outline: 2px solid var(--brand); outline-offset: 2px; }
-.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; background: transparent; color: var(--ink-2); padding: 4px 10px; cursor: pointer; font: inherit; font-size: 12px; }
 .seg button.on { background: var(--brand); color: var(--brand-ink); }
 @media (max-width: 480px) { #span button { padding: 4px 7px; } }
@@ -736,7 +736,7 @@ td.num, th.num { text-align: right; }
       <h2 id="h-ctl">Price</h2>
       <div class="row">
         <span class="ctl"><span class="note">Price</span>
-        <span class="seg" id="price-src"><button type="button" data-v="market">Market + markup</button><button type="button" data-v="rental">Rental + markup</button><button type="button" data-v="fixed">Fixed</button></span></span>
+        <span class="seg" id="price-src"><button type="button" data-v="market">Market + markup</button><button type="button" data-v="rental">Rental + markup</button><button type="button" data-v="planned">Planned + markup</button><button type="button" data-v="fixed">Fixed</button></span></span>
       </div>
       <div class="row" id="markup-row">
         <label for="markup">Markup</label>
@@ -1454,6 +1454,8 @@ function render () {
     ? `Every rail sells at the fixed price, with no markup.${src ? ` The market (${src}) is ${ctl.market_msat_per_pih != null ? fmtPriceIn(ctl.market_msat_per_pih, fu) : 'not available'} right now.` : ' This mine has no market source (HASHU_PRICE=fixed).'}`
     : ctl.price_source === 'rental'
       ? `${rentalNote()} The markup applies to every rail's base price.`
+      : ctl.price_source === 'planned'
+        ? `Each purchase is priced at what Automatic renting would pay, MRR's 3% fee included, to finish it if redeemed at once${ctl.planned_msat_per_pih != null ? ` (${fmtPriceIn(ctl.planned_msat_per_pih, fu)} for 1,000 PiH now)` : ''}, plus the markup. When it would rent nothing: ${rentalNote()[0].toLowerCase()}${rentalNote().slice(1)}`
       : `Following ${src}${ctl.market_msat_per_pih != null ? ` at ${fmtPriceIn(ctl.market_msat_per_pih, fu)} before markup` : ', which has no fresh price right now'}. The markup applies to every rail's base price. The fallback price is used while the market has no fresh price${ctl.fixed_msat_per_pih != null ? '' : ' (none set: quotes are refused then)'}.`
 
 // Capacity split: allocated (sold, or still being delivered) + available

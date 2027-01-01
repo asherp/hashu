@@ -411,6 +411,11 @@ async fn small_routes_answer() {
     // Nor does it say how much hashrate is rented or when that ends.
     assert!(info.get("rented_ths").is_none(), "{info}");
     assert!(info.get("capacity_ends_ms").is_none(), "{info}");
+    // One price tier (not priced from planned rentals), at the headline.
+    let tiers = info["price_tiers"].as_array().unwrap();
+    assert_eq!(tiers.len(), 1, "{info}");
+    assert!(tiers[0]["up_to_tih"].is_null());
+    assert_eq!(tiers[0]["msat_per_pih"], info["msat_per_pih"]);
 
     // A token that isn't one.
     let (code, _) = shop
