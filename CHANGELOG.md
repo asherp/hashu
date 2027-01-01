@@ -10,6 +10,11 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #347 Simulation: choose redemption rentals by replaying orders
   - ETA replay takes rigs that arrive and leave
   - Measurement on a real MRR listing; nothing rents
+- #343 Checkout asks to agree to the Terms of Service; mine serves its terms at /terms.md
+- #345 Automatic renting: base rigs from half the daily budget, in doubling sizes
+  - The other half covers waiting redemptions; says what budget would cover a gap
+  - Reads every rig size band, so small rigs show up
+  - Saving settings plans again at once
 
 ## 2026.1231.4
 

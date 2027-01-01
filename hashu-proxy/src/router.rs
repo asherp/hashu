@@ -876,6 +876,18 @@ impl Router {
         self.reconcile();
     }
 
+    /// Set the SHA-256 of the password the mine's own rentals use
+    /// ([`HomeConfig::rental_secret_sha256`]). Rigs are re-sorted and moved
+    /// on the spot.
+    pub fn set_rental_secret(&self, sha256: Option<String>) {
+        {
+            let mut home = self.home.write().unwrap_or_else(|e| e.into_inner());
+            home.rental_secret_sha256 = sha256.map(|h| h.trim().to_ascii_lowercase());
+        }
+        self.resort_rigs();
+        self.reconcile();
+    }
+
     /// How many connected rigs count as Hashu's only through the previous
     /// rig secret.
     pub fn rigs_on_previous_secret(&self) -> usize {
@@ -5368,6 +5380,27 @@ mod tests {
             operator_secret_sha256: secret.map(crate::suppliers::secret_hash),
             ..HomeConfig::off()
         })
+    }
+
+    #[test]
+    fn the_rental_password_makes_a_rig_hashus_alongside_the_rig_secret() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = prefix_router(ledger.clone(), Some("main"));
+        open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
+        let a = rig(&router, "hashu.mrr-accio-lumos", "pw=rent");
+        assert_eq!(a.route.redemption_id(), None, "not yet accepted");
+        router.set_rental_secret(Some(crate::suppliers::secret_hash("rent")));
+        assert_eq!(switch_target(&a).redemption_id(), Some(rid(1)));
+        // The operator's own secret still works, and the rental one is not
+        // a previous secret.
+        assert!(router.home_config().is_operator_secret(Some("main")));
+        assert_eq!(router.rigs_on_previous_secret(), 0);
+        let cfg = router.home_config();
+        let id = MinerIdentity::from_authorize("x.y", "pw=rent", &cfg);
+        assert!(id.operator && !id.previous_secret);
+        router.set_rental_secret(None);
+        let id = MinerIdentity::from_authorize("x.y", "pw=rent", &router.home_config());
+        assert!(!id.operator);
     }
 
     #[test]

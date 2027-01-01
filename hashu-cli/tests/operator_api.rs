@@ -2820,7 +2820,7 @@ async fn rental_settings_and_confirm() {
     assert_eq!(v["settings"]["max_sats_per_day"], 15_000);
     assert_eq!(v["settings"]["max_sats_per_rental"], 3_000);
     assert_eq!(v["pool"]["url"], "stratum+tcp://mine.example:3335");
-    let (code, v) = api.post("/api/autorent", json!({ "lanes": 0 })).await;
+    let (code, v) = api.post("/api/autorent", json!({ "lanes": 11 })).await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
     let (code, _) = answer(api.req(reqwest::Method::POST, "/api/autorent").body("{")).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
@@ -2830,12 +2830,12 @@ async fn rental_settings_and_confirm() {
     let (code, v) = api
         .post(
             "/api/autorent",
-            json!({ "base_ths": 0.0, "lanes": 4,
+            json!({ "lanes": 4,
                     "pool": { "url": "stratum+tcp://mine.example:3335", "user": "hashu", "pass": "pw" } }),
         )
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
-    assert_eq!(v["settings"]["base_ths"], 0.0);
+    assert_eq!(v["base_ths"], 0.0, "no listing read yet");
     assert_eq!(v["settings"]["lanes"], 4);
     assert_eq!(v["pool"]["pass_set"], true);
     // Renting a proposal that isn't there is refused.
