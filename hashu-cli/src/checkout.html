@@ -63,6 +63,8 @@ button.act:disabled { opacity: 0.5; cursor: default; }
 .note { color: var(--ink-3); font-size: 13px; margin: 0; }
 .note.seller label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
 .note.seller input { margin-top: 2px; }
+.note.seller .by { display: block; font-size: 12px; margin-bottom: 4px; }
+.note.seller label span { color: var(--ink-2); font-size: 14px; }
 .note.soldout { color: var(--bad); background: var(--bad-bg); border: 1px solid var(--bad); border-radius: 8px; padding: 10px 14px; font-size: 14px; }
 .chips button:disabled { opacity: 0.4; cursor: not-allowed; }
 #amount:disabled { opacity: 0.5; }
@@ -478,14 +480,14 @@ function etaText (n) {
 // The seller of this mint's vouchers and their terms of sale. With a
 // terms link, buying and redeeming each need the box ticked first.
 function showSeller (seller) {
-  for (const [id, act] of [['seller-buy', 'buying'], ['seller-redeem', 'redeeming']]) {
+  for (const id of ['seller-buy', 'seller-redeem']) {
     const el = $(id)
     if (!seller || !seller.name) { el.hidden = true; el.innerHTML = ''; continue }
     const url = seller.terms_url && /^(https?:\/\/|\/(?!\/))/.test(seller.terms_url) ? seller.terms_url : ''
     const was = el.querySelector('input') && el.querySelector('input').checked
     el.innerHTML = url
-      ? `<label><input type="checkbox" class="agree"${was ? ' checked' : ''}><span>Sold by <b>${esc(seller.name)}</b>. I agree to the seller's <a href="${esc(url)}" target="_blank" rel="noopener">terms of sale</a>, which apply to ${act} these vouchers.</span></label>`
-      : `Sold by <b>${esc(seller.name)}</b>.`
+      ? `<span class="by">Sold by ${esc(seller.name)}</span><label><input type="checkbox" class="agree"${was ? ' checked' : ''}><span>I agree to the <a href="${esc(url)}" target="_blank" rel="noopener">Terms of Service</a></span></label>`
+      : `Sold by ${esc(seller.name)}`
     el.hidden = false
   }
 }
@@ -493,7 +495,7 @@ function showSeller (seller) {
 function agreed (id) {
   const box = $(id).querySelector('input.agree')
   if (!box || box.checked) return true
-  alertMsg("Please tick the box to accept the seller's terms of sale first.")
+  alertMsg('Please agree to the Terms of Service first.')
   box.focus()
   return false
 }

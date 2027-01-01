@@ -30,6 +30,10 @@ use pulldown_cmark::{html, Event, Options, Parser};
 /// Where the terms are served on the mint's host.
 pub const PATH: &str = "/terms/";
 
+/// The same terms as Markdown text, for wallets that show them in place
+/// (readable from any origin).
+pub const TEXT_PATH: &str = "/terms.md";
+
 /// Placeholders a terms file may use, with the flag and env var that
 /// fill each.
 pub const PLACEHOLDERS: &[(&str, &str, &str)] = &[
@@ -133,6 +137,8 @@ struct Inner {
     saved: Vars,
     /// The rendered page, when a file is served.
     page: Option<Arc<String>>,
+    /// The filled-in Markdown, when a file is served ([`TEXT_PATH`]).
+    text: Option<Arc<String>>,
 }
 
 fn merged(env: &Vars, saved: &Vars) -> Vars {
@@ -191,14 +197,15 @@ impl Terms {
     ) -> Result<()> {
         let mut inner = self.inner.write().unwrap();
         let vars = merged(&env, &inner.saved);
-        let page = match &template {
-            Some(md) => Some(Arc::new(render(&fill(md, &vars).context("--terms-file")?))),
+        let text = match &template {
+            Some(md) => Some(Arc::new(fill(md, &vars).context("--terms-file")?)),
             None => None,
         };
         inner.template = template;
         inner.link = link;
         inner.env = env;
-        inner.page = page;
+        inner.page = text.as_deref().map(|t| Arc::new(render(t)));
+        inner.text = text;
         Ok(())
     }
 
@@ -228,19 +235,18 @@ impl Terms {
         if inner.link.is_some() && !vars.contains_key("SELLER_NAME") {
             return Err("the terms need a seller name".into());
         }
-        let page = match &inner.template {
+        let text = match &inner.template {
             Some(md) => {
                 if let Some(k) = used(md).into_iter().find(|k| !vars.contains_key(k)) {
                     return Err(format!("the terms use {}: it can't be blank", label(k)));
                 }
-                Some(Arc::new(render(
-                    &fill(md, &vars).map_err(|e| e.to_string())?,
-                )))
+                Some(Arc::new(fill(md, &vars).map_err(|e| e.to_string())?))
             }
             None => None,
         };
         inner.saved = saved;
-        inner.page = page;
+        inner.page = text.as_deref().map(|t| Arc::new(render(t)));
+        inner.text = text;
         Ok(())
     }
 
@@ -258,6 +264,11 @@ impl Terms {
     /// The rendered terms page, when the mine serves a file.
     pub fn page(&self) -> Option<Arc<String>> {
         self.inner.read().unwrap().page.clone()
+    }
+
+    /// The filled-in Markdown, when the mine serves a file.
+    pub fn text(&self) -> Option<Arc<String>> {
+        self.inner.read().unwrap().text.clone()
     }
 
     /// The mine serves a terms file at [`PATH`].
@@ -363,12 +374,32 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// `/terms` and `/terms/`; nothing when no terms file is set.
+/// `/terms`, `/terms/` and [`TEXT_PATH`]; nothing when no terms file is
+/// set.
 pub fn router(terms: Arc<Terms>) -> axum::Router {
     if !terms.served() {
         return axum::Router::new();
     }
+    let text = terms.clone();
     axum::Router::new()
+        .route(
+            TEXT_PATH,
+            get(move || {
+                let text = text.clone();
+                async move {
+                    use axum::http::header;
+                    (
+                        [
+                            (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
+                            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                        ],
+                        text.text()
+                            .map(|t| t.as_str().to_owned())
+                            .unwrap_or_default(),
+                    )
+                }
+            }),
+        )
         .route("/terms", get(|| async { Redirect::permanent(PATH) }))
         .route(
             PATH,
@@ -469,6 +500,48 @@ mod tests {
         assert!(!page.contains("Texas"));
     }
 
+    #[tokio::test]
+    async fn serves_the_text_to_any_origin() {
+        use tower::ServiceExt;
+        let t = Arc::new(Terms::default());
+        t.configure(
+            Some("# T\n\n<b>{{SELLER_NAME}}</b>".into()),
+            Some(PATH.into()),
+            Vars::from([("SELLER_NAME", "A_B".to_string())]),
+        )
+        .unwrap();
+        let res = router(t)
+            .oneshot(
+                axum::http::Request::get(TEXT_PATH)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let h = res.headers();
+        assert_eq!(h["content-type"], "text/markdown; charset=utf-8");
+        assert_eq!(h["access-control-allow-origin"], "*");
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"# T\n\n<b>A\\_B</b>");
+    }
+
+    #[tokio::test]
+    async fn no_routes_without_a_file() {
+        use tower::ServiceExt;
+        let res = router(Arc::new(Terms::default()))
+            .oneshot(
+                axum::http::Request::get(TEXT_PATH)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+    }
+
     #[test]
     fn placeholders_fail_fast() {
         let vars = example_vars();
@@ -509,6 +582,10 @@ mod tests {
         t.configure(Some(md), Some(PATH.into()), env).unwrap();
         assert!(t.served());
         assert!(t.page().unwrap().contains("saved@example.com"));
+        assert_eq!(
+            t.text().unwrap().as_str(),
+            "# T\n\nBy Env Co, write saved@example.com."
+        );
         assert_eq!(t.seller().unwrap().name, "Env Co");
         assert_eq!(t.seller().unwrap().terms_url.as_deref(), Some(PATH));
         let j = t.json();
