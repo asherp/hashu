@@ -983,8 +983,7 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
 const ETA_WINDOW: Duration = Duration::from_secs(300);
 
 /// What a delivery estimate needs: the hashrate that fills this mint's
-/// redemptions and the TiH still owed to open ones, which are served
-/// before a new one.
+/// redemptions and when a new one would be filled.
 ///
 /// The hashrate is the summed per-rig EWMA of the rigs that serve this
 /// mint's orders (`Router::operator_hashrate`, the same figure capacity
@@ -994,13 +993,7 @@ const ETA_WINDOW: Duration = Duration::from_secs(300);
 /// declared TH/s is not added again. Without a live source (tests and
 /// tools) it falls back to all accepted work over [`ETA_WINDOW`].
 fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
-    let queue: Vec<_> = s.ledger.active();
     let rig_queue = s.router.get().map(|r| r.rig_queue(None));
-    let queue_tih: f64 = queue
-        .iter()
-        .map(|r| r.target_hashes.saturating_sub(r.accumulated_hashes) as f64)
-        .sum::<f64>()
-        / HASHES_PER_TIH as f64;
     let (hashrate_hs, source, window) = if live.available {
         (
             Some(live.measured_ths * 1e12),
@@ -1031,8 +1024,9 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
         // constant); "all_shares": every accepted share over window_s.
         "hashrate_source": source,
         "window_s": window.as_secs(),
-        "queue_tih": queue_tih,
-        "open_redemptions": queue.len(),
+        // No TiH still owed or count of open redemptions: this page is
+        // public, and finish_curve already counts them. The operator API
+        // has both.
         // Rigs filling this mint's orders now; null without a router.
         "rigs": rig_queue.as_ref().map(|q| q.rigs),
         // Seconds until a redemption opened now gets its first rig: 0 when
@@ -1040,9 +1034,7 @@ fn delivery_json(s: &CheckoutState, live: &LiveView) -> Value {
         // null when there is no estimate (no rigs, or no router).
         "start_in_s": rig_queue.as_ref().and_then(|q| q.new_order_start_s),
         // The shortest a redemption runs: rigs are shared by redemption
-        // size, none faster than this. A new redemption finishes last of
-        // those open, so its ETA is about
-        // max(start_in_s + min_run_s, (queue + amount) / hashrate).
+        // size, none faster than this (older wallets' fallback ETA).
         "min_run_s": hashu_proxy::router::TARGET_RUN.as_secs(),
         // [[tih, seconds], ...]: when a redemption of that many TiH opened
         // now should be filled, alongside the open ones and if no other
@@ -3400,6 +3392,9 @@ mod tests {
             assert_eq!(v["delivery"]["window_s"], 300);
             assert!(v["delivery"]["rigs_down_since_ms"].is_null(), "{v}");
             assert_eq!(v["delivery"]["min_run_s"], 300);
+            // What's owed and how many are open stay private.
+            assert!(v["delivery"].get("queue_tih").is_none(), "{v}");
+            assert!(v["delivery"].get("open_redemptions").is_none(), "{v}");
             // No router: no finish table.
             assert_eq!(v["delivery"]["finish_curve"], json!([]));
             let r = Arc::new(hashu_proxy::router::Router::new(

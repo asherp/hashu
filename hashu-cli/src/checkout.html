@@ -476,7 +476,7 @@ function etaText (n) {
   // The mine's replay of its rules (finish_curve); older mines: rigs
   // shared by size, a new one finishing last, none under min_run_s.
   const rate = avail ? `${fmtRate(hs)} (${fmtRate(avail)} available)` : fmtRate(hs)
-  const total = curve ?? Math.max((d.start_in_s || 0) + (d.min_run_s || 0), (d.queue_tih + n) * HASHES_PER_TIH / hs)
+  const total = curve ?? Math.max((d.start_in_s || 0) + (d.min_run_s || 0), ((d.queue_tih || 0) + n) * HASHES_PER_TIH / hs)
   const done = new Date(Date.now() + Math.round(total / 60) * 60000)
   const clock = done.toLocaleTimeString([], total > 86400 ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
   return `Delivers in about ${fmtMinutes(total)} (done by ${clock}) at ${rate}.`

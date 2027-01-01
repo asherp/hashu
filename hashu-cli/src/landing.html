@@ -268,20 +268,17 @@ document.addEventListener('click', (ev) => {
 });
 
 // Live hashrate of the rigs that fill this mint's orders (the same figure
-// the stock and redemption ETAs use), plus what is waiting on it.
+// the stock and redemption ETAs use).
 function showRate(i) {
   const d = i.delivery || {};
   if (d.hashrate_hs == null) { $('s-rate').innerHTML = '<small>not reported</small>'; return; }
   const r = fmtRate(d.hashrate_hs);
   const avg = d.hashrate_source === 'operator_rigs' ? `live, ${Math.round((d.window_s || 300) / 60)} min average` : `accepted work, last ${Math.round((d.window_s || 300) / 60)} min`;
-  const n = d.open_redemptions || 0;
-  const queue = d.hashrate_hs > 0
-    ? (n ? `redeeming: ${fmtHashes(d.queue_tih || 0)} to go` : 'idle, ready to redeem')
-    : 'no rigs connected';
+  const queue = d.hashrate_hs > 0 ? '' : 'no rigs connected';
   // What the mine could bring online with its rental budget (Auto purchase).
   const a = d.available_hashrate_hs > d.hashrate_hs ? fmtRate(d.available_hashrate_hs) : null;
   const avail = a ? ` <small>(${a.v} ${a.u} available)</small>` : '';
-  $('s-rate').innerHTML = `${r.v} <small>${r.u}</small>${avail}<div class="sub">${avg}</div><div class="sub">${queue}</div>`;
+  $('s-rate').innerHTML = `${r.v} <small>${r.u}</small>${avail}<div class="sub">${avg}</div>${queue ? `<div class="sub">${queue}</div>` : ''}`;
   $('s-rate').title = `${fmt(d.hashrate_hs / 1e12, 3)} TH/s`;
 }
 
