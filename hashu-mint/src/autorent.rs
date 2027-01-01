@@ -1113,7 +1113,8 @@ pub fn price_curve(
                 .sum();
             PricePoint {
                 tih: hashes / TIH,
-                msat_per_pih: (delivered > 0.0).then(|| cost as f64 * 1_000.0 / (delivered / PIH)),
+                msat_per_pih: (delivered > 0.0)
+                    .then_some(cost as f64 * 1_000.0 / (delivered / PIH)),
                 rigs: plan.len() as u32,
                 ths: plan.iter().map(|(r, _, _)| r.ths).sum(),
                 cost_sats: cost,

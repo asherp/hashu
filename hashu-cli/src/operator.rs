@@ -1320,7 +1320,7 @@ impl ControlledPricer {
         let follows = ControlledOracle(self.controls.clone())
             .sample_at(SystemTime::now())
             .map(msat_per_pih_from_sats_per_ths)?;
-        (follows > 0.0 && planned > 0.0).then(|| planned / follows)
+        (follows > 0.0 && planned > 0.0).then_some(planned / follows)
     }
 }
 
