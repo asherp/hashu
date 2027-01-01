@@ -40,6 +40,67 @@ pub fn worker_name(taken: &HashSet<String>) -> String {
     crate::rig_names::pick("mrr", taken)
 }
 
+/// How far a rental check replays the router's rules.
+const REPLAY_FOR_S: f64 = 72.0 * 3_600.0;
+/// Most passes per replay.
+const REPLAY_STEPS: usize = 20_000;
+
+/// [`autorent::Replayer`] on the router's rules ([`hashu_proxy::eta`]).
+pub fn replay(orders: &[autorent::OpenOrder], rigs: &[autorent::PlanRig]) -> Vec<Option<f64>> {
+    let o = orders
+        .iter()
+        .map(|o| hashu_proxy::eta::SimOrder {
+            size: o.size,
+            remaining: o.remaining,
+            rate_cap: o.rate_cap,
+            waited: o.waited_s,
+            routable: o.routable,
+        })
+        .collect();
+    let r = rigs
+        .iter()
+        .map(|r| {
+            (
+                hashu_proxy::eta::SimRig {
+                    on: r.on,
+                    rate: r.rate,
+                },
+                r.from_s,
+                r.until_s,
+            )
+        })
+        .collect();
+    hashu_proxy::eta::finish_times_windowed(o, r, REPLAY_FOR_S, REPLAY_STEPS).done
+}
+
+/// The router's open orders and rigs, for [`autorent::Inputs`].
+pub fn plan_input(
+    p: hashu_proxy::router::PlanInput,
+) -> (Vec<autorent::OpenOrder>, Vec<autorent::LiveRig>) {
+    let orders = p
+        .orders
+        .into_iter()
+        .map(|(o, opened_ms)| autorent::OpenOrder {
+            size: o.size,
+            remaining: o.remaining,
+            rate_cap: o.rate_cap,
+            waited_s: o.waited,
+            routable: o.routable,
+            opened_ms,
+        })
+        .collect();
+    let rigs = p
+        .rigs
+        .into_iter()
+        .map(|(r, user)| autorent::LiveRig {
+            rate: r.rate,
+            on: r.on,
+            user,
+        })
+        .collect();
+    (orders, rigs)
+}
+
 /// Gives an MRR client for the connected key, if any.
 pub type AccountFn = Arc<dyn Fn() -> Option<MrrAccount> + Send + Sync>;
 /// Gives the worker prefix rentals use until one is saved (the operator's
@@ -596,6 +657,65 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_follows_the_router_s_rules_and_rig_windows() {
+        let th = 1e12;
+        let order = autorent::OpenOrder {
+            size: 3600.0 * 10.0 * th,
+            remaining: 3600.0 * 10.0 * th,
+            routable: true,
+            ..Default::default()
+        };
+        // A rig arriving after 30 min: done at 1.5 h.
+        let rig = autorent::PlanRig {
+            rate: 10.0 * th,
+            on: None,
+            from_s: 1800.0,
+            until_s: f64::INFINITY,
+        };
+        let f = replay(std::slice::from_ref(&order), &[rig])[0].unwrap();
+        assert!((f - 5400.0).abs() < 1.0, "{f}");
+        let p = hashu_proxy::router::PlanInput {
+            orders: vec![(
+                hashu_proxy::eta::SimOrder {
+                    size: 5.0,
+                    remaining: 2.0,
+                    rate_cap: Some(1.0),
+                    waited: 3.0,
+                    routable: true,
+                },
+                Some(7),
+            )],
+            rigs: vec![(
+                hashu_proxy::eta::SimRig {
+                    on: Some(0),
+                    rate: 9.0,
+                },
+                Some("a.b".into()),
+            )],
+        };
+        let (o, r) = plan_input(p);
+        assert_eq!(
+            o,
+            vec![autorent::OpenOrder {
+                size: 5.0,
+                remaining: 2.0,
+                rate_cap: Some(1.0),
+                waited_s: 3.0,
+                routable: true,
+                opened_ms: Some(7),
+            }]
+        );
+        assert_eq!(
+            r,
+            vec![autorent::LiveRig {
+                rate: 9.0,
+                on: Some(0),
+                user: Some("a.b".into())
+            }]
+        );
+    }
     use hashu_mint::autorent::Inputs;
 
     fn rig(id: u64, ths: f64, price: f64) -> ListedRig {
@@ -734,7 +854,7 @@ mod tests {
                 .filter(|e| e["kind"] == "lane")
                 .count()
         };
-        assert_eq!(lanes(&a.status(0)), 4, "4 base rigs by default");
+        assert_eq!(lanes(&a.status(0)), 0, "no base rigs by default");
         let v = a.set(&json!({ "lanes": 2 })).unwrap();
         assert_eq!(lanes(&v), 2, "{v}");
         assert_eq!(v["lane_ths"].as_array().unwrap().len(), 2);

@@ -14,6 +14,8 @@ pub mod home;
 pub mod meter;
 pub mod pool_check;
 pub mod reliability;
+#[cfg(test)]
+mod rent_search;
 pub mod router;
 pub mod sessions;
 pub mod stratum;

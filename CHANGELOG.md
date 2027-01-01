@@ -7,6 +7,11 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #347 Automatic renting: rents the cheapest rigs that finish waiting redemptions in time
+  - Replays the rig-sharing rules with candidate rigs, planned 15 % early
+  - No base rigs by default: the whole budget is for redemptions
+  - Simulation on a real MRR listing (cargo test rent_search / rent_days)
+
 ## 2027.101.1
 
 - #343 Checkout asks to agree to the Terms of Service; mine serves its terms at /terms.md

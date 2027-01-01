@@ -1844,6 +1844,37 @@ impl Router {
             .collect()
     }
 
+    /// The operator's open orders (oldest first, with when each was
+    /// opened, Unix ms) and rigs (with their authorize user), as
+    /// [`crate::eta`] takes them: for planning rentals by replaying the
+    /// router's rules with rigs added.
+    pub fn plan_input(&self) -> PlanInput {
+        let now = Instant::now();
+        let serves = |b: &Binding| b.serves.mint() == Some(None);
+        let active: Vec<Redemption> = self
+            .routable_active()
+            .into_iter()
+            .filter(|r| r.supplier.is_none())
+            .collect();
+        let inner = self.lock();
+        let (orders, rigs) = sim_input(&active, &inner, &serves, now);
+        // sim_input walks the same connections in the same order.
+        let names: Vec<Option<String>> = inner
+            .conns
+            .values()
+            .filter(|b| serves(b))
+            .map(|b| b.rig.clone())
+            .collect();
+        drop(inner);
+        PlanInput {
+            orders: orders
+                .into_iter()
+                .zip(active.iter().map(|r| r.opened_ms))
+                .collect(),
+            rigs: rigs.into_iter().zip(names).collect(),
+        }
+    }
+
     /// Seconds until a redemption of each of `amounts` (hashes), opened
     /// now on a mint (`None` = the operator's), should be filled,
     /// alongside the open ones; `None` where there is no estimate. See
@@ -2445,6 +2476,15 @@ pub struct OrderStart {
     /// the other open orders (see [`crate::eta`]); `None` without an
     /// estimate.
     pub finish_s: Option<f64>,
+}
+
+/// What [`Router::plan_input`] gives.
+#[derive(Debug, Clone, Default)]
+pub struct PlanInput {
+    /// Open orders, oldest first, with when each was opened (Unix ms).
+    pub orders: Vec<(crate::eta::SimOrder, Option<u64>)>,
+    /// Rigs, with the miner's authorize user once seen.
+    pub rigs: Vec<(crate::eta::SimRig, Option<String>)>,
 }
 
 /// An open order as [`estimate_starts`] sees it, oldest first.
@@ -3878,6 +3918,34 @@ mod tests {
         router.reconcile_at(t0);
         let f = router.finish_times();
         assert!(f[&rid(1)] > alone + 300.0, "{:?}", f);
+    }
+
+    #[test]
+    fn plan_input_is_what_the_estimates_replay() {
+        let ledger = Arc::new(RedemptionLedger::new());
+        let router = Router::new("default:3333", ledger.clone());
+        let t0 = Instant::now();
+        assert!(router.plan_input().orders.is_empty());
+        open_thh(&ledger, 1, 10);
+        open_thh(&ledger, 2, 5);
+        let a = router.assign(ConnectionId::next());
+        let b = router.assign(ConnectionId::next());
+        warm(&router, a.conn, 10.0, t0);
+        warm(&router, b.conn, 10.0, t0);
+        router.reconcile_at(t0);
+        let p = router.plan_input();
+        assert_eq!(p.orders.len(), 2);
+        assert_eq!(p.rigs.len(), 2);
+        assert!(p.rigs.iter().all(|(r, _)| r.rate > 0.0));
+        let done = crate::eta::finish_times(
+            p.orders.iter().map(|(o, _)| o.clone()).collect(),
+            p.rigs.iter().map(|(r, _)| r.clone()).collect(),
+        );
+        let f = router.finish_times();
+        for (i, id) in [rid(1), rid(2)].iter().enumerate() {
+            let (a, b) = (done[i].unwrap(), f[id]);
+            assert!((a - b).abs() < 60.0, "{a} vs {b}");
+        }
     }
 
     #[test]
