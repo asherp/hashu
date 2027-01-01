@@ -1668,6 +1668,20 @@ impl Router {
         }
     }
 
+    /// Each connected rig's authorize user, and whether it counts as one
+    /// of Hashu's own (fills the operator's orders). Rigs that have not
+    /// authorized yet are left out.
+    pub fn connected_rigs(&self) -> Vec<(String, bool)> {
+        let inner = self.lock();
+        let mut v: Vec<(String, bool)> = inner
+            .conns
+            .values()
+            .filter_map(|b| Some((b.rig.clone()?, b.serves == Serves::Operator)))
+            .collect();
+        v.sort();
+        v
+    }
+
     /// Measured hashrate (H/s) of each rig filling the operator's own
     /// mint's orders (the rigs [`Self::operator_hashrate`] sums), by rig
     /// label. Rigs without enough shares for a rate are left out.
@@ -5457,8 +5471,16 @@ mod tests {
         open(&ledger, 1, "stratum+tcp://alice:3333", "alice.w");
         let a = rig(&router, "hashu.mrr-accio-lumos", "pw=rent");
         assert_eq!(a.route.redemption_id(), None, "not yet accepted");
+        assert_eq!(
+            router.connected_rigs(),
+            vec![("hashu.mrr-accio-lumos".to_string(), false)]
+        );
         router.set_rental_secret(Some(crate::suppliers::secret_hash("rent")));
         assert_eq!(switch_target(&a).redemption_id(), Some(rid(1)));
+        assert_eq!(
+            router.connected_rigs(),
+            vec![("hashu.mrr-accio-lumos".to_string(), true)]
+        );
         // The operator's own secret still works, and the rental one is not
         // a previous secret.
         assert!(router.home_config().is_operator_secret(Some("main")));
