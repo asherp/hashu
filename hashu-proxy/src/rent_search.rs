@@ -521,7 +521,7 @@ fn every(w: &World, orders: &[f64], pool: &[Cand], target: f64, budget: f64) -> 
     }
 }
 
-/// Outcome over [`DRAWS`] draws of the assumed truth.
+/// Outcome over `draws` draws of the assumed truth.
 #[derive(Default)]
 struct Outcome {
     cost: f64,
@@ -540,6 +540,7 @@ fn outcome(
     lag: f64,
     target: f64,
     seed: u64,
+    draws: usize,
 ) -> Outcome {
     let mut rng = Rng(seed);
     let mut o = Outcome {
@@ -554,7 +555,7 @@ fn outcome(
         None => rng.range(NEW_RIG_TRUE),
     };
     let (mut rented, mut used) = (0.0, 0.0);
-    for _ in 0..DRAWS {
+    for _ in 0..draws {
         let mut rigs: Vec<(SimRig, f64, f64)> = OWN
             .iter()
             .map(|t| {
@@ -594,10 +595,10 @@ fn outcome(
         rented += have.iter().sum::<f64>();
         used += u[first..].iter().sum::<f64>();
     }
-    o.in_time /= DRAWS as f64;
-    o.all_in_time /= DRAWS as f64;
+    o.in_time /= draws as f64;
+    o.all_in_time /= draws as f64;
     lasts.sort_by(f64::total_cmp);
-    o.last_h = lasts[DRAWS / 2];
+    o.last_h = lasts[draws / 2];
     o.unused = if rented > 0.0 {
         (1.0 - used / rented).max(0.0)
     } else {
@@ -606,23 +607,19 @@ fn outcome(
     o
 }
 
+/// One table row.
+struct Row {
+    scenario: String,
+    target_h: f64,
+    method: String,
+    ms: f64,
+    replays: usize,
+    o: Outcome,
+}
+
 #[test]
 #[ignore = "measurement: cargo test -p hashu-proxy --release rent_search -- --ignored --nocapture"]
 fn rent_search() {
-    let l = listing();
-    let (base, reserve) = base(&l);
-    let w = World { l: &l, base };
-    let budget = DAILY_SATS - reserve;
-    println!(
-        "listing: {} rigs; base {} rigs {:?} TH/s = {:.0} TH/s (+{:.1} own), renewals held back {:.0} sats/day, redemption budget {:.0} sats",
-        l.len(),
-        w.base.len(),
-        w.base.iter().map(|k| l[*k].ths).collect::<Vec<_>>(),
-        w.base.iter().map(|k| l[*k].ths).sum::<f64>(),
-        OWN.iter().sum::<f64>(),
-        reserve,
-        budget
-    );
     let scenarios: Vec<(&str, Vec<f64>)> = vec![
         ("one 1,500 PiH", vec![1_500.0]),
         ("one 4,000 PiH", vec![4_000.0]),
@@ -640,7 +637,34 @@ fn rent_search() {
     ];
     println!("| scenario | target | method | rigs | sats | search ms | replays | planned late | orders in time | all in time | last done h (median) | rented unused |");
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
-    for target_h in [3.0, 6.0, 12.0] {
+    for r in measure(&[3.0, 6.0, 12.0], &scenarios, DRAWS) {
+        let o = &r.o;
+        println!(
+            "| {} | {} h | {} | {} | {:.0} | {:.1} | {} | {:.2} | {:.0}% | {:.0}% | {:.1} | {:.0}% |",
+            r.scenario, r.target_h, r.method, o.rigs, o.cost, r.ms, r.replays, o.plan_late,
+            o.in_time * 100.0, o.all_in_time * 100.0, o.last_h, o.unused * 100.0
+        );
+    }
+}
+
+/// Every method on every scenario and target.
+fn measure(targets: &[f64], scenarios: &[(&str, Vec<f64>)], draws: usize) -> Vec<Row> {
+    let mut table = Vec::new();
+    let l = listing();
+    let (base, reserve) = base(&l);
+    let w = World { l: &l, base };
+    let budget = DAILY_SATS - reserve;
+    println!(
+        "listing: {} rigs; base {} rigs {:?} TH/s = {:.0} TH/s (+{:.1} own), renewals held back {:.0} sats/day, redemption budget {:.0} sats",
+        l.len(),
+        w.base.len(),
+        w.base.iter().map(|k| l[*k].ths).collect::<Vec<_>>(),
+        w.base.iter().map(|k| l[*k].ths).sum::<f64>(),
+        OWN.iter().sum::<f64>(),
+        reserve,
+        budget
+    );
+    for &target_h in targets {
         let target = target_h * HOUR;
         let pool = candidates(&w, target_h);
         // For every set: the cheapest per delivered TH/s in each size class
@@ -656,7 +680,7 @@ fn rent_search() {
             }
         }
         small.sort_by(|a, b| a.cost.total_cmp(&b.cost));
-        for (name, orders) in &scenarios {
+        for (name, orders) in scenarios {
             let mut rows: Vec<(String, Vec<Cand>, f64, usize, f64)> = Vec::new();
             let t0 = Instant::now();
             let t = today(&w, orders, target_h, budget);
@@ -712,14 +736,19 @@ fn rent_search() {
                 ));
             }
             for (m, picked, ms, n, lag) in rows {
-                let o = outcome(&w, orders, &picked, lag, target, 0x5eed);
-                println!(
-                    "| {name} | {target_h} h | {m} | {} | {:.0} | {:.1} | {n} | {:.2} | {:.0}% | {:.0}% | {:.1} | {:.0}% |",
-                    o.rigs, o.cost, ms, o.plan_late, o.in_time * 100.0, o.all_in_time * 100.0, o.last_h, o.unused * 100.0
-                );
+                let o = outcome(&w, orders, &picked, lag, target, 0x5eed, draws);
+                table.push(Row {
+                    scenario: name.to_string(),
+                    target_h,
+                    method: m,
+                    ms,
+                    replays: n,
+                    o,
+                });
             }
         }
     }
+    table
 }
 
 #[cfg(test)]
@@ -732,5 +761,33 @@ mod tests {
         assert!(l.len() > 1_000);
         assert!(l.iter().any(|r| r.ths < 8.0));
         assert!(l.iter().any(|r| r.ths > 500.0));
+    }
+
+    #[test]
+    fn replay_search_beats_the_backlog_rule_on_a_small_run() {
+        let rows = measure(&[6.0], &[("one 4,000 PiH", vec![4_000.0])], 4);
+        let get = |m: &str| rows.iter().find(|r| r.method.starts_with(m)).unwrap();
+        let today = get("today, check now");
+        let replay = get("replay, cheapest TH/s first, 15%");
+        // Today's rule is late on paper; the replay's plan is not.
+        assert!(today.o.plan_late > 0.0);
+        assert_eq!(replay.o.plan_late, 0.0);
+        assert!(replay.o.in_time >= today.o.in_time);
+        // Every set is never dearer than cheapest first on the same pool.
+        let every = get("every set");
+        let first = get("replay, cheapest first, small pool");
+        assert!(every.o.cost <= first.o.cost);
+        assert!(rows.iter().all(|r| r.o.unused >= 0.0 && r.o.unused <= 1.0));
+    }
+
+    #[test]
+    fn nothing_is_rented_when_the_base_is_enough_or_all_is_late() {
+        let rows = measure(&[12.0, 3.0], &[("small", vec![100.0, 1.0])], 2);
+        for r in rows.iter().filter(|r| r.target_h == 12.0) {
+            assert_eq!(r.o.rigs, 0, "{}", r.method);
+        }
+        // A target no budget can meet still returns a best effort.
+        let rows = measure(&[3.0], &[("huge", vec![30_000.0])], 2);
+        assert!(rows.iter().all(|r| r.o.plan_late > 0.0));
     }
 }
