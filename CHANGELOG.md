@@ -10,6 +10,8 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+- #366 Renting card updates right after a rental; Placed row counts auto / manual
+  - Last check counts the new rental; rentals list reads MRR again at once
 - #364 Tests: locked trades between wallets (claim with preimage, refund after lock time)
   - Across an epoch switch and inside a future epoch
 

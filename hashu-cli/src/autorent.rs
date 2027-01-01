@@ -503,37 +503,45 @@ impl AutoRent {
             (r, pool)
         };
         let res = self.rent_now(&r, &pool).await;
-        let mut g = self.inner.lock().unwrap();
-        g.busy.remove(worker);
-        let now = now_ms();
-        let out = match res {
-            Ok(done) => {
-                tracing::info!(
-                    rental = ?done.mrr_id, rig = done.rig_id, ths = done.ths, hours = done.hours,
-                    sats = done.cost_sats, worker = %done.worker, ?by, "rented an MRR rig"
-                );
-                if let Some(id) = &done.mrr_id {
-                    let p = &mut g.saved.placed;
-                    p.push((id.clone(), by));
-                    if p.len() > PLACED_KEEP {
-                        let drop = p.len() - PLACED_KEEP;
-                        p.drain(..drop);
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.busy.remove(worker);
+            let now = now_ms();
+            let out = match res {
+                Ok(done) => {
+                    tracing::info!(
+                        rental = ?done.mrr_id, rig = done.rig_id, ths = done.ths, hours = done.hours,
+                        sats = done.cost_sats, worker = %done.worker, ?by, "rented an MRR rig"
+                    );
+                    if let Some(id) = &done.mrr_id {
+                        let p = &mut g.saved.placed;
+                        p.push((id.clone(), by));
+                        if p.len() > PLACED_KEEP {
+                            let drop = p.len() - PLACED_KEEP;
+                            p.drain(..drop);
+                        }
                     }
+                    let done = g.saved.state.rented(now, done);
+                    let s = g.saved.settings.clone();
+                    g.saved.state.count_in_check(&s, &done);
+                    Ok(())
                 }
-                g.saved.state.rented(now, done);
-                Ok(())
+                Err(e) => {
+                    tracing::warn!(error = %e, rig = r.rig_id, worker = %r.worker, "MRR did not rent");
+                    g.saved.state.failed(now, &r, e.clone());
+                    Err(e)
+                }
+            };
+            if let Err(e) = self.save(&g.saved) {
+                tracing::warn!(error = %e, "could not save autorent.json");
             }
-            Err(e) => {
-                tracing::warn!(error = %e, rig = r.rig_id, worker = %r.worker, "MRR did not rent");
-                g.saved.state.failed(now, &r, e.clone());
-                Err(e)
-            }
-        };
-        if let Err(e) = self.save(&g.saved) {
-            tracing::warn!(error = %e, "could not save autorent.json");
+            out?;
         }
-        drop(g);
-        out.map(|()| self.status(now))
+        // Show the new rental in the list now, not at the next pass.
+        if let Some(acct) = (self.account)() {
+            self.read_rentals(&acct).await;
+        }
+        Ok(self.status(now_ms()))
     }
 
     async fn rent_now(&self, r: &Rental, pool: &Pool) -> Result<Rental, String> {
@@ -1408,6 +1416,9 @@ mod tests {
         // Paid 0.000005 BTC + 3%.
         assert_eq!(s["spent_24h_sats"], 515);
         assert_eq!(s["log"][0]["outcome"], "rented");
+        // The list reads MRR again at once, not at the next pass.
+        assert_eq!(s["rentals"][0]["id"], "555");
+        assert_eq!(s["rentals"][0]["worker"], w);
         let body = mrr.pool_body();
         assert_eq!(body["user"], format!("hashu.{w}"));
         assert_eq!(body["host"], "mine.example");
