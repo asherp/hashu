@@ -56,7 +56,8 @@ pub struct Settings {
     /// Rent proposals without asking. Off by default: each rental waits for
     /// the operator to confirm it.
     pub auto: bool,
-    /// Base rigs; 0 = no base. Sized from half of `max_sats_per_day`.
+    /// Base rigs; 0 = no base (the default: the whole budget is for
+    /// redemptions). Sized from half of `max_sats_per_day`.
     pub lanes: u32,
     pub lane_hours: f64,
     pub check_every_hours: f64,
@@ -76,7 +77,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             auto: false,
-            lanes: 4,
+            lanes: 0,
             lane_hours: 6.0,
             check_every_hours: 3.0,
             finish_within_hours: 6.0,
@@ -404,7 +405,62 @@ pub struct Inputs {
     pub live_ths: f64,
     /// The mine's sale price, msat per PiH, if known.
     pub sale_msat_per_pih: Option<f64>,
+    /// Open redemptions, oldest first, for planning by replay.
+    pub orders: Vec<OpenOrder>,
+    /// The mine's rigs now, for planning by replay.
+    pub rigs: Vec<LiveRig>,
+    /// The router's rules run forward (`hashu_proxy::eta`). With it and
+    /// open orders, a check rents the cheapest rigs that get every order
+    /// done in time; without, it rents for the backlog over
+    /// `finish_within_hours`.
+    pub replay: Option<Replayer>,
 }
+
+/// An open redemption.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenOrder {
+    /// Hashes redeemed in all.
+    pub size: f64,
+    /// Hashes still owed.
+    pub remaining: f64,
+    /// Redeemer's rate cap, H/s.
+    pub rate_cap: Option<f64>,
+    /// Seconds it has waited for a rig (0 while it has one).
+    pub waited_s: f64,
+    /// Has a pool the mine can reach.
+    pub routable: bool,
+    /// When it was opened, Unix ms (unknown: counted from now).
+    pub opened_ms: Option<u64>,
+}
+
+/// A rig mining for the mine now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveRig {
+    /// H/s.
+    pub rate: f64,
+    /// Index into [`Inputs::orders`] of the order it is on.
+    pub on: Option<usize>,
+    /// The miner's authorize user, once seen (`<prefix>.<rental worker>`
+    /// for a rental).
+    pub user: Option<String>,
+}
+
+/// A rig in a replay: here from `from_s` until `until_s` seconds from now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanRig {
+    pub rate: f64,
+    pub on: Option<usize>,
+    pub from_s: f64,
+    pub until_s: f64,
+}
+
+/// Seconds from now until each order is filled (`None`: not within the
+/// replay's horizon) with these rigs.
+pub type Replayer = fn(&[OpenOrder], &[PlanRig]) -> Vec<Option<f64>>;
+
+/// Plans aim to finish this share of `finish_within_hours` early, for
+/// rentals that start late, deliver less or never show.
+pub const PLAN_MARGIN: f64 = 0.15;
 
 /// Picks a worker name not in the set it is given.
 pub type Namer<'a> = dyn FnMut(&HashSet<String>) -> String + 'a;
@@ -638,6 +694,226 @@ pub fn size_class(ths: f64) -> f64 {
     }
 }
 
+/// Late work: each order's hashes times hours past its deadline, over
+/// all owed. 0 = every order in time.
+fn late(orders: &[OpenOrder], finish: &[Option<f64>], deadlines: &[f64]) -> f64 {
+    let all: f64 = orders.iter().map(|o| o.remaining).sum::<f64>().max(1.0);
+    orders
+        .iter()
+        .zip(finish)
+        .zip(deadlines)
+        .map(|((o, f), d)| {
+            let f = f.unwrap_or(f64::INFINITY);
+            o.remaining * ((f - d).max(0.0) / 3_600.0).min(1e4)
+        })
+        .sum::<f64>()
+        / all
+}
+
+/// Rentals a check may choose from: every listed rig not in use under the
+/// price and per-rental caps, for its shortest length (at least 3 h) and
+/// for `finish_within_hours`; in each doubling size class and length only
+/// the three cheapest per delivered TH/s.
+fn replay_pool(cx: &Ctx<'_>) -> Vec<(ListedRig, f64, u64)> {
+    let s = cx.s;
+    let mut all: Vec<(i32, u64, f64, ListedRig, f64, u64)> = Vec::new();
+    for r in cx.listing {
+        if cx.used.contains(&r.id)
+            || r.ths <= 0.0
+            || r.sats_per_th_day <= 0.0
+            || r.sats_per_th_day > s.max_sats_per_th_day
+        {
+            continue;
+        }
+        let mut lens = vec![r.min_hours.max(3.0)];
+        if s.finish_within_hours > r.min_hours {
+            lens.push(s.finish_within_hours);
+        }
+        for h in lens {
+            if !r.fits(h) || h > 24.0 {
+                continue;
+            }
+            let cost = r.cost_sats(h, s);
+            if cost > s.max_sats_per_rental {
+                continue;
+            }
+            let class = r.ths.log2().ceil() as i32;
+            all.push((
+                class,
+                (h * 60.0) as u64,
+                r.effective_price(s),
+                r.clone(),
+                h,
+                cost,
+            ));
+        }
+    }
+    all.sort_by(|a, b| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then(a.2.total_cmp(&b.2))
+            .then(a.3.id.cmp(&b.3.id))
+    });
+    let mut out = Vec::new();
+    let mut last = (i32::MIN, 0u64, 0);
+    for (class, h, _, r, hours, cost) in all {
+        if (class, h) != (last.0, last.1) {
+            last = (class, h, 0);
+        }
+        if last.2 < 3 {
+            out.push((r, hours, cost));
+            last.2 += 1;
+        }
+    }
+    out
+}
+
+/// The rentals for open orders by replay: add rigs cheapest per delivered
+/// TH·h first, each kept only if it cuts late work, until every order
+/// finishes [`PLAN_MARGIN`] inside `finish_within_hours` of opening; then
+/// drop rentals not needed, dearest first, and swap each for a cheaper one
+/// that still works. Within the daily cap and `max_extra_rigs`.
+fn replay_plan(
+    cx: &Ctx<'_>,
+    st: &State,
+    now: u64,
+    inp: &Inputs,
+    replay: Replayer,
+) -> Vec<(ListedRig, f64, u64)> {
+    let s = cx.s;
+    let window_s = s.finish_within_hours * 3_600.0 * (1.0 - PLAN_MARGIN);
+    let deadlines: Vec<f64> = inp
+        .orders
+        .iter()
+        .map(|o| match o.opened_ms {
+            Some(t) => (t as f64 - now as f64) / 1_000.0 + window_s,
+            None => window_s,
+        })
+        .collect();
+    // The rigs now; a rental among them leaves when it ends (lanes are
+    // renewed, so they stay). Rentals not mining yet join when they connect.
+    let running: Vec<&Rental> = st.running(now).collect();
+    let mut base: Vec<PlanRig> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for r in &inp.rigs {
+        let rental = r.user.as_deref().and_then(|u| {
+            let w = u.rsplit('.').next().unwrap_or(u);
+            running.iter().find(|x| x.worker == w)
+        });
+        let until_s = match rental {
+            Some(x) => {
+                seen.insert(x.worker.as_str());
+                match x.purpose {
+                    Purpose::Lane { .. } => f64::INFINITY,
+                    Purpose::Extra => (x.end_ms.saturating_sub(now)) as f64 / 1_000.0,
+                }
+            }
+            None => f64::INFINITY,
+        };
+        base.push(PlanRig {
+            rate: r.rate,
+            on: r.on,
+            from_s: 0.0,
+            until_s,
+        });
+    }
+    for x in &running {
+        if seen.contains(x.worker.as_str()) {
+            continue;
+        }
+        let from = (x.start_ms + CONNECT_MS).saturating_sub(now) as f64 / 1_000.0;
+        let until = match x.purpose {
+            Purpose::Lane { .. } => f64::INFINITY,
+            Purpose::Extra => x.end_ms.saturating_sub(now) as f64 / 1_000.0,
+        };
+        base.push(PlanRig {
+            rate: x.ths * x.delivery * 1e12,
+            on: None,
+            from_s: from,
+            until_s: until,
+        });
+    }
+    let connect_s = CONNECT_MS as f64 / 1_000.0;
+    let pool = replay_pool(cx);
+    let eval = |picked: &[usize]| -> f64 {
+        let mut rigs = base.clone();
+        for i in picked {
+            let (r, hours, _) = &pool[*i];
+            rigs.push(PlanRig {
+                rate: r.ths * r.delivery(s) * 1e12,
+                on: None,
+                from_s: connect_s,
+                until_s: hours * 3_600.0,
+            });
+        }
+        late(&inp.orders, &replay(&inp.orders, &rigs), &deadlines)
+    };
+    let budget = s.max_sats_per_day.saturating_sub(cx.spent + cx.reserve);
+    let cost = |p: &[usize]| pool_cost(&pool, p);
+    let mut order: Vec<usize> = (0..pool.len()).collect();
+    let per_hash = |i: usize| {
+        let (r, h, c) = &pool[i];
+        *c as f64 / (r.ths * r.delivery(s) * h)
+    };
+    // Ties (one rig at two lengths): the longer first; trimming drops
+    // what isn't needed.
+    order.sort_by(|a, b| {
+        per_hash(*a)
+            .total_cmp(&per_hash(*b))
+            .then(pool[*b].1.total_cmp(&pool[*a].1))
+            .then(a.cmp(b))
+    });
+    let mut picked: Vec<usize> = Vec::new();
+    let mut cur = eval(&picked);
+    for i in order {
+        if cur == 0.0 || picked.len() >= s.max_extra_rigs as usize {
+            break;
+        }
+        if picked.iter().any(|p| pool[*p].0.id == pool[i].0.id)
+            || cost(&picked) + pool[i].2 > budget
+        {
+            continue;
+        }
+        picked.push(i);
+        let l = eval(&picked);
+        if l < cur - 1e-12 {
+            cur = l;
+        } else {
+            picked.pop();
+        }
+    }
+    if cur == 0.0 {
+        picked.sort_by(|a, b| pool[*b].2.cmp(&pool[*a].2));
+        let mut k = 0;
+        while k < picked.len() {
+            let x = picked.remove(k);
+            if eval(&picked) > 0.0 {
+                picked.insert(k, x);
+                k += 1;
+            }
+        }
+        for k in 0..picked.len() {
+            let mut cheaper: Vec<usize> = (0..pool.len())
+                .filter(|c| pool[*c].2 < pool[picked[k]].2)
+                .filter(|c| !picked.iter().any(|p| pool[*p].0.id == pool[*c].0.id))
+                .collect();
+            cheaper.sort_by(|a, b| pool[*a].2.cmp(&pool[*b].2).then(a.cmp(b)));
+            for c in cheaper {
+                let old = std::mem::replace(&mut picked[k], c);
+                if eval(&picked) == 0.0 {
+                    break;
+                }
+                picked[k] = old;
+            }
+        }
+    }
+    picked.into_iter().map(|i| pool[i].clone()).collect()
+}
+
+fn pool_cost(pool: &[(ListedRig, f64, u64)], picked: &[usize]) -> u64 {
+    picked.iter().map(|i| pool[*i].2).sum()
+}
+
 /// One planning pass at `now`: replaces [`State::proposals`] and returns
 /// them. Lanes whose rental ends within [`HANDOVER_MS`] (or that have none)
 /// get a proposal; a due backlog check proposes extras for the gap.
@@ -798,7 +1074,18 @@ pub fn step(
             gap_ths: gap.max(0.0),
             budget_for_gap_sats,
         });
-        let mut left = gap;
+        let by_replay = inp
+            .replay
+            .filter(|_| inp.orders.iter().any(|o| o.routable && o.remaining > 0.0));
+        if let Some(replay) = by_replay {
+            for (rig, hours, cost) in replay_plan(&cx, st, now, inp, replay) {
+                let w = namer(&names);
+                names.insert(w.clone());
+                let r = cx.rental(Purpose::Extra, &rig, cost, hours, now, w);
+                add(Purpose::Extra, rig.ths, Ok(r), &mut extras);
+            }
+        }
+        let mut left = if by_replay.is_some() { 0.0 } else { gap };
         let mut n = 0;
         while left > 0.01 && n < s.max_extra_rigs {
             let per = left / (s.max_extra_rigs - n) as f64;
@@ -897,7 +1184,8 @@ mod tests {
         assert!(!s.auto);
         assert_eq!(s.max_sats_per_day, 15_000);
         assert_eq!(s.max_sats_per_rental, 3_000);
-        assert_eq!(s.lanes, 4);
+        // No base: the whole budget is for redemptions.
+        assert_eq!(s.lanes, 0);
         assert!(s.validate().is_ok());
     }
 
@@ -1114,6 +1402,7 @@ mod tests {
             backlog_tih: tih,
             live_ths: 4.0,
             sale_msat_per_pih: Some(848.0),
+            ..Default::default()
         };
         let e = step(&s, &mut st, 0, &inp, &m, &mut namer());
         let r = rents(&e);
@@ -1495,5 +1784,218 @@ mod tests {
         assert_eq!(v["reason"], "daily_cap");
         let back: Entry = serde_json::from_value(v).unwrap();
         assert_eq!(back, e);
+    }
+
+    /// A stand-in for the router's replay: the rigs here at each moment
+    /// fill the orders one after another, oldest first.
+    fn fluid(orders: &[OpenOrder], rigs: &[PlanRig]) -> Vec<Option<f64>> {
+        let mut edges: Vec<f64> = rigs
+            .iter()
+            .flat_map(|r| [r.from_s, r.until_s])
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .collect();
+        edges.push(f64::INFINITY);
+        edges.sort_by(f64::total_cmp);
+        let mut left: Vec<f64> = orders.iter().map(|o| o.remaining).collect();
+        let mut out = vec![None; orders.len()];
+        let mut t = 0.0;
+        for next in edges {
+            let rate: f64 = rigs
+                .iter()
+                .filter(|r| r.from_s <= t && r.until_s > t)
+                .map(|r| r.rate)
+                .sum();
+            while let Some(k) = left.iter().position(|l| *l > 0.0) {
+                if rate <= 0.0 {
+                    break;
+                }
+                let need = left[k] / rate;
+                if t + need > next {
+                    left[k] -= rate * (next - t);
+                    break;
+                }
+                t += need;
+                left[k] = 0.0;
+                out[k] = Some(t);
+            }
+            if left.iter().all(|l| *l <= 0.0) {
+                break;
+            }
+            t = next;
+        }
+        out
+    }
+
+    const TH: f64 = 1e12;
+
+    fn open(hashes: f64) -> OpenOrder {
+        OpenOrder {
+            size: hashes,
+            remaining: hashes,
+            routable: true,
+            opened_ms: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn own(ths: f64) -> LiveRig {
+        LiveRig {
+            rate: ths * TH,
+            on: None,
+            user: Some("asherp.bitaxe".into()),
+        }
+    }
+
+    fn replay_inputs(orders: Vec<OpenOrder>, rigs: Vec<LiveRig>) -> Inputs {
+        Inputs {
+            backlog_tih: orders.iter().map(|o| o.remaining / TIH).sum(),
+            live_ths: rigs.iter().map(|r| r.rate / TH).sum(),
+            sale_msat_per_pih: Some(848.0),
+            orders,
+            rigs,
+            replay: Some(fluid),
+        }
+    }
+
+    #[test]
+    fn replay_rents_nothing_when_the_rigs_finish_in_time() {
+        // 1 h of work on 10 TH/s: well inside 6 h.
+        let inp = replay_inputs(vec![open(3600.0 * 10.0 * TH)], vec![own(10.0)]);
+        let mut st = State::default();
+        let e = step(&on(), &mut st, 0, &inp, &market(), &mut namer());
+        assert!(rents(&e).is_empty(), "{e:?}");
+    }
+
+    #[test]
+    fn replay_rents_one_cheap_big_rig_instead_of_many_small_ones() {
+        // 150 TH/s for 6 h of work on 7 TH/s of own rigs. The backlog rule
+        // splits it over 10 small rigs; the replay takes the 190 TH/s one.
+        let work = 150.0 * TH * 6.0 * 3600.0;
+        let inp = replay_inputs(vec![open(work)], vec![own(7.0)]);
+        let mut st = State::default();
+        let e = step(&on(), &mut st, 0, &inp, &market(), &mut namer());
+        let r = rents(&e);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].rig_id, 300);
+        assert!(matches!(r[0].purpose, Purpose::Extra));
+        // It really finishes in time with the margin.
+        let rigs = vec![
+            PlanRig {
+                rate: 7.0 * TH,
+                on: None,
+                from_s: 0.0,
+                until_s: f64::INFINITY,
+            },
+            PlanRig {
+                rate: r[0].ths * r[0].delivery * TH,
+                on: None,
+                from_s: CONNECT_MS as f64 / 1e3,
+                until_s: r[0].hours * 3600.0,
+            },
+        ];
+        let f = fluid(&inp.orders, &rigs)[0].unwrap();
+        assert!(f <= 6.0 * 3600.0 * (1.0 - PLAN_MARGIN), "{f}");
+        // The old rule on the same backlog rents more rigs.
+        let old = Inputs {
+            replay: None,
+            ..inp.clone()
+        };
+        let e = step(
+            &on(),
+            &mut State::default(),
+            0,
+            &old,
+            &market(),
+            &mut namer(),
+        );
+        assert!(rents(&e).len() > 1);
+    }
+
+    #[test]
+    fn replay_keeps_within_the_daily_cap_and_does_its_best() {
+        // Far more work than the budget can buy: it rents what helps,
+        // under the caps, and no more than the budget.
+        let work = 5_000.0 * TH * 6.0 * 3600.0;
+        let inp = replay_inputs(vec![open(work)], vec![own(7.0)]);
+        let s = Settings {
+            max_sats_per_day: 4_000,
+            ..on()
+        };
+        let e = step(&s, &mut State::default(), 0, &inp, &market(), &mut namer());
+        let r = rents(&e);
+        assert!(!r.is_empty());
+        assert!(r.iter().map(|r| r.cost_sats).sum::<u64>() <= 4_000);
+        assert!(r.iter().all(|r| r.cost_sats <= s.max_sats_per_rental));
+        assert!(r.len() <= s.max_extra_rigs as usize);
+    }
+
+    #[test]
+    fn replay_counts_rentals_not_mining_yet_and_ends_mining_ones() {
+        let s = on();
+        let m = market();
+        let now = 10 * HOUR_MS;
+        let work = 150.0 * TH * 5.0 * 3600.0;
+        let mut o = open(work);
+        o.opened_ms = Some(now);
+        let big = |start_ms: u64, hours: f64| Rental {
+            purpose: Purpose::Extra,
+            rig_id: 300,
+            ths: 190.0,
+            delivery: 1.0,
+            hours,
+            start_ms,
+            end_ms: start_ms + (hours * HOUR_MS as f64) as u64,
+            cost_sats: 0,
+            sats_per_th_day: 51.9,
+            msat_per_pih: 0.0,
+            above_sale_price: false,
+            worker: "mrr-accio-lumos".into(),
+            mrr_id: None,
+            pool_id: None,
+            profile_id: None,
+        };
+        let cx = |st: &State| Ctx {
+            s: &s,
+            listing: &m,
+            sale: None,
+            used: st.running(now).map(|r| r.rig_id).collect(),
+            spent: 0,
+            reserve: 0,
+        };
+        // Rented a minute ago, not mining yet: it arrives in the replay,
+        // so nothing more is needed.
+        let mut st = State::default();
+        st.rentals.push(big(now - 60_000, 6.0));
+        let inp = replay_inputs(vec![o.clone()], vec![own(7.0)]);
+        assert!(replay_plan(&cx(&st), &st, now, &inp, fluid).is_empty());
+        // Mining under its worker name but ending in 30 min: the rest
+        // needs more rigs.
+        let mut st = State::default();
+        st.rentals.push(big(now - 330 * 60_000, 6.0));
+        let rental_rig = LiveRig {
+            rate: 190.0 * TH,
+            on: Some(0),
+            user: Some("asherp.mrr-accio-lumos".into()),
+        };
+        let inp = replay_inputs(vec![o.clone()], vec![own(7.0), rental_rig.clone()]);
+        let more = replay_plan(&cx(&st), &st, now, &inp, fluid);
+        assert!(!more.is_empty());
+        assert!(more.iter().all(|(r, _, _)| r.id != 300));
+        // A base rig (lane) under its name stays: renewed, not ended.
+        let mut st = State::default();
+        let mut lane = big(now - 330 * 60_000, 6.0);
+        lane.purpose = Purpose::Lane { lane: 0 };
+        st.rentals.push(lane);
+        assert!(replay_plan(&cx(&st), &st, now, &inp, fluid).is_empty());
+    }
+
+    #[test]
+    fn late_is_zero_in_time_and_grows_with_the_wait() {
+        let o = vec![open(100.0), open(300.0)];
+        assert_eq!(late(&o, &[Some(10.0), Some(20.0)], &[10.0, 20.0]), 0.0);
+        let a = late(&o, &[Some(10.0), Some(3620.0)], &[10.0, 20.0]);
+        let b = late(&o, &[Some(10.0), Some(7220.0)], &[10.0, 20.0]);
+        assert!(a > 0.0 && b > a);
+        assert!(late(&o, &[None, Some(0.0)], &[10.0, 20.0]) > b);
     }
 }
