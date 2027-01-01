@@ -108,6 +108,14 @@ impl Settings {
         hours("lane_hours", self.lane_hours)?;
         hours("check_every_hours", self.check_every_hours)?;
         hours("finish_within_hours", self.finish_within_hours)?;
+        let min = min_finish_within_hours();
+        if self.finish_within_hours < min - 1e-9 {
+            return Err(format!(
+                "finish_within_hours must be at least {} minutes: rentals get {} to connect",
+                (min * 60.0).round(),
+                CONNECT_MS / 60_000
+            ));
+        }
         if self.max_extra_rigs > 50 {
             return Err("max_extra_rigs must be at most 50".into());
         }
@@ -560,6 +568,14 @@ pub type Replayer = fn(&[OpenOrder], &[PlanRig]) -> Vec<Option<f64>>;
 /// Plans aim to finish this share of `finish_within_hours` early, for
 /// rentals that start late, deliver less or never show.
 pub const PLAN_MARGIN: f64 = 0.15;
+
+/// The shortest `finish_within_hours` a plan can meet: a new rental's
+/// [`CONNECT_MS`] inside the window less [`PLAN_MARGIN`], rounded up to
+/// a whole minute.
+pub fn min_finish_within_hours() -> f64 {
+    let min = CONNECT_MS as f64 / 60_000.0 / (1.0 - PLAN_MARGIN);
+    min.ceil() / 60.0
+}
 
 /// Picks a worker name not in the set it is given.
 pub type Namer<'a> = dyn FnMut(&HashSet<String>) -> String + 'a;
@@ -1489,6 +1505,14 @@ mod tests {
         assert!(bad(|s| s.lane_hours = 0.0).contains("lane_hours"));
         assert!(bad(|s| s.check_every_hours = 30.0).contains("check_every"));
         assert!(bad(|s| s.finish_within_hours = f64::NAN).contains("finish_within"));
+        // Rentals get 15 minutes to connect, inside 85% of the window.
+        assert_eq!(min_finish_within_hours(), 18.0 / 60.0);
+        assert!(bad(|s| s.finish_within_hours = 0.25).contains("at least 18 minutes"));
+        let s = Settings {
+            finish_within_hours: min_finish_within_hours(),
+            ..Settings::default()
+        };
+        assert_eq!(s.validate(), Ok(()));
         assert!(bad(|s| s.lanes = 11).contains("lanes"));
         assert!(bad(|s| s.max_extra_rigs = 51).contains("max_extra_rigs"));
         assert!(bad(|s| s.max_sats_per_th_day = 0.0).contains("max_sats_per_th_day"));
