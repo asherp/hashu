@@ -2586,6 +2586,16 @@ function salesTake (t) {
   for (const [c, m] of Object.entries(t.usd_micro || {})) parts.push(fmtUsd(m, c))
   return `${parts.join(' + ')} · ${t.count.toLocaleString()} sale${t.count === 1 ? '' : 's'}`
 }
+// Average price of the sales with a known amount, per PiH.
+function salesHashprice (t) {
+  const parts = []
+  if (t.msat_tih) parts.push(`${Math.round(t.msat * 1024 / t.msat_tih / 1000).toLocaleString()} sats/PiH`)
+  for (const [c, m] of Object.entries(t.usd_micro || {})) {
+    const n = (t.usd_tih || {})[c]
+    if (n) parts.push(`${fmtUsd(m * 1024 / n, c)}/PiH`)
+  }
+  return parts.join(', ') || '—'
+}
 function renderSales () {
   const d = salesState.data
   if (!d) return
@@ -2594,6 +2604,7 @@ function renderSales () {
   const unknown = r.ths_unknown_cost > 0 ? ` (+ ${fmtThs(r.ths_unknown_cost)} TH/s cost unknown)` : ''
   $('sales-kv').innerHTML = kv([
     ['Last 24 h', salesTake(d.day)],
+    ['Hashprice', `${salesHashprice(d.day)} <span class="note">24 h</span> · ${salesHashprice(d.all)} <span class="note">all time</span>`],
     ['Rentals cost', cost + unknown],
     ['All time', d.first_s != null ? `${salesTake(d.all)} since ${fmtSaleTime(d.first_s)}` : '—'],
   ])

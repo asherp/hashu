@@ -124,8 +124,13 @@ pub struct Totals {
     pub count: u64,
     pub tih: u64,
     pub msat: u64,
+    /// TiH of the sales `msat` counts (known bitcoin amount), so
+    /// `msat / msat_tih` is the bitcoin hashprice.
+    pub msat_tih: u64,
     /// Stablecoin by symbol, micro units.
     pub usd_micro: std::collections::BTreeMap<String, u64>,
+    /// TiH of the sales each `usd_micro` entry counts.
+    pub usd_tih: std::collections::BTreeMap<String, u64>,
 }
 
 pub fn totals_since(sales: &[Sale], since_s: u64) -> Totals {
@@ -133,9 +138,13 @@ pub fn totals_since(sales: &[Sale], since_s: u64) -> Totals {
     for s in sales.iter().filter(|s| s.time_s >= since_s) {
         t.count += 1;
         t.tih += s.tih;
-        t.msat += s.msat.unwrap_or(0);
+        if let Some(m) = s.msat {
+            t.msat += m;
+            t.msat_tih += s.tih;
+        }
         if let (Some(m), Some(c)) = (s.usd_micro, &s.coin) {
             *t.usd_micro.entry(c.clone()).or_default() += m;
+            *t.usd_tih.entry(c.clone()).or_default() += s.tih;
         }
     }
     t
@@ -289,12 +298,18 @@ mod tests {
             Some(serde_json::json!({ "amount_micro": 5, "symbol": "USDT" })),
         );
         b.payments[0].time = 3_000;
-        let list = sales(&[a, b], |_| None);
+        let mut e = quote(PaymentMethod::BOLT11, INVOICE, 16, 16, "ehash-c", None);
+        e.payments[0].time = 1_200;
+        let list = sales(&[a, b, e], |_| None);
         assert_eq!(list[0].rail, "usdt");
         assert_eq!(list[1].rail, "bolt11");
+        assert_eq!(list[2].rail, "ehash");
         let t = totals_since(&list, 0);
-        assert_eq!((t.count, t.tih, t.msat), (2, 6, 250_000_000));
+        assert_eq!((t.count, t.tih, t.msat), (3, 22, 250_000_000));
+        // Hashprice bases leave out sales with no known amount (ehash).
+        assert_eq!(t.msat_tih, 4);
         assert_eq!(t.usd_micro.get("USDT"), Some(&5));
+        assert_eq!(t.usd_tih.get("USDT"), Some(&2));
         assert_eq!(totals_since(&list, 2_000).count, 1);
     }
 }
