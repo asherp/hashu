@@ -307,6 +307,9 @@ pub struct State {
     pub log: Vec<Entry>,
     /// What the unspent budget would rent at the last pass, for sale.
     pub for_sale: Option<ForSale>,
+    /// Held back from the daily cap for the base's renewals at the last
+    /// pass.
+    pub reserve_sats: u64,
 }
 
 /// What the budget still unspent would rent now ([`State::for_sale`]):
@@ -1050,6 +1053,99 @@ fn pool_cost(pool: &[(ListedRig, f64, u64)], picked: &[usize]) -> u64 {
     picked.iter().map(|i| pool[*i].2).sum()
 }
 
+/// Purchase sizes the planned price is worked out for, PiH: 1, 2, 4, …,
+/// 32,768.
+pub const PRICE_SIZES_PIH: [f64; 16] = [
+    1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0, 2_048.0, 4_096.0, 8_192.0,
+    16_384.0, 32_768.0,
+];
+
+/// What the planner would rent if a purchase of `tih` were redeemed at
+/// once ([`price_curve`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PricePoint {
+    pub tih: f64,
+    /// Those rentals' cost per hash they deliver, MRR's fee included, msat
+    /// per PiH. `None`: nothing to rent (the rigs there finish it in time)
+    /// or nothing the limits allow.
+    pub msat_per_pih: Option<f64>,
+    pub rigs: u32,
+    pub ths: f64,
+    pub cost_sats: u64,
+}
+
+/// The planned price by purchase size, smallest first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PriceCurve {
+    pub at_ms: u64,
+    pub points: Vec<PricePoint>,
+}
+
+impl PriceCurve {
+    /// The planned price for a purchase of `tih`: that of the smallest size
+    /// at or above it (the largest past the end).
+    pub fn at(&self, tih: f64) -> Option<f64> {
+        self.points
+            .iter()
+            .find(|p| p.tih >= tih)
+            .or(self.points.last())
+            .and_then(|p| p.msat_per_pih)
+    }
+}
+
+/// The planned price at `now`: for each of [`PRICE_SIZES_PIH`], the
+/// rentals [`replay_plan`] would pick if a purchase that size were
+/// redeemed now, on top of the open orders, and what they cost per hash
+/// they deliver. Under the same limits as a backlog check, and the budget
+/// the last pass ([`step`]) left. The sale price plays no part, so it can
+/// follow this. `None` without a replay.
+pub fn price_curve(
+    s: &Settings,
+    st: &State,
+    now: u64,
+    inp: &Inputs,
+    listing: &[ListedRig],
+) -> Option<PriceCurve> {
+    let replay = inp.replay?;
+    let cx = Ctx {
+        s,
+        listing,
+        sale: None,
+        used: st.running(now).map(|r| r.rig_id).collect(),
+        spent: st.extra_spent_24h(now),
+        reserve: st.reserve_sats,
+    };
+    let points = PRICE_SIZES_PIH
+        .iter()
+        .map(|pih| {
+            let hashes = pih * PIH;
+            let mut with = inp.clone();
+            with.orders.push(OpenOrder {
+                size: hashes,
+                remaining: hashes,
+                routable: true,
+                opened_ms: Some(now),
+                ..OpenOrder::default()
+            });
+            let plan = replay_plan(&cx, st, now, &with, replay);
+            let cost: u64 = plan.iter().map(|(_, _, c)| c).sum();
+            let delivered: f64 = plan
+                .iter()
+                .map(|(r, h, _)| r.ths * r.delivery(s) * 1e12 * h * 3_600.0)
+                .sum();
+            PricePoint {
+                tih: hashes / TIH,
+                msat_per_pih: (delivered > 0.0)
+                    .then_some(cost as f64 * 1_000.0 / (delivered / PIH)),
+                rigs: plan.len() as u32,
+                ths: plan.iter().map(|(r, _, _)| r.ths).sum(),
+                cost_sats: cost,
+            }
+        })
+        .collect();
+    Some(PriceCurve { at_ms: now, points })
+}
+
 /// One planning pass at `now`: replaces [`State::proposals`] and returns
 /// them. Lanes whose rental ends within [`HANDOVER_MS`] (or that have none)
 /// get a proposal; a due backlog check proposes extras for the gap.
@@ -1158,6 +1254,7 @@ pub fn step(
         .map(|(_, c)| c)
         .sum();
     cx.reserve = renewal * starts;
+    st.reserve_sats = cx.reserve;
     cx.spent = st
         .rentals
         .iter()
@@ -2394,6 +2491,112 @@ mod tests {
         lane.purpose = Purpose::Lane { lane: 0 };
         st.rentals.push(lane);
         assert!(replay_plan(&cx(&st), &st, now, &inp, fluid).is_empty());
+    }
+
+    #[test]
+    fn price_curve_prices_what_a_purchase_redeemed_now_would_rent() {
+        let s = on();
+        let m = market();
+        let st = State::default();
+        let inp = replay_inputs(vec![], vec![own(7.0)]);
+        let c = price_curve(&s, &st, 0, &inp, &m).unwrap();
+        assert_eq!(c.points.len(), PRICE_SIZES_PIH.len());
+        assert_eq!(c.points[0].tih, 1_024.0);
+        // 1 PiH: the own 7 TH/s finish it in minutes, so nothing to rent.
+        assert_eq!(c.points[0].msat_per_pih, None);
+        assert_eq!(c.points[0].rigs, 0);
+        // 4,096 PiH needs rentals: priced at their cost per delivered hash,
+        // fee included, so no cheaper than the cheapest rig with its fee.
+        let big = c
+            .points
+            .iter()
+            .find(|p| p.tih == 4_096.0 * 1_024.0)
+            .unwrap();
+        let price = big.msat_per_pih.unwrap();
+        assert!(big.rigs > 0 && big.cost_sats > 0 && big.ths > 0.0);
+        assert!(price >= msat_per_pih(s.with_fee(51.9)) * 0.999, "{price}");
+        assert!(price <= msat_per_pih(s.with_fee(95.0)) * 1.01, "{price}");
+        // The sale price plays no part.
+        let cheap = Inputs {
+            sale_msat_per_pih: Some(1.0),
+            ..inp.clone()
+        };
+        assert_eq!(
+            price_curve(&s, &st, 0, &cheap, &m).unwrap().points,
+            c.points
+        );
+        // No replay, no curve.
+        let blind = Inputs {
+            replay: None,
+            ..inp.clone()
+        };
+        assert!(price_curve(&s, &st, 0, &blind, &m).is_none());
+    }
+
+    #[test]
+    fn price_curve_of_one_rig_is_its_price_with_the_fee() {
+        let s = on();
+        let m = vec![rig(1, 100.0, 60.0)];
+        let inp = replay_inputs(vec![], vec![]);
+        let c = price_curve(&s, &State::default(), 0, &inp, &m).unwrap();
+        let p = c.points[8].msat_per_pih.unwrap();
+        let want = msat_per_pih(s.with_fee(60.0));
+        assert!((p / want - 1.0).abs() < 0.01, "{p} vs {want}");
+        // Above the price cap: nothing to rent, no planned price.
+        let capped = Settings {
+            max_sats_per_th_day: 50.0,
+            ..on()
+        };
+        let c = price_curve(&capped, &State::default(), 0, &inp, &m).unwrap();
+        assert!(c.points.iter().all(|p| p.msat_per_pih.is_none()));
+        // A rig already rented isn't offered again.
+        let mut st = State::default();
+        st.rentals.push(Rental {
+            purpose: Purpose::Extra,
+            rig_id: 1,
+            ths: 100.0,
+            delivery: 1.0,
+            hours: 6.0,
+            start_ms: 0,
+            end_ms: 6 * HOUR_MS,
+            cost_sats: 1_500,
+            sats_per_th_day: 60.0,
+            msat_per_pih: 0.0,
+            above_sale_price: false,
+            worker: "mrr-w1".into(),
+            mrr_id: None,
+            pool_id: None,
+            profile_id: None,
+        });
+        let c = price_curve(&s, &st, HOUR_MS, &inp, &m).unwrap();
+        assert_eq!(c.points[0].rigs, 0);
+    }
+
+    #[test]
+    fn price_curve_reads_the_smallest_size_at_or_above() {
+        let pt = |tih: f64, m: Option<f64>| PricePoint {
+            tih,
+            msat_per_pih: m,
+            ..PricePoint::default()
+        };
+        let c = PriceCurve {
+            at_ms: 0,
+            points: vec![pt(1.0, None), pt(2.0, Some(800.0)), pt(4.0, Some(700.0))],
+        };
+        assert_eq!(c.at(0.5), None);
+        assert_eq!(c.at(1.5), Some(800.0));
+        assert_eq!(c.at(2.0), Some(800.0));
+        assert_eq!(c.at(3.0), Some(700.0));
+        assert_eq!(c.at(99.0), Some(700.0));
+        assert_eq!(PriceCurve::default().at(1.0), None);
+    }
+
+    #[test]
+    fn step_remembers_the_base_reserve() {
+        let s = Settings { lanes: 3, ..on() };
+        let mut st = State::default();
+        step(&s, &mut st, 0, &Inputs::default(), &market(), &mut namer());
+        assert!(st.reserve_sats > 0);
     }
 
     #[test]
