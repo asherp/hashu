@@ -3877,6 +3877,22 @@ mod tests {
         }
     }
 
+    /// The renting card can go back to the mine's own rentals password,
+    /// and says whether each running rental is mining here.
+    #[test]
+    fn renting_card_resets_the_password_and_shows_the_link() {
+        let page = PAGE_HTML.as_str();
+        assert!(
+            page.contains("id=\"btn-ar-reset\" type=\"button\" hidden>Use the mine's password<")
+        );
+        assert!(page.contains("setAutorent({ pool: { pass: '' } }"));
+        assert!(page.contains("id=\"btn-ar-copy\""));
+        assert!(page.contains("copyText(d.pool.pass || '', $('btn-ar-copy'))"));
+        for k in ["counted:", "uncounted:", "offline:"] {
+            assert!(page.contains(k), "{k}");
+        }
+    }
+
     /// MRR (key + automatic renting) and NiceHash live on the Rentals tab,
     /// each under its own heading, not on Stock.
     #[test]
