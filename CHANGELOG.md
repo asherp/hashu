@@ -10,6 +10,9 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+
+## 2027.101.1
+
 - #343 Checkout asks to agree to the Terms of Service; mine serves its terms at /terms.md
 - #345 Automatic renting: base rigs from half the daily budget, in doubling sizes
   - The other half covers waiting redemptions; says what budget would cover a gap
