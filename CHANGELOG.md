@@ -10,6 +10,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #339 Hashpool redemptions mined to the mine's key, ehash passed on
   - Wallet fetches it from Hashpool, locked to its key; no new-key fee per customer
   - Shortfalls mined again; key's speed ramped
+- #355 Sales tab shows hashprice, last 24 h and all time
 
 ## 2027.101.3
 
