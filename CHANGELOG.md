@@ -7,6 +7,9 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #360 A new redemption rents right away, not at the 3-hour check
+  - Fresh MRR prices read within a minute of it opening
+
 ## 2027.101.5
 
 - #358 Rentals: a password the mine won't count is refused; running rentals show if connected
