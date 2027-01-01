@@ -21,6 +21,9 @@ use serde_json::{json, Value};
 
 /// How often it plans.
 pub const EVERY: Duration = Duration::from_secs(300);
+/// How often the loop looks for a redemption opened since the last backlog
+/// check. Several opening within it share one pass.
+pub const POLL: Duration = Duration::from_secs(60);
 /// Listing pages read per pass (100 rigs each).
 const PAGES: usize = 3;
 /// Log entries the status shows.
@@ -453,6 +456,12 @@ impl AutoRent {
         out
     }
 
+    /// Whether a redemption opened since the last backlog check
+    /// ([`autorent::State::new_order`]).
+    pub fn new_order(&self, inp: &autorent::Inputs) -> bool {
+        self.inner.lock().unwrap().saved.state.new_order(inp)
+    }
+
     fn failed(&self, e: String) {
         self.inner.lock().unwrap().error = Some(e);
     }
@@ -773,21 +782,34 @@ fn placed(g: &Inner, r: &RentalRecord, ours: bool) -> Option<Placed> {
     (!ours && r.start_ms.is_some_and(|s| s >= since)).then_some(Placed::Manual)
 }
 
-/// Plan every [`EVERY`]. `inputs` reads backlog, hashrate and price.
+/// Plan every [`EVERY`], and within [`POLL`] of a redemption opening (a
+/// fresh listing and backlog check then, not hours later). `inputs` reads
+/// backlog, hashrate and price.
 pub async fn run<F, Fut>(a: Arc<AutoRent>, inputs: F)
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<autorent::Inputs>>,
 {
-    let mut tick = tokio::time::interval(EVERY);
+    let mut tick = tokio::time::interval(POLL);
+    let mut last: Option<tokio::time::Instant> = None;
     loop {
         tick.tick().await;
         if (a.account)().is_none() {
             continue;
         }
+        let scheduled = last.is_none_or(|t| t.elapsed() >= EVERY);
         match inputs().await {
-            Ok(inp) => a.pass(inp).await,
-            Err(e) => a.failed(format!("mine: {e}")),
+            Ok(inp) => {
+                if scheduled || a.new_order(&inp) {
+                    last = Some(tokio::time::Instant::now());
+                    a.pass(inp).await;
+                }
+            }
+            Err(e) if scheduled => {
+                last = Some(tokio::time::Instant::now());
+                a.failed(format!("mine: {e}"));
+            }
+            Err(_) => {}
         }
     }
 }
@@ -1022,6 +1044,28 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn a_redemption_opened_after_the_last_check_wakes_a_pass() {
+        let a = AutoRent::load(None, MrrClient::new(), none(), None).unwrap();
+        let order = |opened_ms| Inputs {
+            orders: vec![autorent::OpenOrder {
+                size: 1e18,
+                remaining: 1e18,
+                routable: true,
+                opened_ms: Some(opened_ms),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // No check yet: the first pass runs on schedule anyway.
+        assert!(!a.new_order(&order(1)));
+        a.tick(1_000, &Inputs::default(), &[rig(1, 32.0, 60.0)]);
+        assert!(!a.new_order(&order(900)));
+        assert!(a.new_order(&order(2_000)));
+        a.tick(3_000, &order(2_000), &[rig(1, 32.0, 60.0)]);
+        assert!(!a.new_order(&order(2_000)));
     }
 
     #[test]
