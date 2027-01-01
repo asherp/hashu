@@ -307,6 +307,9 @@ pub struct State {
     pub log: Vec<Entry>,
     /// What the unspent budget would rent at the last pass, for sale.
     pub for_sale: Option<ForSale>,
+    /// Held back from the daily cap for the base's renewals at the last
+    /// pass.
+    pub reserve_sats: u64,
 }
 
 /// What the budget still unspent would rent now ([`State::for_sale`]):
@@ -321,6 +324,10 @@ pub struct ForSale {
     pub reserve_sats: u64,
     pub rigs: u32,
     pub ths: f64,
+    /// What those rigs are expected to deliver, TH/s (`ths` times each
+    /// one's delivery share).
+    #[serde(default)]
+    pub delivered_ths: f64,
     pub cost_sats: u64,
     /// Hashes those rigs deliver within `finish_within_hours`, less
     /// [`PLAN_MARGIN`].
@@ -404,6 +411,28 @@ impl State {
         r
     }
 
+    /// Count redemption rental `r`, just rented, in the last backlog check,
+    /// so it stops showing the gap `r` fills until the next check. Lane
+    /// rentals are counted there already (as proposals).
+    pub fn count_in_check(&mut self, s: &Settings, r: &Rental) {
+        let Some(c) = self.last_check.as_mut() else {
+            return;
+        };
+        if r.purpose != Purpose::Extra || r.start_ms < c.at_ms {
+            return;
+        }
+        let window_ms = s.finish_within_hours * HOUR_MS as f64;
+        let span = r.end_ms.saturating_sub(r.start_ms) as f64;
+        c.have_ths += r.ths * r.delivery * (span / window_ms).min(1.0);
+        let gap = (c.need_ths - c.have_ths).max(0.0);
+        c.budget_for_gap_sats = c
+            .budget_for_gap_sats
+            .filter(|_| gap > 0.01 && c.gap_ths > 0.0)
+            .map(|b| (b as f64 * gap / c.gap_ths).ceil() as u64)
+            .filter(|b| *b > s.max_sats_per_day);
+        c.gap_ths = gap;
+    }
+
     /// Record that MRR refused proposal `r`; it leaves the proposals.
     pub fn failed(&mut self, now: u64, r: &Rental, error: String) {
         self.proposals
@@ -443,6 +472,18 @@ impl State {
             .max_sats_per_day
             .saturating_sub(f.reserve_sats + self.extra_spent_24h(now));
         f.tih * (left as f64 / f.sats_left as f64).min(1.0)
+    }
+
+    /// TH/s the budget would bring online at `now` ([`ForSale`]'s
+    /// delivered rate), scaled like [`Self::for_sale_tih`]: 0 unless Auto
+    /// purchase is on and the last pass is at most `max_age_ms` old.
+    pub fn for_sale_ths(&self, s: &Settings, now: u64, max_age_ms: u64) -> f64 {
+        match self.for_sale.as_ref() {
+            Some(f) if f.tih > 0.0 => {
+                f.delivered_ths * self.for_sale_tih(s, now, max_age_ms) / f.tih
+            }
+            _ => 0.0,
+        }
     }
 
     fn push_log(&mut self, e: Entry) {
@@ -826,30 +867,10 @@ fn replay_pool(cx: &Ctx<'_>) -> Vec<(ListedRig, f64, u64)> {
     out
 }
 
-/// The rentals for open orders by replay: add rigs cheapest per delivered
-/// TH·h first, each kept only if it cuts late work, until every order
-/// finishes [`PLAN_MARGIN`] inside `finish_within_hours` of opening; then
-/// drop rentals not needed, dearest first, and swap each for a cheaper one
-/// that still works. Within the daily cap and `max_extra_rigs`.
-fn replay_plan(
-    cx: &Ctx<'_>,
-    st: &State,
-    now: u64,
-    inp: &Inputs,
-    replay: Replayer,
-) -> Vec<(ListedRig, f64, u64)> {
-    let s = cx.s;
-    let window_s = s.finish_within_hours * 3_600.0 * (1.0 - PLAN_MARGIN);
-    let deadlines: Vec<f64> = inp
-        .orders
-        .iter()
-        .map(|o| match o.opened_ms {
-            Some(t) => (t as f64 - now as f64) / 1_000.0 + window_s,
-            None => window_s,
-        })
-        .collect();
-    // The rigs now; a rental among them leaves when it ends (lanes are
-    // renewed, so they stay). Rentals not mining yet join when they connect.
+/// The rigs a replay starts from: those mining now (a rental among them
+/// leaves when it ends; lanes are renewed, so they stay) and rentals not
+/// mining yet, which join when they connect.
+fn plan_base(st: &State, now: u64, inp: &Inputs) -> Vec<PlanRig> {
     let running: Vec<&Rental> = st.running(now).collect();
     let mut base: Vec<PlanRig> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
@@ -891,19 +912,50 @@ fn replay_plan(
             until_s: until,
         });
     }
-    let connect_s = CONNECT_MS as f64 / 1_000.0;
+    base
+}
+
+/// A rig rented now for `hours`: joins after [`CONNECT_MS`].
+fn rented_rig(s: &Settings, r: &ListedRig, hours: f64) -> PlanRig {
+    PlanRig {
+        rate: r.ths * r.delivery(s) * 1e12,
+        on: None,
+        from_s: CONNECT_MS as f64 / 1_000.0,
+        until_s: hours * 3_600.0,
+    }
+}
+
+/// The rentals for open orders by replay: add rigs cheapest per delivered
+/// TH·h first, each kept only if it cuts late work, until every order
+/// finishes [`PLAN_MARGIN`] inside `finish_within_hours` of opening; then
+/// drop rentals not needed, dearest first, and swap each for a cheaper one
+/// that still works. Within the daily cap and `max_extra_rigs`.
+fn replay_plan(
+    cx: &Ctx<'_>,
+    st: &State,
+    now: u64,
+    inp: &Inputs,
+    replay: Replayer,
+) -> Vec<(ListedRig, f64, u64)> {
+    let s = cx.s;
+    let window_s = s.finish_within_hours * 3_600.0 * (1.0 - PLAN_MARGIN);
+    let deadlines: Vec<f64> = inp
+        .orders
+        .iter()
+        .map(|o| match o.opened_ms {
+            Some(t) => (t as f64 - now as f64) / 1_000.0 + window_s,
+            None => window_s,
+        })
+        .collect();
+    let base = plan_base(st, now, inp);
     let pool = replay_pool(cx);
     let eval = |picked: &[usize]| -> f64 {
         let mut rigs = base.clone();
-        for i in picked {
-            let (r, hours, _) = &pool[*i];
-            rigs.push(PlanRig {
-                rate: r.ths * r.delivery(s) * 1e12,
-                on: None,
-                from_s: connect_s,
-                until_s: hours * 3_600.0,
-            });
-        }
+        rigs.extend(
+            picked
+                .iter()
+                .map(|i| rented_rig(s, &pool[*i].0, pool[*i].1)),
+        );
         late(&inp.orders, &replay(&inp.orders, &rigs), &deadlines)
     };
     let budget = s.max_sats_per_day.saturating_sub(cx.spent + cx.reserve);
@@ -1017,6 +1069,7 @@ fn for_sale(cx: &Ctx<'_>, now: u64, sale: f64) -> ForSale {
         }
         out.rigs += 1;
         out.ths += r.ths;
+        out.delivered_ths += r.ths * r.delivery(s);
         out.cost_sats += cost;
         thh += delivered;
     }
@@ -1026,6 +1079,119 @@ fn for_sale(cx: &Ctx<'_>, now: u64, sale: f64) -> ForSale {
 
 fn pool_cost(pool: &[(ListedRig, f64, u64)], picked: &[usize]) -> u64 {
     picked.iter().map(|i| pool[*i].2).sum()
+}
+
+/// Purchase sizes the planned price is worked out for, PiH: 1, 2, 4, …,
+/// 32,768.
+pub const PRICE_SIZES_PIH: [f64; 16] = [
+    1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0, 2_048.0, 4_096.0, 8_192.0,
+    16_384.0, 32_768.0,
+];
+
+/// What the planner would rent if a purchase of `tih` were redeemed at
+/// once ([`price_curve`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PricePoint {
+    pub tih: f64,
+    /// Those rentals' cost per hash they deliver, MRR's fee included, msat
+    /// per PiH. `None`: nothing to rent (the rigs there finish it in time)
+    /// or nothing the limits allow.
+    pub msat_per_pih: Option<f64>,
+    pub rigs: u32,
+    pub ths: f64,
+    pub cost_sats: u64,
+    /// Seconds from now until that purchase, redeemed now, is filled with
+    /// the rigs there and these rentals, under the router's rules. `None`:
+    /// not within the replay's horizon.
+    #[serde(default)]
+    pub finish_s: Option<f64>,
+}
+
+/// The planned price by purchase size, smallest first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PriceCurve {
+    pub at_ms: u64,
+    pub points: Vec<PricePoint>,
+}
+
+impl PriceCurve {
+    /// The planned price for a purchase of `tih`: that of the smallest size
+    /// at or above it (the largest past the end).
+    pub fn at(&self, tih: f64) -> Option<f64> {
+        self.points
+            .iter()
+            .find(|p| p.tih >= tih)
+            .or(self.points.last())
+            .and_then(|p| p.msat_per_pih)
+    }
+
+    /// When a purchase of `tih` redeemed now would be filled with what the
+    /// planner rents for it: that of the smallest size at or above it (a
+    /// bigger order with its own rentals; never sooner than `tih` would
+    /// be). `None` past the largest size.
+    pub fn finish_s(&self, tih: f64) -> Option<f64> {
+        self.points
+            .iter()
+            .find(|p| p.tih >= tih)
+            .and_then(|p| p.finish_s)
+    }
+}
+
+/// The planned price at `now`: for each of [`PRICE_SIZES_PIH`], the
+/// rentals [`replay_plan`] would pick if a purchase that size were
+/// redeemed now, on top of the open orders, and what they cost per hash
+/// they deliver. Under the same limits as a backlog check, and the budget
+/// the last pass ([`step`]) left. The sale price plays no part, so it can
+/// follow this. `None` without a replay.
+pub fn price_curve(
+    s: &Settings,
+    st: &State,
+    now: u64,
+    inp: &Inputs,
+    listing: &[ListedRig],
+) -> Option<PriceCurve> {
+    let replay = inp.replay?;
+    let cx = Ctx {
+        s,
+        listing,
+        sale: None,
+        used: st.running(now).map(|r| r.rig_id).collect(),
+        spent: st.extra_spent_24h(now),
+        reserve: st.reserve_sats,
+    };
+    let points = PRICE_SIZES_PIH
+        .iter()
+        .map(|pih| {
+            let hashes = pih * PIH;
+            let mut with = inp.clone();
+            with.orders.push(OpenOrder {
+                size: hashes,
+                remaining: hashes,
+                routable: true,
+                opened_ms: Some(now),
+                ..OpenOrder::default()
+            });
+            let plan = replay_plan(&cx, st, now, &with, replay);
+            let mut rigs = plan_base(st, now, &with);
+            rigs.extend(plan.iter().map(|(r, h, _)| rented_rig(s, r, *h)));
+            let finish_s = replay(&with.orders, &rigs).last().copied().flatten();
+            let cost: u64 = plan.iter().map(|(_, _, c)| c).sum();
+            let delivered: f64 = plan
+                .iter()
+                .map(|(r, h, _)| r.ths * r.delivery(s) * 1e12 * h * 3_600.0)
+                .sum();
+            PricePoint {
+                tih: hashes / TIH,
+                msat_per_pih: (delivered > 0.0)
+                    .then_some(cost as f64 * 1_000.0 / (delivered / PIH)),
+                rigs: plan.len() as u32,
+                ths: plan.iter().map(|(r, _, _)| r.ths).sum(),
+                cost_sats: cost,
+                finish_s,
+            }
+        })
+        .collect();
+    Some(PriceCurve { at_ms: now, points })
 }
 
 /// One planning pass at `now`: replaces [`State::proposals`] and returns
@@ -1136,6 +1302,7 @@ pub fn step(
         .map(|(_, c)| c)
         .sum();
     cx.reserve = renewal * starts;
+    st.reserve_sats = cx.reserve;
     cx.spent = st
         .rentals
         .iter()
@@ -1428,12 +1595,18 @@ mod tests {
         let tih = thh * 3_600e12 / TIH * (1.0 - PLAN_MARGIN);
         assert!((f.tih - tih).abs() < 1e-6, "{}", f.tih);
         assert!((st.for_sale_tih(&s, t0, HOUR_MS) - tih).abs() < 1e-6);
+        // The TH/s they would bring online, at what each delivers.
+        let ths = 2.0 * 100.0 * m[0].delivery(&s);
+        assert!((f.delivered_ths - ths).abs() < 1e-9);
+        assert!((st.for_sale_ths(&s, t0, HOUR_MS) - ths).abs() < 1e-9);
         // Auto purchase off: nothing rents by itself, so nothing counts.
         let off = Settings {
             auto: false,
             ..s.clone()
         };
         assert_eq!(st.for_sale_tih(&off, t0, HOUR_MS), 0.0);
+        assert_eq!(st.for_sale_ths(&off, t0, HOUR_MS), 0.0);
+        assert_eq!(State::default().for_sale_ths(&s, t0, HOUR_MS), 0.0);
         // Too old a pass counts nothing.
         assert_eq!(st.for_sale_tih(&s, t0 + 2 * HOUR_MS, HOUR_MS), 0.0);
         // A redemption rental made since takes its share off at once...
@@ -1680,6 +1853,91 @@ mod tests {
             "15 min passed"
         );
         assert!(!rents(&e3).is_empty());
+    }
+
+    #[test]
+    fn a_rented_extra_counts_in_the_last_check_at_once() {
+        let s = Settings { lanes: 0, ..on() };
+        let mut st = State::default();
+        let inp = Inputs {
+            backlog_tih: 100.0 * 1e12 * 6.0 * 3_600.0 / TIH,
+            live_ths: 4.0,
+            ..Default::default()
+        };
+        let e = step(&s, &mut st, 0, &inp, &market(), &mut namer());
+        let gap = st.last_check.as_ref().unwrap().gap_ths;
+        assert!(gap > 90.0, "{gap}");
+        let r = rents(&e)[0].clone();
+        let lane = Rental {
+            purpose: Purpose::Lane { lane: 0 },
+            ..r.clone()
+        };
+        let done = st.rented(HOUR_MS, r.clone());
+        st.count_in_check(&s, &done);
+        let c = st.last_check.clone().unwrap();
+        let got = r.ths * r.delivery * (r.hours / s.finish_within_hours).min(1.0);
+        assert!((c.have_ths - (4.0 + got)).abs() < 1e-9, "{c:?}");
+        assert!((c.gap_ths - (gap - got)).abs() < 1e-9, "{c:?}");
+        // Lane rentals were counted as proposals; one from before the
+        // check is in its live hashrate.
+        st.count_in_check(&s, &lane);
+        let old = Rental {
+            start_ms: 0,
+            ..done.clone()
+        };
+        st.last_check.as_mut().unwrap().at_ms = 1;
+        st.count_in_check(&s, &old);
+        assert_eq!(st.last_check.as_ref().unwrap().have_ths, c.have_ths);
+        // Filled: no gap and no budget hint left.
+        st.last_check.as_mut().unwrap().budget_for_gap_sats = Some(u64::MAX / 2);
+        st.last_check.as_mut().unwrap().need_ths = c.have_ths + 0.001;
+        st.last_check.as_mut().unwrap().gap_ths = 0.001 + got;
+        st.count_in_check(&s, &done);
+        let c = st.last_check.unwrap();
+        assert_eq!(c.gap_ths, 0.0);
+        assert_eq!(c.budget_for_gap_sats, None);
+        // No check yet: nothing to count.
+        State::default().count_in_check(&s, &done);
+    }
+
+    #[test]
+    fn a_partly_filled_gap_scales_the_budget_hint() {
+        let s = on();
+        let mut st = State {
+            last_check: Some(Check {
+                at_ms: 0,
+                backlog_tih: 0.0,
+                need_ths: 10.0,
+                have_ths: 0.0,
+                gap_ths: 10.0,
+                budget_for_gap_sats: Some(s.max_sats_per_day * 4),
+            }),
+            ..Default::default()
+        };
+        let r = Rental {
+            purpose: Purpose::Extra,
+            ths: 5.0,
+            delivery: 1.0,
+            hours: s.finish_within_hours,
+            start_ms: 0,
+            end_ms: (s.finish_within_hours * HOUR_MS as f64) as u64,
+            ..rents(&step(
+                &s,
+                &mut State::default(),
+                0,
+                &Inputs {
+                    backlog_tih: 1e6,
+                    ..Default::default()
+                },
+                &market(),
+                &mut namer(),
+            ))[0]
+                .clone()
+        };
+        st.count_in_check(&s, &r);
+        let c = st.last_check.unwrap();
+        assert_eq!(c.gap_ths, 5.0);
+        assert_eq!(c.budget_for_gap_sats, Some(s.max_sats_per_day * 2));
     }
 
     #[test]
@@ -2287,6 +2545,123 @@ mod tests {
         lane.purpose = Purpose::Lane { lane: 0 };
         st.rentals.push(lane);
         assert!(replay_plan(&cx(&st), &st, now, &inp, fluid).is_empty());
+    }
+
+    #[test]
+    fn price_curve_prices_what_a_purchase_redeemed_now_would_rent() {
+        let s = on();
+        let m = market();
+        let st = State::default();
+        let inp = replay_inputs(vec![], vec![own(7.0)]);
+        let c = price_curve(&s, &st, 0, &inp, &m).unwrap();
+        assert_eq!(c.points.len(), PRICE_SIZES_PIH.len());
+        assert_eq!(c.points[0].tih, 1_024.0);
+        // 1 PiH: the own 7 TH/s finish it in minutes, so nothing to rent.
+        assert_eq!(c.points[0].msat_per_pih, None);
+        assert_eq!(c.points[0].rigs, 0);
+        // 4,096 PiH needs rentals: priced at their cost per delivered hash,
+        // fee included, so no cheaper than the cheapest rig with its fee.
+        let big = c
+            .points
+            .iter()
+            .find(|p| p.tih == 4_096.0 * 1_024.0)
+            .unwrap();
+        let price = big.msat_per_pih.unwrap();
+        assert!(big.rigs > 0 && big.cost_sats > 0 && big.ths > 0.0);
+        assert!(price >= msat_per_pih(s.with_fee(51.9)) * 0.999, "{price}");
+        assert!(price <= msat_per_pih(s.with_fee(95.0)) * 1.01, "{price}");
+        // Each size says when it would be filled with its rentals: 1 PiH on
+        // the own rigs in minutes; 4,096 PiH within the plan's window,
+        // far sooner than the own 7 TH/s alone (~7 days).
+        let small = c.points[0].finish_s.unwrap();
+        assert!(small > 0.0 && small < 3_600.0, "{small}");
+        let done = big.finish_s.unwrap();
+        let window = s.finish_within_hours * 3_600.0 * (1.0 - PLAN_MARGIN);
+        assert!(done <= window, "{done} vs {window}");
+        assert_eq!(c.finish_s(4_000.0 * 1_024.0), big.finish_s);
+        assert_eq!(c.finish_s(1.0), c.points[0].finish_s);
+        assert_eq!(c.finish_s(1e12), None);
+        // The sale price plays no part.
+        let cheap = Inputs {
+            sale_msat_per_pih: Some(1.0),
+            ..inp.clone()
+        };
+        assert_eq!(
+            price_curve(&s, &st, 0, &cheap, &m).unwrap().points,
+            c.points
+        );
+        // No replay, no curve.
+        let blind = Inputs {
+            replay: None,
+            ..inp.clone()
+        };
+        assert!(price_curve(&s, &st, 0, &blind, &m).is_none());
+    }
+
+    #[test]
+    fn price_curve_of_one_rig_is_its_price_with_the_fee() {
+        let s = on();
+        let m = vec![rig(1, 100.0, 60.0)];
+        let inp = replay_inputs(vec![], vec![]);
+        let c = price_curve(&s, &State::default(), 0, &inp, &m).unwrap();
+        let p = c.points[8].msat_per_pih.unwrap();
+        let want = msat_per_pih(s.with_fee(60.0));
+        assert!((p / want - 1.0).abs() < 0.01, "{p} vs {want}");
+        // Above the price cap: nothing to rent, no planned price.
+        let capped = Settings {
+            max_sats_per_th_day: 50.0,
+            ..on()
+        };
+        let c = price_curve(&capped, &State::default(), 0, &inp, &m).unwrap();
+        assert!(c.points.iter().all(|p| p.msat_per_pih.is_none()));
+        // A rig already rented isn't offered again.
+        let mut st = State::default();
+        st.rentals.push(Rental {
+            purpose: Purpose::Extra,
+            rig_id: 1,
+            ths: 100.0,
+            delivery: 1.0,
+            hours: 6.0,
+            start_ms: 0,
+            end_ms: 6 * HOUR_MS,
+            cost_sats: 1_500,
+            sats_per_th_day: 60.0,
+            msat_per_pih: 0.0,
+            above_sale_price: false,
+            worker: "mrr-w1".into(),
+            mrr_id: None,
+            pool_id: None,
+            profile_id: None,
+        });
+        let c = price_curve(&s, &st, HOUR_MS, &inp, &m).unwrap();
+        assert_eq!(c.points[0].rigs, 0);
+    }
+
+    #[test]
+    fn price_curve_reads_the_smallest_size_at_or_above() {
+        let pt = |tih: f64, m: Option<f64>| PricePoint {
+            tih,
+            msat_per_pih: m,
+            ..PricePoint::default()
+        };
+        let c = PriceCurve {
+            at_ms: 0,
+            points: vec![pt(1.0, None), pt(2.0, Some(800.0)), pt(4.0, Some(700.0))],
+        };
+        assert_eq!(c.at(0.5), None);
+        assert_eq!(c.at(1.5), Some(800.0));
+        assert_eq!(c.at(2.0), Some(800.0));
+        assert_eq!(c.at(3.0), Some(700.0));
+        assert_eq!(c.at(99.0), Some(700.0));
+        assert_eq!(PriceCurve::default().at(1.0), None);
+    }
+
+    #[test]
+    fn step_remembers_the_base_reserve() {
+        let s = Settings { lanes: 3, ..on() };
+        let mut st = State::default();
+        step(&s, &mut st, 0, &Inputs::default(), &market(), &mut namer());
+        assert!(st.reserve_sats > 0);
     }
 
     #[test]
