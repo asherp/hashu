@@ -502,14 +502,19 @@ impl AutoRent {
         out
     }
 
-    /// What the planner would pay per PiH, MRR's fee included, for the
-    /// rentals it would pick if a purchase of `tih` were redeemed now
-    /// ([`autorent::price_curve`]). `None` without an MRR key, when the
-    /// last pass failed or is two passes old, or when nothing would be
-    /// rented for it.
+    /// The planned price for a purchase of `tih`, msat per PiH: the
+    /// cheapest cell of its row in the price surface within Finish within
+    /// (rent plus own rigs' hashes at the hashprice,
+    /// [`autorent::PriceSurface::best_msat_per_pih`]). Past the surface's
+    /// sizes, or with no priced cell, what the planner would pay per
+    /// rented hash for it ([`autorent::price_curve`]). `None` without an
+    /// MRR key, when the last pass failed or is two passes old, or when
+    /// neither has a price.
     pub fn planned_msat_per_pih(&self, tih: f64, now: u64) -> Option<f64> {
         let g = self.inner.lock().unwrap();
-        self.fresh_curve(&g, now)?.at(tih)
+        self.fresh_surface(&g, now)
+            .and_then(|p| p.best_msat_per_pih(tih))
+            .or_else(|| self.fresh_curve(&g, now)?.at(tih))
     }
 
     fn fresh_curve<'a>(&self, g: &'a Inner, now: u64) -> Option<&'a autorent::PriceCurve> {
@@ -1157,6 +1162,16 @@ mod tests {
             .unwrap();
         assert_eq!(p["cells"][r256][eight]["kind"], json!("rent"));
         assert_eq!(p["hours"].as_array().unwrap().len(), 12);
+        // The planned price is now the surface's row price, not the curve's.
+        let rows = p["row_sats_per_pih"].as_array().unwrap();
+        assert_eq!(rows.len(), 13);
+        let tih = 256.0 * 1_024.0;
+        let want = rows[r256].as_f64().unwrap() * 1_000.0;
+        assert_eq!(a.planned_msat_per_pih(tih, now), Some(want));
+        // Past the surface's sizes: the curve's.
+        let big = 32_768.0 * 1_024.0;
+        let curve = a.inner.lock().unwrap().curve.as_ref().unwrap().at(big);
+        assert_eq!(a.planned_msat_per_pih(big, now), curve);
         // Two passes old, or the last pass failed: none.
         assert!(a.status(now + 3 * EVERY.as_millis() as u64)["price_surface"].is_null());
         a.failed("MRR listing: down".into());

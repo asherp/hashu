@@ -12,6 +12,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
   - × only where renting would be needed
   - Rows from the 1 PiH redemption floor
   - Every cell: rent plus own rigs' hashes at the live hashprice
+  - Planned price for each size = its cheapest rental within Finish within (hashprice if none); Sells column
 
 ## 2027.102.1
 

@@ -1307,6 +1307,61 @@ pub struct PriceSurface {
     pub hashprice_msat_per_pih: Option<f64>,
     /// How long the planner gives a rental to connect, seconds.
     pub connect_s: f64,
+    /// The operator's Finish within: only targets up to it set a size's
+    /// price.
+    #[serde(default)]
+    pub finish_within_hours: Option<f64>,
+    /// Each size's price, sats per PiH ([`row_prices`]).
+    #[serde(default)]
+    pub row_sats_per_pih: Vec<Option<f64>>,
+}
+
+/// Each size's price, sats per PiH: its cheapest rented cell finishing
+/// within `cap` hours, so the price is always a rental the mine could
+/// place. Where it has none, the hashprice if the own rigs fill it within
+/// `cap`; else `None`.
+fn row_prices(
+    cells: &[Vec<SurfaceCell>],
+    hours: &[f64],
+    cap: f64,
+    hashprice: Option<f64>,
+) -> Vec<Option<f64>> {
+    let within = |row: &Vec<SurfaceCell>, kind: CellKind| -> Vec<f64> {
+        row.iter()
+            .zip(hours)
+            .filter(|(c, h)| c.kind == kind && **h <= cap + 1e-9)
+            .filter_map(|(c, _)| c.sats_per_pih)
+            .collect()
+    };
+    cells
+        .iter()
+        .map(|row| {
+            within(row, CellKind::Rent)
+                .into_iter()
+                .min_by(f64::total_cmp)
+                .or_else(|| {
+                    let own = !within(row, CellKind::Own).is_empty();
+                    own.then(|| hashprice.map(|m| m / 1_000.0)).flatten()
+                })
+        })
+        .collect()
+}
+
+impl PriceSurface {
+    /// The price for a purchase of `tih`, msat per PiH: that of the
+    /// smallest size at or above it ([`row_prices`]). `None` past the
+    /// largest size or when that size has no price.
+    pub fn best_msat_per_pih(&self, tih: f64) -> Option<f64> {
+        let row = self
+            .sizes_pih
+            .iter()
+            .position(|pih| pih * PIH / TIH >= tih - 1e-9)?;
+        self.row_sats_per_pih
+            .get(row)
+            .copied()
+            .flatten()
+            .map(|v| v * 1_000.0)
+    }
 }
 
 /// For each size and finish target, the rentals [`replay_plan`] would pick
@@ -1326,7 +1381,7 @@ pub fn price_surface(
     let replay = inp.replay?;
     let min = min_finish_within_hours();
     let used: HashSet<u64> = st.running(now).map(|r| r.rig_id).collect();
-    let cells = SURFACE_SIZES_PIH
+    let cells: Vec<Vec<SurfaceCell>> = SURFACE_SIZES_PIH
         .iter()
         .map(|pih| {
             let hashes = pih * PIH;
@@ -1417,9 +1472,11 @@ pub fn price_surface(
         at_ms: now,
         sizes_pih: SURFACE_SIZES_PIH.to_vec(),
         hours: SURFACE_HOURS.to_vec(),
-        cells,
         hashprice_msat_per_pih: hashprice,
         connect_s: CONNECT_MS as f64 / 1_000.0,
+        finish_within_hours: Some(s.finish_within_hours),
+        row_sats_per_pih: row_prices(&cells, &SURFACE_HOURS, s.finish_within_hours, hashprice),
+        cells,
     })
 }
 
@@ -2905,6 +2962,17 @@ mod tests {
         assert!(at(256.0, 0.5).sats_per_pih.unwrap() > at(256.0, 8.0).sats_per_pih.unwrap());
         // 4,096 PiH in 30 min doesn't fit the daily budget.
         assert_eq!(at(4_096.0, 0.5).kind, CellKind::Over);
+        // Each size sells at its cheapest rental within Finish within.
+        assert_eq!(p.finish_within_hours, Some(s.finish_within_hours));
+        let r256 = SURFACE_SIZES_PIH.iter().position(|x| *x == 256.0).unwrap();
+        let cheapest = p.cells[r256]
+            .iter()
+            .zip(&p.hours)
+            .filter(|(c, h)| c.kind == CellKind::Rent && **h <= s.finish_within_hours)
+            .filter_map(|(c, _)| c.sats_per_pih)
+            .min_by(f64::total_cmp);
+        assert!(cheapest.is_some());
+        assert_eq!(p.row_sats_per_pih[r256], cheapest);
         // No hashprice: no net.
         let p2 = price_surface(&s, &st, 0, &inp, &m, None).unwrap();
         assert!(p2
@@ -2919,6 +2987,80 @@ mod tests {
             ..inp.clone()
         };
         assert!(price_surface(&s, &st, 0, &blind, &m, None).is_none());
+    }
+
+    #[test]
+    fn each_size_is_priced_at_its_cheapest_rental() {
+        let cell = |kind: CellKind, v: Option<f64>| SurfaceCell {
+            kind,
+            rigs: 0,
+            ths: 0.0,
+            cost_sats: 0,
+            leftover_pih: 0.0,
+            own_pih: 0.0,
+            sats_per_pih: v,
+            net_sats_per_pih: v,
+            finish_s: None,
+        };
+        let (own, rent, soon, over) = (
+            CellKind::Own,
+            CellKind::Rent,
+            CellKind::TooSoon,
+            CellKind::Over,
+        );
+        let hours = [0.25, 4.0, 8.0];
+        let cells = vec![
+            // Own rigs only: the hashprice.
+            vec![
+                cell(soon, None),
+                cell(own, Some(0.65)),
+                cell(own, Some(0.65)),
+            ],
+            // 11, though a bigger size rents for 0.9 within 6 h.
+            vec![
+                cell(soon, None),
+                cell(rent, Some(11.0)),
+                cell(own, Some(0.65)),
+            ],
+            // 0.7 at 8 h is past Finish within; 0.9 at 4 h counts.
+            vec![
+                cell(soon, None),
+                cell(rent, Some(0.9)),
+                cell(rent, Some(0.7)),
+            ],
+            // Nothing rentable in time.
+            vec![cell(soon, None), cell(over, None), cell(rent, Some(0.5))],
+        ];
+        assert_eq!(
+            row_prices(&cells, &hours, 6.0, Some(650.0)),
+            vec![Some(0.65), Some(11.0), Some(0.9), None]
+        );
+        // With no cap the 8 h rentals count.
+        assert_eq!(
+            row_prices(&cells, &hours, f64::INFINITY, Some(650.0)),
+            vec![Some(0.65), Some(11.0), Some(0.7), Some(0.5)]
+        );
+        // No hashprice: own rigs alone set no price.
+        assert_eq!(
+            row_prices(&cells, &hours, 6.0, None),
+            vec![None, Some(11.0), Some(0.9), None]
+        );
+        let p = PriceSurface {
+            at_ms: 0,
+            sizes_pih: vec![1.0, 16.0, 256.0, 4_096.0],
+            hours: hours.to_vec(),
+            row_sats_per_pih: row_prices(&cells, &hours, 6.0, Some(650.0)),
+            cells,
+            hashprice_msat_per_pih: Some(650.0),
+            connect_s: 900.0,
+            finish_within_hours: Some(6.0),
+        };
+        // 2 PiH reads the 16 PiH row; past 4,096 PiH, nothing.
+        assert_eq!(p.best_msat_per_pih(2.0 * 1_024.0), Some(11_000.0));
+        assert_eq!(p.best_msat_per_pih(1_024.0), Some(650.0));
+        assert_eq!(p.best_msat_per_pih(200.0 * 1_024.0), Some(900.0));
+        assert_eq!(p.best_msat_per_pih(4_096.0 * 1_024.0), None);
+        assert_eq!(p.best_msat_per_pih(8_192.0 * 1_024.0), None);
     }
 
     #[test]
