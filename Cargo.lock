@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "hashu"
-version = "2027.101.8"
+version = "2027.102.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "hashu-core"
-version = "2027.101.8"
+version = "2027.102.1"
 dependencies = [
  "hex",
  "ripemd",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "hashu-mint"
-version = "2027.101.8"
+version = "2027.102.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1999,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "hashu-proxy"
-version = "2027.101.8"
+version = "2027.102.1"
 dependencies = [
  "anyhow",
  "hashu-core",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "hashu-relay"
-version = "2027.101.8"
+version = "2027.102.1"
 dependencies = [
  "anyhow",
  "clap",
