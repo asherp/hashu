@@ -792,7 +792,7 @@ td.num, th.num { text-align: right; }
       <h2 id="h-psurf">Price by finish time</h2>
       <p class="note" id="psurf-cap"></p>
       <div class="scroll"><table class="surface-grid" id="psurf-grid"></table></div>
-      <p class="note" id="psurf-note">What a customer would pay per PiH for that size done within that time, markup included. Outlined = that size's price; faster cells are not sold yet. Faded = past Finish within<span id="psurf-cap-h"></span>. <span style="color:var(--good)">Green</span> = your rigs, at that price · – = over your limits.</p>
+      <p class="note" id="psurf-note">What a customer would pay per PiH for that size done within that time, markup included. Outlined = that size's price; faster cells are not sold yet. Faded = past Finish within<span id="psurf-cap-h"></span>. <span style="color:var(--good)">Green</span> = your rigs, at hashprice plus markup · – = over your limits.</p>
       <p class="note" id="psurf-today"></p>
     </section>
 
@@ -2820,9 +2820,8 @@ function surfGrid (id, customer) {
   const hrs = (h) => h < 1 ? `${Math.round(h * 60)}m` : `${h}h`
   const when = (s) => s == null ? '' : s < 3600 ? ` · done in ${Math.round(s / 60)} min` : ` · done in ${(s / 3600).toFixed(1)} h`
   const hp = hpOk ? p.hashprice_msat_per_pih / 1000 : null
-  // Cost: own rigs at hashprice. Price: own rigs at the size's price, as
-  // the mine sells it (the hashprice if the mine sent none).
-  const rowP = (i) => customer ? (((p.row_sats_per_pih || [])[i] ?? hp) == null ? null : ((p.row_sats_per_pih || [])[i] ?? hp) * mk) : hp
+  // Own rigs at hashprice; plus markup on the Prices tab.
+  const rowP = () => hp == null ? null : hp * mk
   const cap = p.finish_within_hours ?? Infinity
   $(`${id}-cap-h`).textContent = Number.isFinite(cap) ? ` (${hrs(cap)})` : ''
   const price = (c, i) => c.kind === 'own' ? rowP(i) : val(c)
@@ -2840,7 +2839,7 @@ function surfGrid (id, customer) {
     if (c.kind === 'own') {
       const v = rowP(i)
       if (v == null) return `<td class="own${past}" title="${at}: your rigs are enough${when(c.finish_s)}">own</td>`
-      const how = customer ? 'priced as this size sells' : 'at hashprice'
+      const how = customer ? 'hashprice plus markup' : 'at hashprice'
       return `<td class="own${past}${isBest ? ' best' : ''}" title="${esc(`${at}: your rigs are enough${when(c.finish_s)} · ${how}` + (isBest ? ' · cheapest for this size' : ''))}">${num(v)}</td>`
     }
     if (c.kind === 'over') return `<td class="na${past}" title="${at}: over your limits">–</td>`
