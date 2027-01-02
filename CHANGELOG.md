@@ -7,12 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-- #376 Price grid: 1 min to 24 h on a log scale; own rigs fill short targets
-  - 12 columns, each about twice the last
-  - × only where renting would be needed
-  - Rows from the 1 PiH redemption floor
-  - Every cell: rent plus own rigs' hashes at the live hashprice
-  - Planned price for each size = its cheapest rental within Finish within (hashprice if none); Sells column
+- #376 Price grid sets each size's price: its cheapest rental within Finish within
+  - 1 min to 24 h on a log scale, rows from 1 PiH
+  - Every cell: rent plus own rigs' hashes at hashprice
+  - Sizes nothing can rent sell at hashprice
 
 ## 2027.102.1
 
