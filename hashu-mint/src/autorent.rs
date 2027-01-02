@@ -1385,7 +1385,7 @@ pub fn price_surface(
                 opened_ms: Some(now),
                 ..OpenOrder::default()
             });
-            SURFACE_HOURS
+            let mut row: Vec<SurfaceCell> = SURFACE_HOURS
                 .iter()
                 .map(|h| {
                     let mut cell = SurfaceCell {
@@ -1445,7 +1445,9 @@ pub fn price_surface(
                     }
                     cell
                 })
-                .collect()
+                .collect();
+            carry_sooner_plans(&mut row);
+            row
         })
         .collect();
     Some(PriceSurface {
@@ -1458,6 +1460,28 @@ pub fn price_surface(
         row_sats_per_pih: row_prices(&cells, &SURFACE_HOURS, s.finish_within_hours, hashprice),
         cells,
     })
+}
+
+/// A plan that finishes by a sooner target also finishes by a later one, so
+/// a later target never shows a dearer or missing plan: the planner picks
+/// rigs by price per delivered hash, not by the order's cost, and can pick
+/// worse for a looser deadline.
+fn carry_sooner_plans(row: &mut [SurfaceCell]) {
+    for j in 1..row.len() {
+        let (prev, cur) = (&row[j - 1], &row[j]);
+        let better = match (prev.kind, cur.kind) {
+            (CellKind::Own, CellKind::Own) => false,
+            (CellKind::Own | CellKind::Rent, CellKind::Over | CellKind::TooSoon) => true,
+            (CellKind::Rent, CellKind::Rent) => {
+                prev.sats_per_pih.unwrap_or(f64::INFINITY)
+                    < cur.sats_per_pih.unwrap_or(f64::INFINITY)
+            }
+            _ => false,
+        };
+        if better {
+            row[j] = row[j - 1].clone();
+        }
+    }
 }
 
 /// One planning pass at `now`: replaces [`State::proposals`] and returns
@@ -2969,6 +2993,53 @@ mod tests {
             ..inp.clone()
         };
         assert!(price_surface(&s, &st, 0, &blind, &m, None).is_none());
+    }
+
+    #[test]
+    fn a_later_target_keeps_a_cheaper_sooner_plan() {
+        let cell = |kind: CellKind, v: Option<f64>, rigs: u32| SurfaceCell {
+            kind,
+            rigs,
+            ths: 0.0,
+            cost_sats: 0,
+            leftover_pih: 0.0,
+            own_pih: 0.0,
+            sats_per_pih: v,
+            net_sats_per_pih: v,
+            finish_s: None,
+        };
+        let (own, rent, over) = (CellKind::Own, CellKind::Rent, CellKind::Over);
+        let mut row = vec![
+            cell(over, None, 0),
+            cell(rent, Some(1.8), 1),
+            cell(rent, Some(2.9), 2),
+            cell(over, None, 0),
+            cell(rent, Some(1.2), 1),
+        ];
+        carry_sooner_plans(&mut row);
+        let got: Vec<_> = row
+            .iter()
+            .map(|c| (c.kind, c.sats_per_pih, c.rigs))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (over, None, 0),
+                (rent, Some(1.8), 1),
+                (rent, Some(1.8), 1),
+                (rent, Some(1.8), 1),
+                (rent, Some(1.2), 1),
+            ]
+        );
+        // Own rigs stay own; an own cell after a rental keeps its hashprice.
+        let mut row = vec![
+            cell(rent, Some(3.0), 1),
+            cell(own, Some(0.65), 0),
+            cell(over, None, 0),
+        ];
+        carry_sooner_plans(&mut row);
+        assert_eq!(row[1].kind, own);
+        assert_eq!((row[2].kind, row[2].sats_per_pih), (own, Some(0.65)));
     }
 
     #[test]

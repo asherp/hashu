@@ -11,7 +11,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
   - Stripped before the pool; a figure typed on the card wins
   - Card shows the rig's figure greyed when none is typed
 - #376 Price grid sets each size's price; plans count a rental as mining once rented
-  - 1 min to 24 h on a log scale, rows from 1 PiH, rent plus own rigs at hashprice
+  - 1 min to 24 h on a log scale, rows from 1 PiH, rent plus own rigs at hashprice; a later target never costs more than a sooner one
   - A size sells at hashprice if own rigs finish it within Finish within, else its cheapest rental
   - Finish within is a slider from 1 min to 24 h
 
