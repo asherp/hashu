@@ -90,7 +90,9 @@
 //!   trusts it; `{ "remove": url }` stops. Saved with the settings below.
 //! - `GET /api/ehash-mints`: the ehash pools (Hashpool-style mints) whose
 //!   ehash the mine swaps for TiH (see [`crate::ehash_swap`]), each with
-//!   the ehash held there per pool unit. `POST /api/ehash-mints`
+//!   the ehash held there per pool unit and `sweep_key`, the public key
+//!   Hashpool redemptions are mined to there (see [`crate::sweep`]).
+//!   `POST /api/ehash-mints`
 //!   `{ "add": url }` checks the pool (it must publish
 //!   `/v1/ehash/epochs`) and trusts it; `{ "remove": url }` stops. Saved
 //!   with the settings below.
@@ -2732,8 +2734,11 @@ async fn ehash_mints_json(s: &OperatorState) -> Value {
             Some(w) => w.balance_in(&url, cdk::nuts::CurrencyUnit::Msat).await.ok(),
             None => None,
         };
+        // The key Hashpool redemptions are mined to here (crate::sweep).
+        let sweep_key = crate::sweep::installed().and_then(|w| w.pubkey_at(&url));
         mints.push(json!({
             "url": url, "accepting": accepting, "held": held, "days": days, "msat": msat,
+            "sweep_key": sweep_key,
         }));
     }
     let actions: Vec<Value> = inbox

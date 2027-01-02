@@ -948,6 +948,11 @@ async fn info(State(s): State<Arc<CheckoutState>>) -> Json<Value> {
         } else {
             Vec::new()
         },
+        // Ehash pools whose redemptions this mine mines to its own key and
+        // passes on (melt request field `ehash_sweep`); empty: none.
+        "ehash_sweep": crate::sweep::installed()
+            .map(|w| hashu_mint::sweep::Sweeper::mints(w.as_ref()))
+            .unwrap_or_default(),
         "min_redeem_tih": s.min_redeem_tih,
         // Backup pools a redemption may list after its own (melt request
         // field `fallback_pools`).
@@ -2625,6 +2630,9 @@ fn redemption_json(s: &CheckoutState, rid: &RedemptionId) -> Option<Value> {
             "serving_pool_reason": serving
                 .filter(|i| *i > 0)
                 .and_then(|_| s.ledger.pool_fault(rid)),
+            // Ehash passed on from the mine's key at an ehash pool, for
+            // the wallet to fetch from the pool (crate::sweep); else null.
+            "ehash_sweep": crate::sweep::installed().and_then(|w| w.json(rid, &s.ledger)),
             "amount_tih": r.amount_tih,
             "floor_tih": r.floor_tih,
             "filled_tih": filled,

@@ -557,6 +557,113 @@ impl Client {
     }
 }
 
+/// Tag in front of every hash that makes a sweep output (see
+/// [`sweep_output`]).
+pub const SWEEP_TAG: &str = "hashu/ehash-sweep/v1/";
+
+fn sweep_digest(seed: &[u8; 32], what: &str, counter: u32) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(SWEEP_TAG.as_bytes());
+    h.update(what.as_bytes());
+    h.update(seed);
+    h.update(counter.to_be_bytes());
+    h.finalize().into()
+}
+
+/// Secret of sweep output `counter`: NUT-11, locked to `pubkey` (hex), its
+/// nonce the SHA-256 of [`SWEEP_TAG`] `nonce`, `seed` and the counter
+/// (big-endian u32), in hex. Written out by hand, byte for byte, so the
+/// wallet that holds `seed` builds the same string.
+pub fn sweep_secret(seed: &[u8; 32], pubkey: &str, counter: u32) -> Secret {
+    let nonce = hex::encode(sweep_digest(seed, "nonce", counter));
+    Secret::new(format!(
+        r#"["P2PK",{{"nonce":"{nonce}","data":"{pubkey}"}}]"#
+    ))
+}
+
+/// Output `counter` of a sweep to the holder of `seed` (a wallet's
+/// per-redemption secret): its secret ([`sweep_secret`]) and its blinding
+/// factor (SHA-256 of [`SWEEP_TAG`] `r`, `seed`, counter) both follow from
+/// `seed`, so the wallet can rebuild the output and fetch its signature
+/// from the pool (NUT-09 restore) without asking the mine.
+pub fn sweep_output(
+    seed: &[u8; 32],
+    pubkey: &str,
+    counter: u32,
+    amount: u64,
+    keyset_id: cdk::nuts::Id,
+) -> Result<SavedOutput, String> {
+    let secret = sweep_secret(seed, pubkey, counter);
+    let r = SecretKey::from_slice(&sweep_digest(seed, "r", counter)).map_err(|e| e.to_string())?;
+    let (b, r) = cdk::dhke::blind_message(secret.as_bytes(), Some(r)).map_err(|e| e.to_string())?;
+    Ok(SavedOutput {
+        blinded: BlindedMessage::new(Amount::from(amount), keyset_id, b),
+        secret,
+        r,
+    })
+}
+
+/// A swap of `inputs` into two parts on `keyset`: `to_holder` locked to
+/// `pubkey` in sweep outputs `first..` ([`sweep_output`]), the rest back to
+/// the mine less the keyset's input fee. Hands back the plan and the next
+/// counter.
+pub fn plan_sweep(
+    inputs: Proofs,
+    keyset: &KeySet,
+    to_holder: u64,
+    seed: &[u8; 32],
+    pubkey: &str,
+    first: u32,
+) -> Result<(SplitPlan, u32), String> {
+    let total_in = total(&inputs);
+    let fee = (keyset.input_fee_ppk * inputs.len() as u64).div_ceil(1000);
+    if to_holder == 0 || to_holder + fee > total_in {
+        return Err(format!(
+            "inputs hold {total_in}; asked for {to_holder} plus a fee of {fee}"
+        ));
+    }
+    let amounts: Vec<u64> = keyset.keys.iter().map(|(a, _)| u64::from(*a)).collect();
+    let fa = FeeAndAmounts::from((keyset.input_fee_ppk, amounts));
+    let mut counter = first;
+    let mut locked = Vec::new();
+    for a in Amount::from(to_holder)
+        .split(&fa)
+        .map_err(|e| e.to_string())?
+    {
+        locked.push(sweep_output(
+            seed,
+            pubkey,
+            counter,
+            u64::from(a),
+            keyset.id,
+        )?);
+        counter = counter.checked_add(1).ok_or("sweep counter ran out")?;
+    }
+    let change = total_in - to_holder - fee;
+    let rest = if change == 0 {
+        Vec::new()
+    } else {
+        outputs(keyset, &SplitTarget::None, change)?
+            .secrets
+            .into_iter()
+            .map(|p| SavedOutput {
+                blinded: p.blinded_message,
+                secret: p.secret,
+                r: p.r,
+            })
+            .collect()
+    };
+    Ok((
+        SplitPlan {
+            inputs,
+            keyset: keyset.clone(),
+            parts: vec![locked, rest],
+        },
+        counter,
+    ))
+}
+
 /// One blank output of a planned split, with what unblinds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedOutput {
@@ -656,6 +763,101 @@ mod tests {
 
     fn seed() -> Vec<u8> {
         vec![7u8; 64]
+    }
+
+    fn keyset_of(unit: &str) -> KeySet {
+        let amounts: Vec<u64> = (0..16).map(|i| 1u64 << i).collect();
+        let k = MintKeySet::generate_from_seed(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &[3u8; 32],
+            &amounts,
+            CurrencyUnit::Custom(unit.into()),
+            DerivationPath::master(),
+            0,
+            None,
+            KeySetVersion::Version00,
+        );
+        KeySet {
+            id: k.id,
+            unit: k.unit.clone(),
+            active: Some(true),
+            keys: k.keys.clone().into(),
+            input_fee_ppk: 0,
+            final_expiry: None,
+        }
+    }
+
+    fn proofs_of(keyset: &KeySet, amounts: &[u64]) -> Proofs {
+        amounts
+            .iter()
+            .map(|a| cdk::nuts::Proof {
+                amount: Amount::from(*a),
+                keyset_id: keyset.id,
+                secret: Secret::generate(),
+                c: cdk::nuts::SecretKey::generate().public_key(),
+                witness: None,
+                dleq: None,
+                p2pk_e: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sweep_outputs_follow_from_the_seed_alone() {
+        let ks = keyset_of(UNIT);
+        let a = sweep_output(&[1; 32], MINT_PUB, 4, 8, ks.id).unwrap();
+        let b = sweep_output(&[1; 32], MINT_PUB, 4, 1, ks.id).unwrap();
+        // Same counter, same seed: same secret and blinded point, whatever
+        // amount the wallet puts on it to look it up.
+        assert_eq!(a.secret, b.secret);
+        assert_eq!(a.blinded.blinded_secret, b.blinded.blinded_secret);
+        assert_ne!(
+            a.blinded.blinded_secret,
+            sweep_output(&[1; 32], MINT_PUB, 5, 8, ks.id)
+                .unwrap()
+                .blinded
+                .blinded_secret
+        );
+        assert_ne!(
+            a.secret,
+            sweep_output(&[2; 32], MINT_PUB, 4, 8, ks.id)
+                .unwrap()
+                .secret
+        );
+        // NUT-11, locked to the holder's key, no tags.
+        let s: cdk::nuts::nut10::Secret = a.secret.clone().try_into().unwrap();
+        assert_eq!(s.kind(), cdk::nuts::Kind::P2PK);
+        assert_eq!(s.secret_data().data(), MINT_PUB);
+        assert!(a.secret.to_string().starts_with(r#"["P2PK",{"nonce":""#));
+    }
+
+    #[test]
+    fn a_sweep_plan_locks_the_holders_part_and_returns_the_rest() {
+        let ks = keyset_of(UNIT);
+        let inputs = proofs_of(&ks, &[16, 8, 4]);
+        let (plan, next) = plan_sweep(inputs, &ks, 11, &[1; 32], MINT_PUB, 7).unwrap();
+        let sum = |p: &Vec<SavedOutput>| p.iter().map(|o| u64::from(o.blinded.amount)).sum::<u64>();
+        assert_eq!(sum(&plan.parts[0]), 11);
+        assert_eq!(sum(&plan.parts[1]), 17);
+        assert_eq!(next, 7 + plan.parts[0].len() as u32);
+        assert_eq!(
+            plan.parts[0][0].blinded.blinded_secret,
+            sweep_output(&[1; 32], MINT_PUB, 7, 1, ks.id)
+                .unwrap()
+                .blinded
+                .blinded_secret
+        );
+        // All of it to the holder: no change outputs.
+        let (all, _) = plan_sweep(proofs_of(&ks, &[4]), &ks, 4, &[1; 32], MINT_PUB, 0).unwrap();
+        assert!(all.parts[1].is_empty());
+        assert!(plan_sweep(proofs_of(&ks, &[4]), &ks, 5, &[1; 32], MINT_PUB, 0).is_err());
+        assert!(plan_sweep(proofs_of(&ks, &[4]), &ks, 0, &[1; 32], MINT_PUB, 0).is_err());
+        // A fee comes out of the mine's change.
+        let mut fee = ks.clone();
+        fee.input_fee_ppk = 1000;
+        let (p, _) = plan_sweep(proofs_of(&fee, &[4, 4]), &fee, 4, &[1; 32], MINT_PUB, 0).unwrap();
+        assert_eq!(sum(&p.parts[1]), 2);
+        assert!(plan_sweep(proofs_of(&fee, &[4]), &fee, 4, &[1; 32], MINT_PUB, 0).is_err());
     }
 
     #[test]
@@ -1028,5 +1230,28 @@ mod tests {
         let (key, _) = owner_key();
         let e = c.mintable_quotes(&key, MINT_PUB).await.unwrap_err();
         assert!(e.contains("HTTP 500"), "{e}");
+    }
+}
+#[cfg(test)]
+mod sweep_vector {
+    /// The wallet (hashu.me src/js/ehash-sweep.ts) checks the same vector:
+    /// both must build each sweep output byte for byte alike.
+    #[test]
+    fn sweep_output_matches_the_wallets_vector() {
+        let pk = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let id: cdk::nuts::Id = "009a1f293253e41e".parse().unwrap();
+        let o = super::sweep_output(&[7u8; 32], pk, 3, 1, id).unwrap();
+        assert_eq!(
+            o.secret.to_string(),
+            r#"["P2PK",{"nonce":"710714fade3058811671c66785af2db5a6bd1139706233770524894458aec271","data":"02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#
+        );
+        assert_eq!(
+            o.r.to_secret_hex(),
+            "5c0d84c179a09a4135b7685227b6be2d83c4b65dfc51ef51fdcd33b0c8c1be6a"
+        );
+        assert_eq!(
+            o.blinded.blinded_secret.to_hex(),
+            "02c54ef8433150d94baaa250c91b05bcd1ce72d14228e8d288be716676b656834f"
+        );
     }
 }
