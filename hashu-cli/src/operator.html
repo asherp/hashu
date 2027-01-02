@@ -153,6 +153,11 @@ details.how p { margin: 6px 0 0; }
 .surface-grid td.dark { color: var(--brand-ink); }
 .surface-grid td.own { color: var(--good); background: var(--good-bg); }
 .surface-grid td.na { color: var(--ink-3); }
+@media (max-width: 480px) {
+  .surface-grid { border-spacing: 1px; }
+  .surface-grid th { padding: 2px 1px; font-size: 10px; }
+  .surface-grid td { min-width: 0; padding: 4px 1px; font-size: 11px; }
+}
 .surface-grid td.best { font-weight: 700; box-shadow: inset 0 0 0 2px var(--ink); }
 @media (max-width: 480px) { #span button { padding: 4px 7px; } }
 .slider { display: flex; flex-direction: column; gap: 2px; }

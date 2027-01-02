@@ -7,7 +7,8 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
-- #376 Price grid: own rigs fill the 15 min column when they can
+- #376 Price grid: 1 min to 24 h on a log scale; own rigs fill short targets
+  - 12 columns, each about twice the last
   - × only where renting would be needed
 
 ## 2027.102.1

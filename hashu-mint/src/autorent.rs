@@ -1223,8 +1223,22 @@ pub fn price_curve(
     Some(PriceCurve { at_ms: now, points })
 }
 
-/// Finish targets the price surface is worked out for, hours.
-pub const SURFACE_HOURS: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 3.0, 6.0, 12.0, 24.0];
+/// Finish targets the price surface is worked out for, hours: 1 min to
+/// 24 h, each about twice the last.
+pub const SURFACE_HOURS: [f64; 12] = [
+    1.0 / 60.0,
+    2.0 / 60.0,
+    4.0 / 60.0,
+    8.0 / 60.0,
+    0.25,
+    0.5,
+    1.0,
+    2.0,
+    4.0,
+    8.0,
+    16.0,
+    24.0,
+];
 
 /// Order sizes the price surface is worked out for, PiH.
 pub const SURFACE_SIZES_PIH: [f64; 9] = [
@@ -2826,12 +2840,16 @@ mod tests {
         let mut small = inp.clone();
         small.rigs = vec![own(100.0)];
         let p3 = price_surface(&s, &st, 0, &small, &m, None).unwrap();
-        // 100 TH/s: ~80 PiH in 15 min, so 16..64 PiH are its own.
-        assert_eq!(p3.cells[0][0].kind, CellKind::Own);
-        assert!(p3.cells[0][0].finish_s.unwrap() <= 900.0);
-        assert_eq!(p3.cells[2][0].kind, CellKind::Own);
-        assert_eq!(p3.cells[3][0].kind, CellKind::TooSoon);
-        assert_eq!(p3.cells[3][0].cost_sats, 0);
+        // 100 TH/s: ~80 PiH in 15 min, so 16..64 PiH are its own; ~5 PiH
+        // in 1 min, so none are then.
+        let q = SURFACE_HOURS.iter().position(|h| *h == 0.25).unwrap();
+        assert_eq!(p3.cells[0][q].kind, CellKind::Own);
+        assert!(p3.cells[0][q].finish_s.unwrap() <= 900.0);
+        assert_eq!(p3.cells[2][q].kind, CellKind::Own);
+        assert_eq!(p3.cells[3][q].kind, CellKind::TooSoon);
+        assert_eq!(p3.cells[3][q].cost_sats, 0);
+        assert_eq!(p3.cells[0][0].kind, CellKind::TooSoon);
+        assert_eq!(p3.hours[0], 1.0 / 60.0);
         // 16 PiH in 24 h: the own 7 TH/s (~22 PiH an hour) are enough.
         assert_eq!(at(16.0, 24.0).kind, CellKind::Own);
         assert_eq!(at(16.0, 24.0).cost_sats, 0);
@@ -2847,7 +2865,7 @@ mod tests {
         let net = c.net_sats_per_pih.unwrap();
         assert!((gross - net - c.leftover_pih * 0.65 / 256.0).abs() < 1e-9);
         // Sooner costs more per PiH (MRR's 3 h minimum leaves more over).
-        assert!(at(256.0, 0.5).sats_per_pih.unwrap() > at(256.0, 6.0).sats_per_pih.unwrap());
+        assert!(at(256.0, 0.5).sats_per_pih.unwrap() > at(256.0, 8.0).sats_per_pih.unwrap());
         // 4,096 PiH in 30 min doesn't fit the daily budget.
         assert_eq!(at(4_096.0, 0.5).kind, CellKind::Over);
         // No hashprice: no net.
@@ -2877,8 +2895,9 @@ mod tests {
         let inp = replay_inputs(vec![], vec![own(1.0)]);
         let p = price_surface(&s, &State::default(), 0, &inp, &m, None).unwrap();
         let last = p.cells.last().unwrap();
-        assert_eq!(last[1].kind, CellKind::Over);
-        assert_eq!(last[1].sats_per_pih, None);
+        let half = SURFACE_HOURS.iter().position(|h| *h == 0.5).unwrap();
+        assert_eq!(last[half].kind, CellKind::Over);
+        assert_eq!(last[half].sats_per_pih, None);
         // An open order already late calls for no rentals here: the cells
         // price only the new order, so a small order the own rigs finish
         // in time stays free even with it waiting.
