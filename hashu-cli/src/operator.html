@@ -653,12 +653,12 @@ td.num, th.num { text-align: right; }
 
     <section class="card" aria-labelledby="h-surf" id="surf-card">
       <div class="card-head">
-        <h2 id="h-surf">Rental cost by finish time</h2>
+        <h2 id="h-surf">Cost by finish time</h2>
         <span class="seg" id="surf-mode"><button type="button" data-v="gross" class="on">Full</button><button type="button" data-v="net">Less hashprice</button></span>
       </div>
       <p class="note" id="surf-cap"></p>
       <div class="scroll"><table class="surface-grid" id="surf-grid"></table></div>
-      <p class="note" id="surf-note">Sats per PiH ordered, before markup, to finish one more order in time. Outlined = cheapest for that size. <span style="color:var(--good)">Green</span> = your rigs, at hashprice · – = over your limits · × = rentals need <span id="surf-connect">15 min</span> to connect.</p>
+      <p class="note" id="surf-note">Sats per PiH ordered, before markup, to finish one more order in time: rent plus your rigs' hashes at hashprice. Outlined = cheapest for that size. <span style="color:var(--good)">Green</span> = your rigs, at hashprice · – = over your limits · × = rentals need <span id="surf-connect">15 min</span> to connect.</p>
     </section>
 
   </div>
@@ -2815,7 +2815,8 @@ function renderSurface () {
     const k = v > 0 && hi > lo ? (Math.log(v) - lo) / (hi - lo) : 0
     const pct = Math.round(12 + k * 78)
     const tip = `${at}: ${c.rigs} rig${c.rigs === 1 ? '' : 's'}, ${fmtThs(c.ths)} TH/s, ${c.cost_sats.toLocaleString()} sats` +
-      (c.net_sats_per_pih != null ? ` · ${Math.round(c.leftover_pih).toLocaleString()} PiH left over` : '') + when(c.finish_s)
+      (c.own_pih > 0 ? ` + ${Math.round(c.own_pih).toLocaleString()} PiH from your rigs at hashprice` : '') +
+      (c.net_sats_per_pih != null && c.leftover_pih > 0 ? ` · ${Math.round(c.leftover_pih).toLocaleString()} PiH left over` : '') + when(c.finish_s)
     return `<td class="${pct > 55 ? 'dark' : ''}${isBest ? ' best' : ''}" style="background:color-mix(in srgb, var(--brand) ${pct}%, var(--surface))" title="${esc(tip + (isBest ? ' · cheapest for this size' : ''))}">${num(v)}</td>`
   }
   $('surf-grid').innerHTML = `<thead><tr><th scope="col">PiH</th>${p.hours.map((h) => `<th scope="col">${hrs(h)}</th>`).join('')}</tr></thead><tbody>` +

@@ -1274,13 +1274,25 @@ pub struct SurfaceCell {
     /// pool. Counts the whole order as mined by rentals, so never more
     /// than there will be.
     pub leftover_pih: f64,
-    /// `cost_sats` per PiH ordered (`Rent` only).
+    /// The order's PiH left for the mine's own rigs (rentals mine first),
+    /// valued at the hashprice in `sats_per_pih`.
+    #[serde(default)]
+    pub own_pih: f64,
+    /// Per PiH ordered: `cost_sats` plus `own_pih` at the hashprice
+    /// (`Own`: the hashprice). `None` for `Own` with no hashprice.
     pub sats_per_pih: Option<f64>,
     /// The same less the leftover at the hashprice, when there is one.
     pub net_sats_per_pih: Option<f64>,
     /// Seconds from now until the order is filled (`None`: not within the
     /// replay's horizon, or not planned).
     pub finish_s: Option<f64>,
+}
+
+/// An order the own rigs fill: all of it at the hashprice, if known.
+fn own_cell(cell: &mut SurfaceCell, pih: f64, hashprice: Option<f64>) {
+    cell.own_pih = pih;
+    cell.sats_per_pih = hashprice.map(|m| m / 1_000.0);
+    cell.net_sats_per_pih = cell.sats_per_pih;
 }
 
 /// Rental cost by order size (rows, [`SURFACE_SIZES_PIH`]) and finish
@@ -1335,6 +1347,7 @@ pub fn price_surface(
                         ths: 0.0,
                         cost_sats: 0,
                         leftover_pih: 0.0,
+                        own_pih: 0.0,
                         sats_per_pih: None,
                         net_sats_per_pih: None,
                         finish_s: None,
@@ -1347,6 +1360,7 @@ pub fn price_surface(
                         if f.is_some_and(|f| f <= h * 3_600.0) {
                             cell.kind = CellKind::Own;
                             cell.finish_s = f;
+                            own_cell(&mut cell, *pih, hashprice);
                         }
                         return cell;
                     }
@@ -1383,11 +1397,16 @@ pub fn price_surface(
                         (true, true) => CellKind::Own,
                         (true, false) => CellKind::Rent,
                     };
+                    if cell.kind == CellKind::Own {
+                        own_cell(&mut cell, *pih, hashprice);
+                    }
                     if cell.kind == CellKind::Rent {
-                        let gross = cell.cost_sats as f64 / pih;
+                        cell.own_pih = (pih - delivered).max(0.0);
+                        let hp = hashprice.map(|m| m / 1_000.0);
+                        let gross =
+                            (cell.cost_sats as f64 + cell.own_pih * hp.unwrap_or(0.0)) / pih;
                         cell.sats_per_pih = Some(gross);
-                        cell.net_sats_per_pih =
-                            hashprice.map(|m| gross - cell.leftover_pih * m / 1_000.0 / pih);
+                        cell.net_sats_per_pih = hp.map(|hp| gross - cell.leftover_pih * hp / pih);
                     }
                     cell
                 })
@@ -2857,6 +2876,19 @@ mod tests {
         // 16 PiH in 24 h: the own 7 TH/s (~22 PiH an hour) are enough.
         assert_eq!(at(16.0, 24.0).kind, CellKind::Own);
         assert_eq!(at(16.0, 24.0).cost_sats, 0);
+        // Priced at the hashprice, the net view too.
+        assert_eq!(at(16.0, 24.0).sats_per_pih, Some(0.65));
+        assert_eq!(at(16.0, 24.0).net_sats_per_pih, Some(0.65));
+        assert_eq!(at(16.0, 24.0).own_pih, 16.0);
+        // Rented cells: rent plus what's left for the own rigs at the
+        // hashprice; rentals mine first, so only one of the two is > 0.
+        for (row, pih) in p.cells.iter().zip(SURFACE_SIZES_PIH) {
+            for c in row.iter().filter(|c| c.kind == CellKind::Rent) {
+                let want = (c.cost_sats as f64 + c.own_pih * 0.65) / pih;
+                assert!((c.sats_per_pih.unwrap() - want).abs() < 1e-9);
+                assert!(c.own_pih == 0.0 || c.leftover_pih == 0.0);
+            }
+        }
         // 256 PiH in 1 h needs rentals, done in time; priced per PiH
         // ordered, and less once leftover time mines at the hashprice.
         let c = at(256.0, 1.0);
@@ -2864,6 +2896,7 @@ mod tests {
         assert!(c.rigs > 0 && c.cost_sats > 0);
         assert!(c.finish_s.unwrap() <= 3_600.0);
         let gross = c.sats_per_pih.unwrap();
+        assert_eq!(c.own_pih, 0.0);
         assert!((gross - c.cost_sats as f64 / 256.0).abs() < 1e-9);
         assert!(c.leftover_pih > 0.0);
         let net = c.net_sats_per_pih.unwrap();
