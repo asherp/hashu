@@ -1236,7 +1236,8 @@ pub const SURFACE_SIZES_PIH: [f64; 9] = [
 #[serde(rename_all = "snake_case")]
 pub enum CellKind {
     /// Shorter than a rental needs to connect and mine
-    /// ([`min_finish_within_hours`]): not planned.
+    /// ([`min_finish_within_hours`]), and the rigs there can't finish it:
+    /// not planned.
     TooSoon,
     /// The rigs there finish it in time; nothing to rent.
     Own,
@@ -1324,6 +1325,14 @@ pub fn price_surface(
                         finish_s: None,
                     };
                     if *h < min - 1e-9 {
+                        // Too soon for a rental, but the rigs there may
+                        // finish it.
+                        let rigs = plan_base(st, now, &with);
+                        let f = replay(&with.orders, &rigs).last().copied().flatten();
+                        if f.is_some_and(|f| f <= h * 3_600.0) {
+                            cell.kind = CellKind::Own;
+                            cell.finish_s = f;
+                        }
                         return cell;
                     }
                     let s = Settings {
@@ -2808,11 +2817,21 @@ mod tests {
             let j = SURFACE_HOURS.iter().position(|x| *x == h).unwrap();
             &p.cells[i][j]
         };
-        // 15 min is shorter than a rental takes to connect: not planned.
+        // 15 min is shorter than a rental takes to connect: not planned,
+        // unless the own 7 TH/s (~5.6 PiH in 15 min) finish it.
         for row in &p.cells {
             assert_eq!(row[0].kind, CellKind::TooSoon);
             assert_eq!(row[0].sats_per_pih, None);
         }
+        let mut small = inp.clone();
+        small.rigs = vec![own(100.0)];
+        let p3 = price_surface(&s, &st, 0, &small, &m, None).unwrap();
+        // 100 TH/s: ~80 PiH in 15 min, so 16..64 PiH are its own.
+        assert_eq!(p3.cells[0][0].kind, CellKind::Own);
+        assert!(p3.cells[0][0].finish_s.unwrap() <= 900.0);
+        assert_eq!(p3.cells[2][0].kind, CellKind::Own);
+        assert_eq!(p3.cells[3][0].kind, CellKind::TooSoon);
+        assert_eq!(p3.cells[3][0].cost_sats, 0);
         // 16 PiH in 24 h: the own 7 TH/s (~22 PiH an hour) are enough.
         assert_eq!(at(16.0, 24.0).kind, CellKind::Own);
         assert_eq!(at(16.0, 24.0).cost_sats, 0);
