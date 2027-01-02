@@ -2784,7 +2784,7 @@ function renderSurface () {
     (net ? '<br>Less what leftover rental time mines at that hashprice.' : '')
   const val = (c) => c.kind === 'rent' ? (net ? c.net_sats_per_pih : c.sats_per_pih) : null
   const vals = p.cells.flat().map(val).filter((v) => v != null && v > 0)
-  const lo = Math.log(Math.min(...vals, 1)), hi = Math.log(Math.max(...vals, 1))
+  const lo = vals.length ? Math.log(Math.min(...vals)) : 0, hi = vals.length ? Math.log(Math.max(...vals)) : 0
   const num = (v) => Math.abs(v) < 10 ? v.toFixed(1) : Math.round(v).toLocaleString()
   const hrs = (h) => h < 1 ? `${Math.round(h * 60)}m` : `${h}h`
   const when = (s) => s == null ? '' : s < 3600 ? ` · done in ${Math.round(s / 60)} min` : ` · done in ${(s / 3600).toFixed(1)} h`
