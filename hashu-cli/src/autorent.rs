@@ -115,6 +115,8 @@ pub type CountsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// The mine's connected rigs: authorize user, and whether it counts as
 /// the mine's own.
 pub type RigsFn = Arc<dyn Fn() -> Vec<(String, bool)> + Send + Sync>;
+/// Bitcoin's hashprice now, msat per PiH, if the mine has a live one.
+pub type HashpriceFn = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
 
 /// Where rentals send their hashrate. An empty field follows the mine's
 /// own value ([`AutoRent::pool`]).
@@ -220,6 +222,8 @@ struct Inner {
     last: Option<(autorent::Inputs, Vec<ListedRig>)>,
     /// The planned price by purchase size, from the last pass.
     curve: Option<autorent::PriceCurve>,
+    /// Rental cost by size and finish target, from the last pass.
+    surface: Option<autorent::PriceSurface>,
 }
 
 pub struct AutoRent {
@@ -231,6 +235,7 @@ pub struct AutoRent {
     default_prefix: PrefixFn,
     counts: CountsFn,
     rigs: RigsFn,
+    hashprice: HashpriceFn,
     inner: Mutex<Inner>,
 }
 
@@ -293,6 +298,7 @@ impl AutoRent {
             default_prefix: Arc::new(|| None),
             counts: Arc::new(|_| true),
             rigs: Arc::new(Vec::new),
+            hashprice: Arc::new(|| None),
             inner: Mutex::new(Inner {
                 saved,
                 ..Inner::default()
@@ -317,6 +323,38 @@ impl AutoRent {
         self.counts = counts;
         self.rigs = rigs;
         self
+    }
+
+    /// Where the hashprice that values leftover rented time comes from.
+    pub fn with_hashprice(mut self, f: HashpriceFn) -> Self {
+        self.hashprice = f;
+        self
+    }
+
+    /// Work out the price surface for the last pass's inputs and listing,
+    /// off the async threads (it plans once per cell).
+    /// Timed from when that listing was read.
+    pub async fn plan_surface(&self) {
+        let (s, st, last, at) = {
+            let g = self.inner.lock().unwrap();
+            (
+                g.saved.settings.clone(),
+                g.saved.state.clone(),
+                g.last.clone(),
+                g.listing.map(|(at, _)| at),
+            )
+        };
+        let (Some((inp, listing)), Some(now)) = (last, at) else {
+            return;
+        };
+        let hp = (self.hashprice)();
+        let surface = tokio::task::spawn_blocking(move || {
+            autorent::price_surface(&s, &st, now, &inp, &listing, hp)
+        })
+        .await
+        .ok()
+        .flatten();
+        self.inner.lock().unwrap().surface = surface;
     }
 
     /// A typed password on the mine's own pool must be one the mine
@@ -475,12 +513,19 @@ impl AutoRent {
     }
 
     fn fresh_curve<'a>(&self, g: &'a Inner, now: u64) -> Option<&'a autorent::PriceCurve> {
-        if (self.account)().is_none() || g.error.is_some() {
-            return None;
-        }
-        g.curve
-            .as_ref()
-            .filter(|c| now.saturating_sub(c.at_ms) <= 2 * EVERY.as_millis() as u64)
+        self.fresh(g, now)?;
+        g.curve.as_ref().filter(|c| fresh_at(c.at_ms, now))
+    }
+
+    /// The price surface, unless the key is gone, the last pass failed or
+    /// it is two passes old.
+    fn fresh_surface<'a>(&self, g: &'a Inner, now: u64) -> Option<&'a autorent::PriceSurface> {
+        self.fresh(g, now)?;
+        g.surface.as_ref().filter(|c| fresh_at(c.at_ms, now))
+    }
+
+    fn fresh(&self, g: &Inner, _now: u64) -> Option<()> {
+        ((self.account)().is_some() && g.error.is_none()).then_some(())
     }
 
     /// Whether a redemption opened since the last backlog check
@@ -671,6 +716,8 @@ impl AutoRent {
             "for_sale_tih": self.for_sale_in(&g, now),
             // Planned price by purchase size (null when stale).
             "price_curve": self.fresh_curve(&g, now),
+            // Rental cost by size and finish target (null when stale).
+            "price_surface": self.fresh_surface(&g, now),
             "base_ths": st.base_ths,
             "lane_ths": st.lane_ths,
             "last_check": st.last_check,
@@ -846,6 +893,11 @@ fn placed(g: &Inner, r: &RentalRecord, ours: bool) -> Option<Placed> {
     (!ours && r.start_ms.is_some_and(|s| s >= since)).then_some(Placed::Manual)
 }
 
+/// Made at most two passes ago.
+fn fresh_at(at_ms: u64, now: u64) -> bool {
+    now.saturating_sub(at_ms) <= 2 * EVERY.as_millis() as u64
+}
+
 /// Plan every [`EVERY`], and within [`POLL`] of a redemption opening (a
 /// fresh listing and backlog check then, not hours later). `inputs` reads
 /// backlog, hashrate and price.
@@ -867,6 +919,7 @@ where
                 if scheduled || a.new_order(&inp) {
                     last = Some(tokio::time::Instant::now());
                     a.pass(inp).await;
+                    a.plan_surface().await;
                 }
             }
             Err(e) if scheduled => {
@@ -1065,6 +1118,44 @@ mod tests {
         assert_eq!(a.planned_msat_per_pih(tih, now), None);
     }
 
+    #[tokio::test]
+    async fn price_surface_is_timed_from_the_listing_and_dropped_when_stale() {
+        let inp = Inputs {
+            replay: Some(replay),
+            ..Inputs::default()
+        };
+        let m = [rig(1, 100.0, 50.0)];
+        let now = 1_000 * 3_600_000;
+        // No pass yet: nothing to plan from.
+        let a = AutoRent::load(
+            None,
+            MrrClient::new(),
+            at("http://127.0.0.1:9".into()),
+            Some("stratum+tcp://m:1".into()),
+        )
+        .unwrap()
+        .with_hashprice(Arc::new(|| Some(650.0)));
+        a.plan_surface().await;
+        assert!(a.status(now)["price_surface"].is_null());
+        a.tick(now, &inp, &m);
+        a.plan_surface().await;
+        let p = &a.status(now + 1_000)["price_surface"];
+        assert_eq!(p["at_ms"], json!(now));
+        assert_eq!(p["hashprice_msat_per_pih"], json!(650.0));
+        assert_eq!(p["cells"].as_array().unwrap().len(), 9);
+        assert_eq!(p["cells"][0][0]["kind"], json!("too_soon"));
+        assert_eq!(p["cells"][4][5]["kind"], json!("rent"));
+        // Two passes old, or the last pass failed: none.
+        assert!(a.status(now + 3 * EVERY.as_millis() as u64)["price_surface"].is_null());
+        a.failed("MRR listing: down".into());
+        assert!(a.status(now)["price_surface"].is_null());
+        // No key: none.
+        let b = AutoRent::load(None, MrrClient::new(), none(), None).unwrap();
+        b.tick(now, &inp, &m);
+        b.plan_surface().await;
+        assert!(b.status(now)["price_surface"].is_null());
+    }
+
     /// The planned price on MRR's 2026-12-31 listing, with the own 7 TH/s
     /// and an empty queue, then a 2,000 PiH order waiting: prints the
     /// curve and how long it takes. `cargo test -p hashu --lib
@@ -1114,6 +1205,52 @@ mod tests {
                         .map_or("-".into(), |s| format!("{:.0} min", s / 60.0))
                 );
             }
+        }
+    }
+
+    /// The price surface on MRR's 2026-12-31 listing, own 7 TH/s, empty
+    /// queue, hashprice 650 msat/PiH: prints it and how long it takes.
+    /// `cargo test -p hashu --lib price_surface_on_a_real_listing --
+    /// --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn price_surface_on_a_real_listing() {
+        let raw = include_str!("../../hashu-proxy/tests/fixtures/mrr-sha256ab-2026-12-31.json");
+        let m: Vec<ListedRig> = serde_json::from_str(raw).unwrap();
+        let own = |ths: f64| autorent::LiveRig {
+            rate: ths * 1e12,
+            on: None,
+            user: Some("asherp.bitaxe".into()),
+        };
+        let inp = Inputs {
+            rigs: vec![own(5.5), own(1.5)],
+            replay: Some(replay),
+            ..Inputs::default()
+        };
+        let t = std::time::Instant::now();
+        let p = autorent::price_surface(
+            &Settings::default(),
+            &State::default(),
+            0,
+            &inp,
+            &m,
+            Some(650.0),
+        )
+        .unwrap();
+        println!("{:?}", t.elapsed());
+        for (pih, row) in p.sizes_pih.iter().zip(&p.cells) {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|c| match c.kind {
+                    autorent::CellKind::Rent => format!(
+                        "{:.0}/{:.0}",
+                        c.sats_per_pih.unwrap(),
+                        c.net_sats_per_pih.unwrap()
+                    ),
+                    k => format!("{k:?}"),
+                })
+                .collect();
+            println!("{pih:>6} {}", cells.join("  "));
         }
     }
 
