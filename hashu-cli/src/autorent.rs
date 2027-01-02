@@ -1053,7 +1053,7 @@ mod tests {
         let s = a.status(1);
         assert_eq!(s["settings"]["auto"], false);
         assert_eq!(s["settings"]["max_sats_per_day"], 15_000);
-        assert_eq!(s["min_finish_within_hours"], 0.3);
+        assert_eq!(s["min_finish_within_hours"], json!(1.0 / 60.0));
         assert_eq!(s["pool"]["url"], "stratum+tcp://m:1");
         assert_eq!(s["pool"]["saved"], false);
         assert_eq!(s["has_key"], false);
@@ -1148,7 +1148,9 @@ mod tests {
         assert_eq!(p["at_ms"], json!(now));
         assert_eq!(p["hashprice_msat_per_pih"], json!(650.0));
         assert_eq!(p["cells"].as_array().unwrap().len(), 13);
-        assert_eq!(p["cells"][0][0]["kind"], json!("too_soon"));
+        // Rentals count as mining at once: even 1 min rents.
+        assert_eq!(p["cells"][0][0]["kind"], json!("rent"));
+        assert_eq!(p["connect_s"], json!(0.0));
         // 256 PiH in 6 h: the 100 TH/s rig.
         let six = autorent::SURFACE_HOURS.iter().position(|h| *h == 6.0);
         assert_eq!(six, None);
@@ -1372,9 +1374,9 @@ mod tests {
         // No pass keeps the saved one.
         a.set(&json!({ "pool": { "user": "op" } })).unwrap();
         assert!(a
-            .set(&json!({ "finish_within_hours": 0.1 }))
+            .set(&json!({ "finish_within_hours": 0.01 }))
             .unwrap_err()
-            .contains("at least 18 minutes"));
+            .contains("at least 1 minute"));
         a.set(&json!({ "auto": true, "lanes": 2, "finish_within_hours": 3 }))
             .unwrap();
         let b = AutoRent::load(Some(p.clone()), MrrClient::new(), none(), None).unwrap();

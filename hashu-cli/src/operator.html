@@ -611,10 +611,13 @@ td.num, th.num { text-align: right; }
         <label>Budget <input type="number" id="ar-day" step="1000" min="0"> sats a day</label>
         <label>Base rigs <input type="number" id="ar-lanes" step="1" min="0" max="10"></label>
         <label>At most <input type="number" id="ar-rental" step="100" min="0"> sats a rental</label>
-        <label>Finish within <input type="number" id="ar-finish" step="any" min="0.3" max="24"> h</label>
         <button class="act" id="btn-ar-save" type="button">Save</button>
       </div>
-      <p class="note">Base rigs (if any) take half the budget, each twice the size of the one before. The rest rents the cheapest rigs that finish each redemption within that time (<span id="ar-finish-min">18 min</span> at least: rentals get 15 min to connect).</p>
+      <div class="slider"><label for="ar-finish-r">Finish within <b id="ar-finish-v"></b></label>
+        <input type="range" id="ar-finish-r" min="0" max="60" step="1" aria-describedby="ar-finish-ends">
+        <div class="ends" id="ar-finish-ends"><span>1 min</span><span>24 h</span></div>
+        <input type="hidden" id="ar-finish"></div>
+      <p class="note">Base rigs (if any) take half the budget, each twice the size of the one before. The rest rents the cheapest rigs that finish each redemption within that time. Plans count a rental as mining once rented.</p>
       <div class="row">
         <label>Pool <input type="text" id="ar-url" placeholder="stratum+tcp://host:port" spellcheck="false"></label>
         <label>Worker <input type="text" id="ar-user" placeholder="prefix" spellcheck="false" size="8"></label>
@@ -660,7 +663,7 @@ td.num, th.num { text-align: right; }
       </div>
       <p class="note" id="surf-cap"></p>
       <div class="scroll"><table class="surface-grid" id="surf-grid"></table></div>
-      <p class="note" id="surf-note">Sats per PiH ordered, before markup: rent plus your rigs' hashes at hashprice. Outlined = cheapest for that size. Sells = what that size sells for: its cheapest rental, else hashprice. Faded = past Finish within<span id="surf-cap-h"></span>. <span style="color:var(--good)">Green</span> = your rigs, at that price · – = over your limits · × = rentals need <span id="surf-connect">15 min</span> to connect.</p>
+      <p class="note" id="surf-note">Sats per PiH ordered, before markup: rent plus your rigs' hashes at hashprice. Outlined = cheapest for that size. Sells = what that size sells for: hashprice if your rigs finish it in time, else its cheapest rental. Faded = past Finish within<span id="surf-cap-h"></span>. <span style="color:var(--good)">Green</span> = your rigs, at that price · – = over your limits<span id="surf-x"> · × = rentals need <span id="surf-connect">15 min</span> to connect</span>.</p>
     </section>
 
   </div>
@@ -2711,11 +2714,7 @@ function renderAutorent () {
   if (!arState.dirty) {
     $('ar-lanes').value = s.lanes
     $('ar-rental').value = s.max_sats_per_rental; $('ar-day').value = s.max_sats_per_day
-    $('ar-finish').value = s.finish_within_hours
-    if (d.min_finish_within_hours) {
-      $('ar-finish').min = d.min_finish_within_hours
-      $('ar-finish-min').textContent = `${Math.round(d.min_finish_within_hours * 60)} min`
-    }
+    setFinish(s.finish_within_hours)
     $('ar-url').value = d.pool.url || ''; $('ar-user').value = d.pool.user || ''
     $('ar-pass').placeholder = d.pool.pass_auto ? 'set by the mine' : d.pool.pass_set ? 'saved' : ''
   }
@@ -2787,6 +2786,7 @@ function renderSurface () {
   }
   const net = surfState.mode === 'net'
   $('surf-connect').textContent = `${Math.round(p.connect_s / 60)} min`
+  $('surf-x').hidden = !(p.connect_s > 0)
   $('surf-cap').innerHTML = `From the listing at ${fmtHM(p.at_ms)}` +
     (canNet ? ` · hashprice ${Math.round(p.hashprice_msat_per_pih).toLocaleString()} msat/PiH` : ' · no live hashprice') +
     (net ? '<br>Less what leftover rental time mines at that hashprice.' : '')
@@ -2796,7 +2796,7 @@ function renderSurface () {
   const num = (v) => Math.abs(v) < 10 ? v.toFixed(1) : Math.round(v).toLocaleString()
   const hrs = (h) => h < 1 ? `${Math.round(h * 60)}m` : `${h}h`
   const when = (s) => s == null ? '' : s < 3600 ? ` · done in ${Math.round(s / 60)} min` : ` · done in ${(s / 3600).toFixed(1)} h`
-  // Own rigs are priced as the mine sells that size (its cheapest rental);
+  // Own rigs are priced as the mine sells that size;
   // the live hashprice if the mine sent none.
   const hp = canNet ? p.hashprice_msat_per_pih / 1000 : null
   const rowP = (i) => (p.row_sats_per_pih || [])[i] ?? hp
@@ -2844,7 +2844,25 @@ async function setAutorent (body, btn) {
   if (btn) btn.disabled = true
   try { arState.data = await postJson('api/autorent', body); arState.dirty = false; renderAutorent(); alertMsg('') } catch (e) { alertMsg(e.message); renderAutorent() } finally { if (btn) btn.disabled = false }
 }
-for (const id of ['ar-lanes', 'ar-rental', 'ar-day', 'ar-finish', 'ar-url', 'ar-user', 'ar-pass']) $(id).addEventListener('input', () => { arState.dirty = true })
+for (const id of ['ar-lanes', 'ar-rental', 'ar-day', 'ar-finish-r', 'ar-url', 'ar-user', 'ar-pass']) $(id).addEventListener('input', () => { arState.dirty = true })
+// Finish within: a log slider from 1 min to 24 h, whole minutes under an
+// hour, quarter hours above.
+const FIN_MIN = 1 / 60, FIN_MAX = 24
+function finishAt (x) {
+  const h = FIN_MIN * (FIN_MAX / FIN_MIN) ** (x / 60)
+  return h < 1 ? Math.max(1, Math.round(h * 60)) / 60 : Math.round(h * 4) / 4
+}
+function fmtFinish (h) { return h < 1 ? `${Math.round(h * 60)} min` : `${+h.toFixed(2)} h` }
+function showFinish (h) {
+  $('ar-finish').value = h
+  $('ar-finish-v').textContent = fmtFinish(h)
+  const r = $('ar-finish-r'); r.style.setProperty('--fill', `${(r.value / 60) * 100}%`)
+}
+function setFinish (h) {
+  $('ar-finish-r').value = Math.round(60 * Math.log(Math.min(FIN_MAX, Math.max(FIN_MIN, h)) / FIN_MIN) / Math.log(FIN_MAX / FIN_MIN))
+  showFinish(h)
+}
+$('ar-finish-r').addEventListener('input', (e) => showFinish(finishAt(+e.target.value)))
 $('btn-ar-save').addEventListener('click', () => setAutorent({
   lanes: Number($('ar-lanes').value),
   max_sats_per_rental: Number($('ar-rental').value), max_sats_per_day: Number($('ar-day').value),
