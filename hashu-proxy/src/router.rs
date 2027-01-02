@@ -1084,6 +1084,9 @@ impl Router {
         }
         let idle = self.idle_route(identity.as_ref());
         let serves = self.serves(identity.as_ref());
+        if let Some(a) = authorize {
+            self.note_efficiency(a, identity.as_ref(), serves != Serves::Nobody);
+        }
         let all = self.routable_active();
         let active = serves.filter(&all);
         let now = Instant::now();
@@ -1324,6 +1327,7 @@ impl Router {
         };
         let idle = self.idle_route(Some(&id));
         let serves = self.serves(Some(&id));
+        self.note_efficiency(authorize, Some(&id), serves != Serves::Nobody);
         let mut inner = self.lock();
         let slot = rig_label(authorize).map_or(0, |r| free_slot(&inner.conns, &r, conn));
         if let Some(b) = inner.conns.get_mut(&conn) {
@@ -1357,6 +1361,17 @@ impl Router {
             }
             if let Some(mint) = left {
                 inner.served_until.insert(mint, unix_ms());
+            }
+        }
+    }
+
+    /// Record the efficiency a rig states for itself (`jth=` / `w=`), taken only from
+    /// a rig that fills orders, so a stranger can't state one for a
+    /// worker name it borrows.
+    fn note_efficiency(&self, authorize: &Value, id: Option<&MinerIdentity>, fills_orders: bool) {
+        if let (Some(e), Some(rig), Some(id)) = (&self.efficiency, rig_label(authorize), id) {
+            if fills_orders {
+                e.report(&rig, id.efficiency);
             }
         }
     }
@@ -1650,6 +1665,7 @@ impl Router {
             return;
         };
         b.rate.observe(hashes, at);
+        let rate = b.rate.rate(at);
         let rig = b.rig.clone().unwrap_or_else(|| conn.to_string());
         let label = b.chart_label(conn);
         let supplier = bound_to.and(b.supplier.clone());
@@ -1664,7 +1680,7 @@ impl Router {
         w.last = w.last.max(at);
         drop(inner);
         if let (Some(id), Some(e)) = (bound_to, &self.efficiency) {
-            e.record(id, &rig, hashes);
+            e.record(id, &rig, hashes, rate);
         }
     }
 
@@ -5189,6 +5205,27 @@ mod tests {
 
     fn rig(router: &Router, user: &str, pw: &str) -> Assignment {
         router.assign_with(ConnectionId::next(), Some(&serde_json::json!([user, pw])))
+    }
+
+    #[test]
+    fn rigs_state_their_efficiency_in_the_password() {
+        let eff = Arc::new(RigEfficiency::new());
+        let router = Router::new("default:3333", Arc::new(RedemptionLedger::new()))
+            .with_home_pools(HomeConfig {
+                operator_secret_sha256: Some(crate::suppliers::secret_hash("op")),
+                ..HomeConfig::default()
+            })
+            .with_efficiency(eff.clone());
+        let a = rig(&router, "hashu.bitaxe", "pw=op,jth=17.5");
+        assert_eq!(eff.get("hashu.bitaxe"), Some(17.5));
+        router.observe_share(a.conn, 1.0, Some(rid(1)));
+        assert_eq!(eff.delivered(&rid(1)).unwrap().j_per_th(), Some(17.5));
+        // A rig that fills no orders can't state one for that name.
+        rig(&router, "hashu.other", "jth=5");
+        assert_eq!(eff.get("hashu.other"), None);
+        // The next authorize without one takes it back.
+        rig(&router, "hashu.bitaxe", "pw=op");
+        assert_eq!(eff.get("hashu.bitaxe"), None);
     }
 
     #[test]
