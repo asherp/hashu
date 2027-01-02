@@ -5,9 +5,11 @@
 //!
 //! - **Base lanes.** `lanes` staggered rentals of `lane_hours` each. Half
 //!   the daily budget (`max_sats_per_day`) sets the base: the most TH/s
-//!   whose rigs, at today's listing, cost no more than that a day
-//!   ([`size_base`]); the other half is left for the backlog check. It is split over the lanes in doubling sizes
-//!   ([`lane_sizes`]: 96 TH/s on 3 rigs is about 14 + 27 + 55). When a
+//!   whose rigs, at today's listing, cost no more than that a day; the
+//!   other half is left for the backlog check. Base rigs are the best
+//!   value on the listing, cheapest per delivered hash over the whole
+//!   rental, as the price grid's cheapest cell ([`base_lanes`]); with own
+//!   rigs or a base, small orders sell at hashprice. When a
 //!   lane's rental is about to end, its next one starts. With nothing to
 //!   redeem the base mines into the default pool.
 //! - **Backlog check.** Every `check_every_hours`, and as soon as a
@@ -774,6 +776,64 @@ pub fn size_base(s: &Settings, listing: &[ListedRig]) -> f64 {
     // Nothing fits: what the budget would buy at the cheapest price, so
     // the card says which size is missing or which limit stops it.
     (budget / (cheapest * per_day * s.lane_hours / 24.0)).floor()
+}
+
+/// Base rig sizes, TH/s, by best value: the same measure that picks the
+/// price grid's cheapest cell, sats per delivered hash over the whole
+/// rental. Listed rigs go cheapest first (trying each of the best 50 as
+/// the first, keeping the most delivered TH/s), each taken while the base's
+/// rentals still fit [`BASE_SHARE`] of `max_sats_per_day` a day, renewing
+/// every `lane_hours`, up to `lanes` rigs. Smallest first. When no rig
+/// fits, the doubling sizes of [`size_base`], so a lane says which limit
+/// stops it.
+pub fn base_lanes(s: &Settings, listing: &[ListedRig]) -> Vec<f64> {
+    let budget = s.max_sats_per_day as f64 * BASE_SHARE;
+    if s.lanes == 0 || budget <= 0.0 {
+        return Vec::new();
+    }
+    let per_day = 24.0 / s.lane_hours;
+    let mut fit: Vec<(f64, &ListedRig, u64)> = listing
+        .iter()
+        .filter(|r| r.ths > 0.0 && r.sats_per_th_day > 0.0)
+        .filter(|r| r.sats_per_th_day <= s.max_sats_per_th_day && r.fits(s.lane_hours))
+        .map(|r| (r, r.cost_sats(s.lane_hours, s)))
+        .filter(|(_, c)| *c <= s.max_sats_per_rental)
+        .map(|(r, c)| (c as f64 / (r.ths * r.delivery(s)), r, c))
+        .collect();
+    fit.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+    // Cheapest first, starting from each of the best few in turn: a
+    // slightly dearer big rig can buy more hashes for the budget than the
+    // cheapest one plus whatever still fits. Most delivered TH/s wins.
+    let fill = |first: usize| -> (f64, Vec<f64>) {
+        let mut spent = 0.0;
+        let mut got = 0.0;
+        let mut sizes = Vec::new();
+        let order = std::iter::once(first).chain((0..fit.len()).filter(|&i| i != first));
+        for i in order {
+            if sizes.len() == s.lanes as usize {
+                break;
+            }
+            let (_, r, c) = fit[i];
+            let day = c as f64 * per_day;
+            if spent + day <= budget {
+                spent += day;
+                got += r.ths * r.delivery(s);
+                sizes.push(r.ths);
+            }
+        }
+        (got, sizes)
+    };
+    let (_, mut sizes) = (0..fit.len().min(50))
+        .map(fill)
+        .fold(
+            (0.0, Vec::new()),
+            |best, x| if x.0 > best.0 { x } else { best },
+        );
+    if sizes.is_empty() {
+        return lane_sizes(size_base(s, listing), s.lanes);
+    }
+    sizes.sort_by(f64::total_cmp);
+    sizes
 }
 
 /// Rig sizes taken for a base rig of `ths`: `ths/√2 < size <= ths·√2`, so
@@ -1548,12 +1608,13 @@ pub fn step(
     };
 
     // Base lanes.
-    st.base_ths = size_base(s, listing);
-    let sizes = lane_sizes(st.base_ths, s.lanes);
+    let sizes = base_lanes(s, listing);
+    st.base_ths = sizes.iter().sum();
     st.lane_ths = sizes.clone();
     if !sizes.is_empty() {
-        let stagger = s.lane_hours * HOUR_MS as f64 / s.lanes as f64;
-        for lane in 0..s.lanes {
+        let n = sizes.len() as u32;
+        let stagger = s.lane_hours * HOUR_MS as f64 / n as f64;
+        for lane in 0..n {
             let lane_ths = sizes[lane as usize];
             if now < origin + (lane as f64 * stagger) as u64 {
                 continue;
@@ -2056,7 +2117,7 @@ mod tests {
             &mut n,
         );
         assert_eq!(rents(&e)[0].purpose, Purpose::Lane { lane: 1 });
-        assert_eq!(rents(&e)[0].ths, 32.0);
+        assert_eq!(rents(&e)[0].ths, st.lane_ths[1]);
         rent_all(&mut st, t0 + 2 * HOUR_MS, &e);
         let e = step(
             &s,
@@ -2483,6 +2544,61 @@ mod tests {
             assert!(stops(&e).is_empty(), "{k}: {e:?}");
             rent_all(&mut st, now, &e);
         }
+    }
+
+    #[test]
+    fn base_rigs_are_the_best_value_the_budget_buys() {
+        let s = Settings {
+            lanes: 3,
+            max_sats_per_day: 18_000,
+            ..on()
+        };
+        // Small rigs cost more per hash than a big one, as on MRR.
+        let m = vec![
+            rig(1, 16.0, 70.0),
+            rig(2, 32.0, 70.0),
+            rig(3, 64.0, 70.0),
+            rig(4, 150.0, 45.0),
+        ];
+        // 150 at 45 is 1,739 sats per 6 h, 6,956 a day; then 16 at 70,
+        // 1,156 a day; 32 or 64 would pass half the budget, 9,000.
+        assert_eq!(base_lanes(&s, &m), vec![16.0, 150.0]);
+        let mut st = State::default();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut namer());
+        assert_eq!(st.base_ths, 166.0);
+        assert_eq!(rents(&e)[0].ths, 16.0, "lane 0 is the smallest");
+        // A rig too dear for the budget: the doubling sizes, so the lane
+        // says which limit stops it.
+        let poor = Settings {
+            max_sats_per_day: 100,
+            ..s.clone()
+        };
+        assert_eq!(base_lanes(&poor, &m).len(), 3);
+        let e = step(
+            &poor,
+            &mut State::default(),
+            0,
+            &Inputs::default(),
+            &m,
+            &mut namer(),
+        );
+        assert!(!stops(&e).is_empty(), "{e:?}");
+        assert!(base_lanes(
+            &Settings {
+                lanes: 0,
+                ..s.clone()
+            },
+            &m
+        )
+        .is_empty());
+        assert!(base_lanes(
+            &Settings {
+                max_sats_per_day: 0,
+                ..s
+            },
+            &m
+        )
+        .is_empty());
     }
 
     #[test]
