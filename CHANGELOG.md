@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #374 Rentals tab: rental cost by order size and finish time
+  - From the live MRR listing, your rigs, limits and open redemptions
+  - Full, or less leftover time mined at mainnet hashprice
+
 ## 2027.101.8
 
 - #370 Operator sets the redemption finish target on the renting card
