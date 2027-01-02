@@ -5,9 +5,11 @@
 //!
 //! - **Base lanes.** `lanes` staggered rentals of `lane_hours` each. Half
 //!   the daily budget (`max_sats_per_day`) sets the base: the most TH/s
-//!   whose rigs, at today's listing, cost no more than that a day
-//!   ([`size_base`]); the other half is left for the backlog check. It is split over the lanes in doubling sizes
-//!   ([`lane_sizes`]: 96 TH/s on 3 rigs is about 14 + 27 + 55). When a
+//!   whose rigs, at today's listing, cost no more than that a day; the
+//!   other half is left for the backlog check. Base rigs are the best
+//!   value on the listing, cheapest per delivered hash over the whole
+//!   rental, as the price grid's cheapest cell ([`base_lanes`]); with own
+//!   rigs or a base, small orders sell at hashprice. When a
 //!   lane's rental is about to end, its next one starts. With nothing to
 //!   redeem the base mines into the default pool.
 //! - **Backlog check.** Every `check_every_hours`, and as soon as a
@@ -108,13 +110,8 @@ impl Settings {
         hours("lane_hours", self.lane_hours)?;
         hours("check_every_hours", self.check_every_hours)?;
         hours("finish_within_hours", self.finish_within_hours)?;
-        let min = min_finish_within_hours();
-        if self.finish_within_hours < min - 1e-9 {
-            return Err(format!(
-                "finish_within_hours must be at least {} minutes: rentals get {} to connect",
-                (min * 60.0).round(),
-                CONNECT_MS / 60_000
-            ));
+        if self.finish_within_hours < min_finish_within_hours() - 1e-9 {
+            return Err("finish_within_hours must be at least 1 minute".into());
         }
         if self.max_extra_rigs > 50 {
             return Err("max_extra_rigs must be at most 50".into());
@@ -569,12 +566,10 @@ pub type Replayer = fn(&[OpenOrder], &[PlanRig]) -> Vec<Option<f64>>;
 /// rentals that start late, deliver less or never show.
 pub const PLAN_MARGIN: f64 = 0.15;
 
-/// The shortest `finish_within_hours` a plan can meet: a new rental's
-/// [`CONNECT_MS`] inside the window less [`PLAN_MARGIN`], rounded up to
-/// a whole minute.
+/// The shortest `finish_within_hours`: 1 minute. Plans take a new
+/// rental as mining at once (no connect time), as the operator asked.
 pub fn min_finish_within_hours() -> f64 {
-    let min = CONNECT_MS as f64 / 60_000.0 / (1.0 - PLAN_MARGIN);
-    min.ceil() / 60.0
+    1.0 / 60.0
 }
 
 /// Picks a worker name not in the set it is given.
@@ -783,6 +778,64 @@ pub fn size_base(s: &Settings, listing: &[ListedRig]) -> f64 {
     (budget / (cheapest * per_day * s.lane_hours / 24.0)).floor()
 }
 
+/// Base rig sizes, TH/s, by best value: the same measure that picks the
+/// price grid's cheapest cell, sats per delivered hash over the whole
+/// rental. Listed rigs go cheapest first (trying each of the best 50 as
+/// the first, keeping the most delivered TH/s), each taken while the base's
+/// rentals still fit [`BASE_SHARE`] of `max_sats_per_day` a day, renewing
+/// every `lane_hours`, up to `lanes` rigs. Smallest first. When no rig
+/// fits, the doubling sizes of [`size_base`], so a lane says which limit
+/// stops it.
+pub fn base_lanes(s: &Settings, listing: &[ListedRig]) -> Vec<f64> {
+    let budget = s.max_sats_per_day as f64 * BASE_SHARE;
+    if s.lanes == 0 || budget <= 0.0 {
+        return Vec::new();
+    }
+    let per_day = 24.0 / s.lane_hours;
+    let mut fit: Vec<(f64, &ListedRig, u64)> = listing
+        .iter()
+        .filter(|r| r.ths > 0.0 && r.sats_per_th_day > 0.0)
+        .filter(|r| r.sats_per_th_day <= s.max_sats_per_th_day && r.fits(s.lane_hours))
+        .map(|r| (r, r.cost_sats(s.lane_hours, s)))
+        .filter(|(_, c)| *c <= s.max_sats_per_rental)
+        .map(|(r, c)| (c as f64 / (r.ths * r.delivery(s)), r, c))
+        .collect();
+    fit.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+    // Cheapest first, starting from each of the best few in turn: a
+    // slightly dearer big rig can buy more hashes for the budget than the
+    // cheapest one plus whatever still fits. Most delivered TH/s wins.
+    let fill = |first: usize| -> (f64, Vec<f64>) {
+        let mut spent = 0.0;
+        let mut got = 0.0;
+        let mut sizes = Vec::new();
+        let order = std::iter::once(first).chain((0..fit.len()).filter(|&i| i != first));
+        for i in order {
+            if sizes.len() == s.lanes as usize {
+                break;
+            }
+            let (_, r, c) = fit[i];
+            let day = c as f64 * per_day;
+            if spent + day <= budget {
+                spent += day;
+                got += r.ths * r.delivery(s);
+                sizes.push(r.ths);
+            }
+        }
+        (got, sizes)
+    };
+    let (_, mut sizes) = (0..fit.len().min(50))
+        .map(fill)
+        .fold(
+            (0.0, Vec::new()),
+            |best, x| if x.0 > best.0 { x } else { best },
+        );
+    if sizes.is_empty() {
+        return lane_sizes(size_base(s, listing), s.lanes);
+    }
+    sizes.sort_by(f64::total_cmp);
+    sizes
+}
+
 /// Rig sizes taken for a base rig of `ths`: `ths/√2 < size <= ths·√2`, so
 /// the ranges of doubling neighbours meet without overlapping.
 pub fn lane_range(ths: f64) -> (f64, f64) {
@@ -931,12 +984,13 @@ fn plan_base(st: &State, now: u64, inp: &Inputs) -> Vec<PlanRig> {
     base
 }
 
-/// A rig rented now for `hours`: joins after [`CONNECT_MS`].
+/// A rig rented now for `hours`, taken as mining at once: plans ignore
+/// the time a rental takes to connect.
 fn rented_rig(s: &Settings, r: &ListedRig, hours: f64) -> PlanRig {
     PlanRig {
         rate: r.ths * r.delivery(s) * 1e12,
         on: None,
-        from_s: CONNECT_MS as f64 / 1_000.0,
+        from_s: 0.0,
         until_s: hours * 3_600.0,
     }
 }
@@ -1223,12 +1277,28 @@ pub fn price_curve(
     Some(PriceCurve { at_ms: now, points })
 }
 
-/// Finish targets the price surface is worked out for, hours.
-pub const SURFACE_HOURS: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 3.0, 6.0, 12.0, 24.0];
+/// Finish targets the price surface is worked out for, hours: 1 min to
+/// 24 h, each about twice the last, plus 3 h (MRR's shortest rental).
+pub const SURFACE_HOURS: [f64; 13] = [
+    1.0 / 60.0,
+    2.0 / 60.0,
+    4.0 / 60.0,
+    8.0 / 60.0,
+    0.25,
+    0.5,
+    1.0,
+    2.0,
+    3.0,
+    4.0,
+    8.0,
+    16.0,
+    24.0,
+];
 
-/// Order sizes the price surface is worked out for, PiH.
-pub const SURFACE_SIZES_PIH: [f64; 9] = [
-    16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0, 2_048.0, 4_096.0,
+/// Order sizes the price surface is worked out for, PiH: the 1 PiH
+/// redemption floor, doubling to 4,096.
+pub const SURFACE_SIZES_PIH: [f64; 13] = [
+    1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0, 2_048.0, 4_096.0,
 ];
 
 /// What one cell of the price surface says.
@@ -1236,7 +1306,8 @@ pub const SURFACE_SIZES_PIH: [f64; 9] = [
 #[serde(rename_all = "snake_case")]
 pub enum CellKind {
     /// Shorter than a rental needs to connect and mine
-    /// ([`min_finish_within_hours`]): not planned.
+    /// ([`min_finish_within_hours`]), and the rigs there can't finish it:
+    /// not planned.
     TooSoon,
     /// The rigs there finish it in time; nothing to rent.
     Own,
@@ -1258,13 +1329,25 @@ pub struct SurfaceCell {
     /// pool. Counts the whole order as mined by rentals, so never more
     /// than there will be.
     pub leftover_pih: f64,
-    /// `cost_sats` per PiH ordered (`Rent` only).
+    /// The order's PiH left for the mine's own rigs (rentals mine first),
+    /// valued at the hashprice in `sats_per_pih`.
+    #[serde(default)]
+    pub own_pih: f64,
+    /// Per PiH ordered: `cost_sats` plus `own_pih` at the hashprice
+    /// (`Own`: the hashprice). `None` for `Own` with no hashprice.
     pub sats_per_pih: Option<f64>,
     /// The same less the leftover at the hashprice, when there is one.
     pub net_sats_per_pih: Option<f64>,
     /// Seconds from now until the order is filled (`None`: not within the
     /// replay's horizon, or not planned).
     pub finish_s: Option<f64>,
+}
+
+/// An order the own rigs fill: all of it at the hashprice, if known.
+fn own_cell(cell: &mut SurfaceCell, pih: f64, hashprice: Option<f64>) {
+    cell.own_pih = pih;
+    cell.sats_per_pih = hashprice.map(|m| m / 1_000.0);
+    cell.net_sats_per_pih = cell.sats_per_pih;
 }
 
 /// Rental cost by order size (rows, [`SURFACE_SIZES_PIH`]) and finish
@@ -1277,16 +1360,104 @@ pub struct PriceSurface {
     pub cells: Vec<Vec<SurfaceCell>>,
     /// What leftover hashes were valued at, msat per PiH.
     pub hashprice_msat_per_pih: Option<f64>,
-    /// How long the planner gives a rental to connect, seconds.
+    /// How long plans give a new rental to connect, seconds: now 0.
     pub connect_s: f64,
+    /// The operator's Finish within: only targets up to it set a size's
+    /// price.
+    #[serde(default)]
+    pub finish_within_hours: Option<f64>,
+    /// Each size's price, sats per PiH ([`row_prices`]).
+    #[serde(default)]
+    pub row_sats_per_pih: Vec<Option<f64>>,
+    /// What hashes from rigs already mining here are priced at, msat per
+    /// PiH ([`own_price`]).
+    #[serde(default)]
+    pub own_msat_per_pih: Option<f64>,
+}
+
+/// Cost per delivered hash of the best-value rental on the listing, msat
+/// per PiH: what base renting would pick ([`base_lanes`]), for
+/// `lane_hours`, with the fee, under the price and per-rental caps.
+pub fn best_value_msat_per_pih(s: &Settings, listing: &[ListedRig]) -> Option<f64> {
+    listing
+        .iter()
+        .filter(|r| r.ths > 0.0 && r.sats_per_th_day > 0.0)
+        .filter(|r| r.sats_per_th_day <= s.max_sats_per_th_day && r.fits(s.lane_hours))
+        .map(|r| (r, r.cost_sats(s.lane_hours, s)))
+        .filter(|(_, c)| *c <= s.max_sats_per_rental)
+        .map(|(r, c)| {
+            let pih = r.ths * 1e12 * r.delivery(s) * s.lane_hours * 3_600.0 / PIH;
+            c as f64 * 1_000.0 / pih
+        })
+        .min_by(f64::total_cmp)
+}
+
+/// Price of a hash from rigs already mining here, msat per PiH: what the
+/// running rentals cost per hash (with none running, the best-value rental
+/// on the listing), never under the hashprice.
+pub fn own_price(hashprice: Option<f64>, rentals: Option<f64>) -> Option<f64> {
+    match (hashprice, rentals) {
+        (Some(h), Some(r)) => Some(h.max(r)),
+        (h, r) => h.or(r),
+    }
+}
+
+/// Each size's price, sats per PiH: the hashprice where the own rigs fill
+/// it within `cap` hours (nothing is rented for it); else its cheapest
+/// rented cell within `cap`, a rental the mine could place; else `None`.
+fn row_prices(
+    cells: &[Vec<SurfaceCell>],
+    hours: &[f64],
+    cap: f64,
+    hashprice: Option<f64>,
+) -> Vec<Option<f64>> {
+    let within = |row: &Vec<SurfaceCell>, kind: CellKind| -> Vec<f64> {
+        row.iter()
+            .zip(hours)
+            .filter(|(c, h)| c.kind == kind && **h <= cap + 1e-9)
+            .filter_map(|(c, _)| c.sats_per_pih)
+            .collect()
+    };
+    let hp = hashprice.map(|m| m / 1_000.0);
+    cells
+        .iter()
+        .map(|row| {
+            let own = !within(row, CellKind::Own).is_empty();
+            own.then_some(hp).flatten().or_else(|| {
+                within(row, CellKind::Rent)
+                    .into_iter()
+                    .min_by(f64::total_cmp)
+            })
+        })
+        .collect()
+}
+
+impl PriceSurface {
+    /// The price for a purchase of `tih`, msat per PiH: that of the
+    /// smallest size at or above it ([`row_prices`]). `None` past the
+    /// largest size or when that size has no price.
+    pub fn best_msat_per_pih(&self, tih: f64) -> Option<f64> {
+        let row = self
+            .sizes_pih
+            .iter()
+            .position(|pih| pih * PIH / TIH >= tih - 1e-9)?;
+        self.row_sats_per_pih
+            .get(row)
+            .copied()
+            .flatten()
+            .map(|v| v * 1_000.0)
+    }
 }
 
 /// For each size and finish target, the rentals [`replay_plan`] would pick
 /// for one more order that size redeemed now, under the limits and the
 /// budget the last pass left. Open orders keep their share of the rigs
 /// but call for no rentals here, so each cell prices only the new order.
-/// `hashprice` (msat per PiH) values the leftover. `None` without a
-/// replay.
+/// `hashprice` (msat per PiH) values the leftover; hashes from rigs already
+/// here are priced at [`own_price`] of it and `rentals`, what the running
+/// rentals cost per hash (`None` with none running: the listing's best
+/// value, [`best_value_msat_per_pih`]). `None` without a replay.
+#[allow(clippy::too_many_arguments)]
 pub fn price_surface(
     s: &Settings,
     st: &State,
@@ -1294,11 +1465,15 @@ pub fn price_surface(
     inp: &Inputs,
     listing: &[ListedRig],
     hashprice: Option<f64>,
+    rentals: Option<f64>,
 ) -> Option<PriceSurface> {
     let replay = inp.replay?;
-    let min = min_finish_within_hours();
+    let own = own_price(
+        hashprice,
+        rentals.or_else(|| best_value_msat_per_pih(s, listing)),
+    );
     let used: HashSet<u64> = st.running(now).map(|r| r.rig_id).collect();
-    let cells = SURFACE_SIZES_PIH
+    let cells: Vec<Vec<SurfaceCell>> = SURFACE_SIZES_PIH
         .iter()
         .map(|pih| {
             let hashes = pih * PIH;
@@ -1310,7 +1485,7 @@ pub fn price_surface(
                 opened_ms: Some(now),
                 ..OpenOrder::default()
             });
-            SURFACE_HOURS
+            let mut row: Vec<SurfaceCell> = SURFACE_HOURS
                 .iter()
                 .map(|h| {
                     let mut cell = SurfaceCell {
@@ -1319,13 +1494,11 @@ pub fn price_surface(
                         ths: 0.0,
                         cost_sats: 0,
                         leftover_pih: 0.0,
+                        own_pih: 0.0,
                         sats_per_pih: None,
                         net_sats_per_pih: None,
                         finish_s: None,
                     };
-                    if *h < min - 1e-9 {
-                        return cell;
-                    }
                     let s = Settings {
                         finish_within_hours: *h,
                         ..s.clone()
@@ -1359,25 +1532,58 @@ pub fn price_surface(
                         (true, true) => CellKind::Own,
                         (true, false) => CellKind::Rent,
                     };
+                    if cell.kind == CellKind::Own {
+                        own_cell(&mut cell, *pih, own);
+                    }
                     if cell.kind == CellKind::Rent {
-                        let gross = cell.cost_sats as f64 / pih;
+                        cell.own_pih = (pih - delivered).max(0.0);
+                        let hp = hashprice.map(|m| m / 1_000.0);
+                        let mine = own.map(|m| m / 1_000.0);
+                        let gross =
+                            (cell.cost_sats as f64 + cell.own_pih * mine.unwrap_or(0.0)) / pih;
                         cell.sats_per_pih = Some(gross);
-                        cell.net_sats_per_pih =
-                            hashprice.map(|m| gross - cell.leftover_pih * m / 1_000.0 / pih);
+                        cell.net_sats_per_pih = hp.map(|hp| gross - cell.leftover_pih * hp / pih);
                     }
                     cell
                 })
-                .collect()
+                .collect();
+            carry_sooner_plans(&mut row);
+            row
         })
         .collect();
     Some(PriceSurface {
         at_ms: now,
         sizes_pih: SURFACE_SIZES_PIH.to_vec(),
         hours: SURFACE_HOURS.to_vec(),
-        cells,
         hashprice_msat_per_pih: hashprice,
-        connect_s: CONNECT_MS as f64 / 1_000.0,
+        connect_s: 0.0,
+        finish_within_hours: Some(s.finish_within_hours),
+        row_sats_per_pih: row_prices(&cells, &SURFACE_HOURS, s.finish_within_hours, own),
+        own_msat_per_pih: own,
+        cells,
     })
+}
+
+/// A plan that finishes by a sooner target also finishes by a later one, so
+/// a later target never shows a dearer or missing plan: the planner picks
+/// rigs by price per delivered hash, not by the order's cost, and can pick
+/// worse for a looser deadline.
+fn carry_sooner_plans(row: &mut [SurfaceCell]) {
+    for j in 1..row.len() {
+        let (prev, cur) = (&row[j - 1], &row[j]);
+        let better = match (prev.kind, cur.kind) {
+            (CellKind::Own, CellKind::Own) => false,
+            (CellKind::Own | CellKind::Rent, CellKind::Over | CellKind::TooSoon) => true,
+            (CellKind::Rent, CellKind::Rent) => {
+                prev.sats_per_pih.unwrap_or(f64::INFINITY)
+                    < cur.sats_per_pih.unwrap_or(f64::INFINITY)
+            }
+            _ => false,
+        };
+        if better {
+            row[j] = row[j - 1].clone();
+        }
+    }
 }
 
 /// One planning pass at `now`: replaces [`State::proposals`] and returns
@@ -1444,12 +1650,13 @@ pub fn step(
     };
 
     // Base lanes.
-    st.base_ths = size_base(s, listing);
-    let sizes = lane_sizes(st.base_ths, s.lanes);
+    let sizes = base_lanes(s, listing);
+    st.base_ths = sizes.iter().sum();
     st.lane_ths = sizes.clone();
     if !sizes.is_empty() {
-        let stagger = s.lane_hours * HOUR_MS as f64 / s.lanes as f64;
-        for lane in 0..s.lanes {
+        let n = sizes.len() as u32;
+        let stagger = s.lane_hours * HOUR_MS as f64 / n as f64;
+        for lane in 0..n {
             let lane_ths = sizes[lane as usize];
             if now < origin + (lane as f64 * stagger) as u64 {
                 continue;
@@ -1675,9 +1882,9 @@ mod tests {
         assert!(bad(|s| s.lane_hours = 0.0).contains("lane_hours"));
         assert!(bad(|s| s.check_every_hours = 30.0).contains("check_every"));
         assert!(bad(|s| s.finish_within_hours = f64::NAN).contains("finish_within"));
-        // Rentals get 15 minutes to connect, inside 85% of the window.
-        assert_eq!(min_finish_within_hours(), 18.0 / 60.0);
-        assert!(bad(|s| s.finish_within_hours = 0.25).contains("at least 18 minutes"));
+        // Plans ignore connect time: down to 1 minute.
+        assert_eq!(min_finish_within_hours(), 1.0 / 60.0);
+        assert!(bad(|s| s.finish_within_hours = 0.5 / 60.0).contains("at least 1 minute"));
         let s = Settings {
             finish_within_hours: min_finish_within_hours(),
             ..Settings::default()
@@ -1952,7 +2159,7 @@ mod tests {
             &mut n,
         );
         assert_eq!(rents(&e)[0].purpose, Purpose::Lane { lane: 1 });
-        assert_eq!(rents(&e)[0].ths, 32.0);
+        assert_eq!(rents(&e)[0].ths, st.lane_ths[1]);
         rent_all(&mut st, t0 + 2 * HOUR_MS, &e);
         let e = step(
             &s,
@@ -2382,6 +2589,61 @@ mod tests {
     }
 
     #[test]
+    fn base_rigs_are_the_best_value_the_budget_buys() {
+        let s = Settings {
+            lanes: 3,
+            max_sats_per_day: 18_000,
+            ..on()
+        };
+        // Small rigs cost more per hash than a big one, as on MRR.
+        let m = vec![
+            rig(1, 16.0, 70.0),
+            rig(2, 32.0, 70.0),
+            rig(3, 64.0, 70.0),
+            rig(4, 150.0, 45.0),
+        ];
+        // 150 at 45 is 1,739 sats per 6 h, 6,956 a day; then 16 at 70,
+        // 1,156 a day; 32 or 64 would pass half the budget, 9,000.
+        assert_eq!(base_lanes(&s, &m), vec![16.0, 150.0]);
+        let mut st = State::default();
+        let e = step(&s, &mut st, 0, &Inputs::default(), &m, &mut namer());
+        assert_eq!(st.base_ths, 166.0);
+        assert_eq!(rents(&e)[0].ths, 16.0, "lane 0 is the smallest");
+        // A rig too dear for the budget: the doubling sizes, so the lane
+        // says which limit stops it.
+        let poor = Settings {
+            max_sats_per_day: 100,
+            ..s.clone()
+        };
+        assert_eq!(base_lanes(&poor, &m).len(), 3);
+        let e = step(
+            &poor,
+            &mut State::default(),
+            0,
+            &Inputs::default(),
+            &m,
+            &mut namer(),
+        );
+        assert!(!stops(&e).is_empty(), "{e:?}");
+        assert!(base_lanes(
+            &Settings {
+                lanes: 0,
+                ..s.clone()
+            },
+            &m
+        )
+        .is_empty());
+        assert!(base_lanes(
+            &Settings {
+                max_sats_per_day: 0,
+                ..s
+            },
+            &m
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn base_rigs_pick_near_their_size_unless_much_cheaper() {
         let s = on();
         // 25.5 at 50 is cheaper, but 32 at 60 is the size wanted.
@@ -2798,24 +3060,79 @@ mod tests {
         let m = market();
         let st = State::default();
         let inp = replay_inputs(vec![], vec![own(7.0)]);
-        let p = price_surface(&s, &st, 0, &inp, &m, Some(650.0)).unwrap();
+        let p = price_surface(&s, &st, 0, &inp, &m, Some(650.0), None).unwrap();
         assert_eq!(p.sizes_pih, SURFACE_SIZES_PIH.to_vec());
         assert_eq!(p.hours, SURFACE_HOURS.to_vec());
-        assert_eq!(p.connect_s, 900.0);
+        assert_eq!(p.connect_s, 0.0);
         assert_eq!(p.cells.len(), SURFACE_SIZES_PIH.len());
         let at = |pih: f64, h: f64| {
             let i = SURFACE_SIZES_PIH.iter().position(|x| *x == pih).unwrap();
             let j = SURFACE_HOURS.iter().position(|x| *x == h).unwrap();
             &p.cells[i][j]
         };
-        // 15 min is shorter than a rental takes to connect: not planned.
-        for row in &p.cells {
-            assert_eq!(row[0].kind, CellKind::TooSoon);
-            assert_eq!(row[0].sats_per_pih, None);
+        // Rentals count as mining at once, so nothing is too soon: 16 PiH
+        // in 1 min (~19 TH/s a PiH a minute) rents.
+        assert!(p
+            .cells
+            .iter()
+            .flatten()
+            .all(|c| c.kind != CellKind::TooSoon));
+        assert_eq!(at(16.0, 1.0 / 60.0).kind, CellKind::Rent);
+        assert!(at(16.0, 1.0 / 60.0).finish_s.unwrap() <= 60.0);
+        // Running rentals dearer than the hashprice price the rigs already
+        // here: own cells and the own share of rented cells; leftover still
+        // nets at the hashprice.
+        let q = price_surface(&s, &st, 0, &inp, &m, Some(650.0), Some(800.0)).unwrap();
+        assert_eq!(q.own_msat_per_pih, Some(800.0));
+        // No rentals running: the listing's best value, if over hashprice.
+        let best = best_value_msat_per_pih(&s, &m).unwrap();
+        assert_eq!(p.own_msat_per_pih, Some(best.max(650.0)));
+        for (a, b) in p.cells.iter().flatten().zip(q.cells.iter().flatten()) {
+            assert_eq!(a.kind, b.kind);
+            if a.kind == CellKind::Own {
+                assert_eq!(b.sats_per_pih, Some(0.8));
+            }
+            if a.kind == CellKind::Rent {
+                let pa = p.own_msat_per_pih.unwrap() / 1_000.0;
+                let pih = (a.cost_sats as f64 + a.own_pih * pa) / a.sats_per_pih.unwrap();
+                let want = (b.cost_sats as f64 + b.own_pih * 0.8) / pih;
+                assert!((b.sats_per_pih.unwrap() - want).abs() < 1e-9);
+                let net = want - b.leftover_pih * 0.65 / pih;
+                assert!((b.net_sats_per_pih.unwrap() - net).abs() < 1e-9);
+            }
         }
+        let mut small = inp.clone();
+        small.rigs = vec![own(100.0)];
+        let p3 = price_surface(&s, &st, 0, &small, &m, None, None).unwrap();
+        // 100 TH/s: ~80 PiH in 15 min, so 16..64 PiH are its own; ~5 PiH
+        // in 1 min, so 1..4 PiH are then.
+        let q = SURFACE_HOURS.iter().position(|h| *h == 0.25).unwrap();
+        let row = |pih: f64| SURFACE_SIZES_PIH.iter().position(|x| *x == pih).unwrap();
+        assert_eq!(p3.cells[row(16.0)][q].kind, CellKind::Own);
+        assert!(p3.cells[row(16.0)][q].finish_s.unwrap() <= 900.0);
+        assert_eq!(p3.cells[row(64.0)][q].kind, CellKind::Own);
+        assert_eq!(p3.cells[row(128.0)][q].kind, CellKind::Rent);
+        assert_eq!(p3.cells[row(4.0)][0].kind, CellKind::Own);
+        assert_ne!(p3.cells[row(16.0)][0].kind, CellKind::Own);
+        assert_eq!(p3.hours[0], 1.0 / 60.0);
+        assert_eq!(p3.sizes_pih[0], 1.0);
         // 16 PiH in 24 h: the own 7 TH/s (~22 PiH an hour) are enough.
         assert_eq!(at(16.0, 24.0).kind, CellKind::Own);
         assert_eq!(at(16.0, 24.0).cost_sats, 0);
+        // Priced at the rigs' own price, the net view too.
+        let op = p.own_msat_per_pih.unwrap() / 1_000.0;
+        assert_eq!(at(16.0, 24.0).sats_per_pih, Some(op));
+        assert_eq!(at(16.0, 24.0).net_sats_per_pih, Some(op));
+        assert_eq!(at(16.0, 24.0).own_pih, 16.0);
+        // Rented cells: rent plus what's left for the own rigs at the
+        // hashprice; rentals mine first, so only one of the two is > 0.
+        for (row, pih) in p.cells.iter().zip(SURFACE_SIZES_PIH) {
+            for c in row.iter().filter(|c| c.kind == CellKind::Rent) {
+                let want = (c.cost_sats as f64 + c.own_pih * op) / pih;
+                assert!((c.sats_per_pih.unwrap() - want).abs() < 1e-9);
+                assert!(c.own_pih == 0.0 || c.leftover_pih == 0.0);
+            }
+        }
         // 256 PiH in 1 h needs rentals, done in time; priced per PiH
         // ordered, and less once leftover time mines at the hashprice.
         let c = at(256.0, 1.0);
@@ -2823,28 +3140,187 @@ mod tests {
         assert!(c.rigs > 0 && c.cost_sats > 0);
         assert!(c.finish_s.unwrap() <= 3_600.0);
         let gross = c.sats_per_pih.unwrap();
+        assert_eq!(c.own_pih, 0.0);
         assert!((gross - c.cost_sats as f64 / 256.0).abs() < 1e-9);
         assert!(c.leftover_pih > 0.0);
         let net = c.net_sats_per_pih.unwrap();
         assert!((gross - net - c.leftover_pih * 0.65 / 256.0).abs() < 1e-9);
         // Sooner costs more per PiH (MRR's 3 h minimum leaves more over).
-        assert!(at(256.0, 0.5).sats_per_pih.unwrap() > at(256.0, 6.0).sats_per_pih.unwrap());
+        assert!(at(256.0, 0.5).sats_per_pih.unwrap() > at(256.0, 8.0).sats_per_pih.unwrap());
         // 4,096 PiH in 30 min doesn't fit the daily budget.
         assert_eq!(at(4_096.0, 0.5).kind, CellKind::Over);
-        // No hashprice: no net.
-        let p2 = price_surface(&s, &st, 0, &inp, &m, None).unwrap();
+        // Each size sells at its cheapest rental within Finish within.
+        assert_eq!(p.finish_within_hours, Some(s.finish_within_hours));
+        let r256 = SURFACE_SIZES_PIH.iter().position(|x| *x == 256.0).unwrap();
+        let cheapest = p.cells[r256]
+            .iter()
+            .zip(&p.hours)
+            .filter(|(c, h)| c.kind == CellKind::Rent && **h <= s.finish_within_hours)
+            .filter_map(|(c, _)| c.sats_per_pih)
+            .min_by(f64::total_cmp);
+        assert!(cheapest.is_some());
+        assert_eq!(p.row_sats_per_pih[r256], cheapest);
+        // No hashprice: rented cells have no net; rigs here are priced at
+        // the listing's best value.
+        let p2 = price_surface(&s, &st, 0, &inp, &m, None, None).unwrap();
         assert!(p2
             .cells
             .iter()
             .flatten()
+            .filter(|c| c.kind == CellKind::Rent)
             .all(|c| c.net_sats_per_pih.is_none()));
+        assert_eq!(p2.own_msat_per_pih, best_value_msat_per_pih(&s, &m));
         assert_eq!(p2.hashprice_msat_per_pih, None);
         // No replay, no surface.
         let blind = Inputs {
             replay: None,
             ..inp.clone()
         };
-        assert!(price_surface(&s, &st, 0, &blind, &m, None).is_none());
+        assert!(price_surface(&s, &st, 0, &blind, &m, None, None).is_none());
+    }
+
+    #[test]
+    fn rigs_here_are_priced_at_running_rentals_never_under_hashprice() {
+        assert_eq!(own_price(Some(650.0), Some(730.0)), Some(730.0));
+        assert_eq!(own_price(Some(650.0), Some(500.0)), Some(650.0));
+        assert_eq!(own_price(Some(650.0), None), Some(650.0));
+        assert_eq!(own_price(None, Some(730.0)), Some(730.0));
+        assert_eq!(own_price(None, None), None);
+        // Best value: cheapest per delivered hash, fee in, under the caps.
+        let s = on();
+        let m = vec![
+            rig(1, 16.0, 70.0),
+            rig(2, 150.0, 45.0),
+            rig(3, 200.0, 500.0),
+        ];
+        // 45 sats/TH/day + 3% over 86,400e12 / 2^50 PiH a TH/s-day.
+        let want = 45.0 * 1.03 * 1_000.0 / (86_400e12 / PIH);
+        let got = best_value_msat_per_pih(&s, &m).unwrap();
+        assert!((got - want).abs() < 1.0, "{got} vs {want}");
+        assert_eq!(best_value_msat_per_pih(&s, &[]), None);
+    }
+
+    #[test]
+    fn a_later_target_keeps_a_cheaper_sooner_plan() {
+        let cell = |kind: CellKind, v: Option<f64>, rigs: u32| SurfaceCell {
+            kind,
+            rigs,
+            ths: 0.0,
+            cost_sats: 0,
+            leftover_pih: 0.0,
+            own_pih: 0.0,
+            sats_per_pih: v,
+            net_sats_per_pih: v,
+            finish_s: None,
+        };
+        let (own, rent, over) = (CellKind::Own, CellKind::Rent, CellKind::Over);
+        let mut row = vec![
+            cell(over, None, 0),
+            cell(rent, Some(1.8), 1),
+            cell(rent, Some(2.9), 2),
+            cell(over, None, 0),
+            cell(rent, Some(1.2), 1),
+        ];
+        carry_sooner_plans(&mut row);
+        let got: Vec<_> = row
+            .iter()
+            .map(|c| (c.kind, c.sats_per_pih, c.rigs))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (over, None, 0),
+                (rent, Some(1.8), 1),
+                (rent, Some(1.8), 1),
+                (rent, Some(1.8), 1),
+                (rent, Some(1.2), 1),
+            ]
+        );
+        // Own rigs stay own; an own cell after a rental keeps its hashprice.
+        let mut row = vec![
+            cell(rent, Some(3.0), 1),
+            cell(own, Some(0.65), 0),
+            cell(over, None, 0),
+        ];
+        carry_sooner_plans(&mut row);
+        assert_eq!(row[1].kind, own);
+        assert_eq!((row[2].kind, row[2].sats_per_pih), (own, Some(0.65)));
+    }
+
+    #[test]
+    fn a_size_sells_at_hashprice_if_own_rigs_fill_it_else_its_cheapest_rental() {
+        let cell = |kind: CellKind, v: Option<f64>| SurfaceCell {
+            kind,
+            rigs: 0,
+            ths: 0.0,
+            cost_sats: 0,
+            leftover_pih: 0.0,
+            own_pih: 0.0,
+            sats_per_pih: v,
+            net_sats_per_pih: v,
+            finish_s: None,
+        };
+        let (own, rent, soon, over) = (
+            CellKind::Own,
+            CellKind::Rent,
+            CellKind::TooSoon,
+            CellKind::Over,
+        );
+        let hours = [0.25, 4.0, 8.0];
+        let cells = vec![
+            // Own rigs only: the hashprice.
+            vec![
+                cell(soon, None),
+                cell(own, Some(0.65)),
+                cell(own, Some(0.65)),
+            ],
+            // Own rigs only past 6 h: its rental, 11, though a bigger size rents
+            // for 0.9.
+            vec![
+                cell(soon, None),
+                cell(rent, Some(11.0)),
+                cell(own, Some(0.65)),
+            ],
+            // 0.7 at 8 h is past Finish within; 0.9 at 4 h counts.
+            vec![
+                cell(soon, None),
+                cell(rent, Some(0.9)),
+                cell(rent, Some(0.7)),
+            ],
+            // Nothing rentable in time.
+            vec![cell(soon, None), cell(over, None), cell(rent, Some(0.5))],
+        ];
+        assert_eq!(
+            row_prices(&cells, &hours, 6.0, Some(650.0)),
+            vec![Some(0.65), Some(11.0), Some(0.9), None]
+        );
+        // With no cap the 8 h cells count: own rigs fill the second size.
+        assert_eq!(
+            row_prices(&cells, &hours, f64::INFINITY, Some(650.0)),
+            vec![Some(0.65), Some(0.65), Some(0.7), Some(0.5)]
+        );
+        // No hashprice: own rigs alone set no price.
+        assert_eq!(
+            row_prices(&cells, &hours, 6.0, None),
+            vec![None, Some(11.0), Some(0.9), None]
+        );
+        let p = PriceSurface {
+            at_ms: 0,
+            sizes_pih: vec![1.0, 16.0, 256.0, 4_096.0],
+            hours: hours.to_vec(),
+            row_sats_per_pih: row_prices(&cells, &hours, 6.0, Some(650.0)),
+            cells,
+            hashprice_msat_per_pih: Some(650.0),
+            connect_s: 900.0,
+            finish_within_hours: Some(6.0),
+            own_msat_per_pih: Some(650.0),
+        };
+        // 2 PiH reads the 16 PiH row; past 4,096 PiH, nothing.
+        assert_eq!(p.best_msat_per_pih(2.0 * 1_024.0), Some(11_000.0));
+        assert_eq!(p.best_msat_per_pih(1_024.0), Some(650.0));
+        assert_eq!(p.best_msat_per_pih(200.0 * 1_024.0), Some(900.0));
+        assert_eq!(p.best_msat_per_pih(4_096.0 * 1_024.0), None);
+        assert_eq!(p.best_msat_per_pih(8_192.0 * 1_024.0), None);
     }
 
     #[test]
@@ -2856,10 +3332,11 @@ mod tests {
         };
         let m = market();
         let inp = replay_inputs(vec![], vec![own(1.0)]);
-        let p = price_surface(&s, &State::default(), 0, &inp, &m, None).unwrap();
+        let p = price_surface(&s, &State::default(), 0, &inp, &m, None, None).unwrap();
         let last = p.cells.last().unwrap();
-        assert_eq!(last[1].kind, CellKind::Over);
-        assert_eq!(last[1].sats_per_pih, None);
+        let half = SURFACE_HOURS.iter().position(|h| *h == 0.5).unwrap();
+        assert_eq!(last[half].kind, CellKind::Over);
+        assert_eq!(last[half].sats_per_pih, None);
         // An open order already late calls for no rentals here: the cells
         // price only the new order, so a small order the own rigs finish
         // in time stays free even with it waiting.
@@ -2872,8 +3349,9 @@ mod tests {
         };
         let inp = replay_inputs(vec![late], vec![own(7.0)]);
         let now = 48 * HOUR_MS;
-        let p = price_surface(&on(), &State::default(), now, &inp, &m, None).unwrap();
-        let cell = &p.cells[0][SURFACE_HOURS.len() - 1];
+        let p = price_surface(&on(), &State::default(), now, &inp, &m, None, None).unwrap();
+        let r16 = SURFACE_SIZES_PIH.iter().position(|x| *x == 16.0).unwrap();
+        let cell = &p.cells[r16][SURFACE_HOURS.len() - 1];
         // The planned price at a 24 h target also rents for the late order.
         let s24 = Settings {
             finish_within_hours: 24.0,

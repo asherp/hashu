@@ -236,6 +236,7 @@ pub struct AutoRent {
     counts: CountsFn,
     rigs: RigsFn,
     hashprice: HashpriceFn,
+    rig_cost: HashpriceFn,
     inner: Mutex<Inner>,
 }
 
@@ -299,6 +300,7 @@ impl AutoRent {
             counts: Arc::new(|_| true),
             rigs: Arc::new(Vec::new),
             hashprice: Arc::new(|| None),
+            rig_cost: Arc::new(|| None),
             inner: Mutex::new(Inner {
                 saved,
                 ..Inner::default()
@@ -331,6 +333,13 @@ impl AutoRent {
         self
     }
 
+    /// What the running rentals cost per hash, msat per PiH: the price of
+    /// hashes from rigs already here ([`autorent::own_price`]).
+    pub fn with_rig_cost(mut self, f: HashpriceFn) -> Self {
+        self.rig_cost = f;
+        self
+    }
+
     /// Work out the price surface for the last pass's inputs and listing,
     /// off the async threads (it plans once per cell).
     /// Timed from when that listing was read.
@@ -348,8 +357,9 @@ impl AutoRent {
             return;
         };
         let hp = (self.hashprice)();
+        let rc = (self.rig_cost)();
         let surface = tokio::task::spawn_blocking(move || {
-            autorent::price_surface(&s, &st, now, &inp, &listing, hp)
+            autorent::price_surface(&s, &st, now, &inp, &listing, hp, rc)
         })
         .await
         .ok()
@@ -502,14 +512,19 @@ impl AutoRent {
         out
     }
 
-    /// What the planner would pay per PiH, MRR's fee included, for the
-    /// rentals it would pick if a purchase of `tih` were redeemed now
-    /// ([`autorent::price_curve`]). `None` without an MRR key, when the
-    /// last pass failed or is two passes old, or when nothing would be
-    /// rented for it.
+    /// The planned price for a purchase of `tih`, msat per PiH: the
+    /// cheapest cell of its row in the price surface within Finish within
+    /// (rent plus own rigs' hashes at the hashprice,
+    /// [`autorent::PriceSurface::best_msat_per_pih`]). Past the surface's
+    /// sizes, or with no priced cell, what the planner would pay per
+    /// rented hash for it ([`autorent::price_curve`]). `None` without an
+    /// MRR key, when the last pass failed or is two passes old, or when
+    /// neither has a price.
     pub fn planned_msat_per_pih(&self, tih: f64, now: u64) -> Option<f64> {
         let g = self.inner.lock().unwrap();
-        self.fresh_curve(&g, now)?.at(tih)
+        self.fresh_surface(&g, now)
+            .and_then(|p| p.best_msat_per_pih(tih))
+            .or_else(|| self.fresh_curve(&g, now)?.at(tih))
     }
 
     fn fresh_curve<'a>(&self, g: &'a Inner, now: u64) -> Option<&'a autorent::PriceCurve> {
@@ -1048,7 +1063,7 @@ mod tests {
         let s = a.status(1);
         assert_eq!(s["settings"]["auto"], false);
         assert_eq!(s["settings"]["max_sats_per_day"], 15_000);
-        assert_eq!(s["min_finish_within_hours"], 0.3);
+        assert_eq!(s["min_finish_within_hours"], json!(1.0 / 60.0));
         assert_eq!(s["pool"]["url"], "stratum+tcp://m:1");
         assert_eq!(s["pool"]["saved"], false);
         assert_eq!(s["has_key"], false);
@@ -1142,9 +1157,33 @@ mod tests {
         let p = &a.status(now + 1_000)["price_surface"];
         assert_eq!(p["at_ms"], json!(now));
         assert_eq!(p["hashprice_msat_per_pih"], json!(650.0));
-        assert_eq!(p["cells"].as_array().unwrap().len(), 9);
-        assert_eq!(p["cells"][0][0]["kind"], json!("too_soon"));
-        assert_eq!(p["cells"][4][5]["kind"], json!("rent"));
+        assert_eq!(p["cells"].as_array().unwrap().len(), 13);
+        // Rentals count as mining at once: even 1 min rents.
+        assert_eq!(p["cells"][0][0]["kind"], json!("rent"));
+        assert_eq!(p["connect_s"], json!(0.0));
+        // 256 PiH in 6 h: the 100 TH/s rig.
+        let six = autorent::SURFACE_HOURS.iter().position(|h| *h == 6.0);
+        assert_eq!(six, None);
+        let eight = autorent::SURFACE_HOURS
+            .iter()
+            .position(|h| *h == 8.0)
+            .unwrap();
+        let r256 = autorent::SURFACE_SIZES_PIH
+            .iter()
+            .position(|x| *x == 256.0)
+            .unwrap();
+        assert_eq!(p["cells"][r256][eight]["kind"], json!("rent"));
+        assert_eq!(p["hours"].as_array().unwrap().len(), 13);
+        // The planned price is now the surface's row price, not the curve's.
+        let rows = p["row_sats_per_pih"].as_array().unwrap();
+        assert_eq!(rows.len(), 13);
+        let tih = 256.0 * 1_024.0;
+        let want = rows[r256].as_f64().unwrap() * 1_000.0;
+        assert_eq!(a.planned_msat_per_pih(tih, now), Some(want));
+        // Past the surface's sizes: the curve's.
+        let big = 32_768.0 * 1_024.0;
+        let curve = a.inner.lock().unwrap().curve.as_ref().unwrap().at(big);
+        assert_eq!(a.planned_msat_per_pih(big, now), curve);
         // Two passes old, or the last pass failed: none.
         assert!(a.status(now + 3 * EVERY.as_millis() as u64)["price_surface"].is_null());
         a.failed("MRR listing: down".into());
@@ -1235,6 +1274,7 @@ mod tests {
             &inp,
             &m,
             Some(650.0),
+            None,
         )
         .unwrap();
         println!("{:?}", t.elapsed());
@@ -1345,9 +1385,9 @@ mod tests {
         // No pass keeps the saved one.
         a.set(&json!({ "pool": { "user": "op" } })).unwrap();
         assert!(a
-            .set(&json!({ "finish_within_hours": 0.1 }))
+            .set(&json!({ "finish_within_hours": 0.01 }))
             .unwrap_err()
-            .contains("at least 18 minutes"));
+            .contains("at least 1 minute"));
         a.set(&json!({ "auto": true, "lanes": 2, "finish_within_hours": 3 }))
             .unwrap();
         let b = AutoRent::load(Some(p.clone()), MrrClient::new(), none(), None).unwrap();

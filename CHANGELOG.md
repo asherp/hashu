@@ -10,6 +10,10 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #372 Rigs state their efficiency in the password: `jth=17.5` (J/TH) or `w=3250` (watts)
   - Stripped before the pool; a figure typed on the card wins
   - Card shows the rig's figure greyed when none is typed
+- #376 Price grid sets each size's price; Prices tab shows what customers pay, Rentals what it costs; base rigs are the best value the budget buys; plans count a rental as mining once rented
+  - 1 min to 24 h on a log scale plus 3 h, rows from 1 PiH, rent plus own rigs at their price; a later target never costs more than a sooner one
+  - Own rigs' price = running rentals' cost per hash (none: best-value rental), never under hashprice; a size sells at it if own rigs finish it within Finish within, else its cheapest rental
+  - Finish within is a slider from 1 min to 24 h
 
 ## 2027.102.1
 
