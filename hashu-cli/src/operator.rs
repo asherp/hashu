@@ -894,6 +894,10 @@ impl MintControls {
     pub fn set_market(&self, market: MarketSource) {
         let _ = self.market.set(market);
     }
+    /// The live price source, if there is one.
+    pub fn market_oracle(&self) -> Option<Arc<dyn HashpriceOracle + Send + Sync>> {
+        self.market.get().map(|m| m.oracle.clone())
+    }
     /// The live price source's name (`mrr`, `esplora`), if there is one.
     pub fn market_name(&self) -> Option<&'static str> {
         self.market.get().map(|m| m.name)
@@ -4055,7 +4059,7 @@ mod tests {
         let mrr = rentals.find(">MiningRigRentals</h2>").expect("MRR heading");
         let nh = rentals.find(">NiceHash</h2>").expect("NiceHash heading");
         assert!(mrr < nh);
-        for card in ["h-mrr", "h-ar"] {
+        for card in ["h-mrr", "h-ar", "h-surf"] {
             let at = rentals
                 .find(&format!("aria-labelledby=\"{card}\""))
                 .unwrap();
