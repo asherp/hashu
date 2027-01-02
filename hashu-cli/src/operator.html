@@ -145,6 +145,15 @@ details.how p { margin: 6px 0 0; }
 .seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; background: transparent; color: var(--ink-2); padding: 4px 10px; cursor: pointer; font: inherit; font-size: 12px; }
 .seg button.on { background: var(--brand); color: var(--brand-ink); }
+.surface-grid { border-collapse: separate; border-spacing: 2px; font-variant-numeric: tabular-nums; }
+.surface-grid th, .surface-grid td { border: 0; }
+.surface-grid th { font-size: 11px; font-weight: 500; color: var(--ink-3); padding: 2px 4px; text-align: center; white-space: nowrap; }
+.surface-grid th[scope=row] { text-align: right; }
+.surface-grid td { min-width: 30px; padding: 5px 3px; text-align: center; font-size: 12px; border-radius: 4px; color: var(--ink); }
+.surface-grid td.dark { color: var(--brand-ink); }
+.surface-grid td.own { color: var(--good); background: var(--good-bg); }
+.surface-grid td.na { color: var(--ink-3); }
+.surface-grid td.best { font-weight: 700; box-shadow: inset 0 0 0 2px var(--ink); }
 @media (max-width: 480px) { #span button { padding: 4px 7px; } }
 .slider { display: flex; flex-direction: column; gap: 2px; }
 .slider[hidden] { display: none; }
@@ -635,6 +644,16 @@ td.num, th.num { text-align: right; }
           </table>
         </div>
       </div>
+    </section>
+
+    <section class="card" aria-labelledby="h-surf" id="surf-card">
+      <div class="card-head">
+        <h2 id="h-surf">Rental cost by finish time</h2>
+        <span class="seg" id="surf-mode"><button type="button" data-v="gross" class="on">Full</button><button type="button" data-v="net">Less hashprice</button></span>
+      </div>
+      <p class="note" id="surf-cap"></p>
+      <div class="scroll"><table class="surface-grid" id="surf-grid"></table></div>
+      <p class="note" id="surf-note">Sats per PiH ordered, before markup, to finish one more order in time. Outlined = cheapest for that size. <span style="color:var(--good)">own</span> = your rigs are enough · – = over your limits · × = rentals need <span id="surf-connect">15 min</span> to connect.</p>
     </section>
 
   </div>
@@ -2744,8 +2763,59 @@ function renderAutorent () {
   $('ar-rows').innerHTML = refused.map((x) =>
     `<tr><td style="white-space:nowrap">${fmtHM(x.at_ms)}<br><span class="sub">${arFor(x)}</span></td><td>${fmtThs(x.ths)} TH/s<br><span class="sub mono">${esc(x.worker)}</span></td><td><span style="color:var(--bad)">${esc(x.error)}</span></td></tr>`).join('')
 }
+// Rental cost by order size and finish target, from the mine's last
+// planning pass. Nothing when that is stale.
+const surfState = { mode: 'gross' }
+function renderSurface () {
+  const d = arState.data || {}
+  const p = d.price_surface
+  const canNet = !!(p && p.hashprice_msat_per_pih)
+  if (!canNet) surfState.mode = 'gross'
+  $('surf-mode').hidden = !canNet
+  for (const b of $('surf-mode').querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === surfState.mode)
+  if (!p) {
+    $('surf-cap').textContent = d.has_key ? 'No fresh MRR listing.' : 'Connect an MRR key to see it.'
+    $('surf-grid').innerHTML = ''
+    return
+  }
+  const net = surfState.mode === 'net'
+  $('surf-connect').textContent = `${Math.round(p.connect_s / 60)} min`
+  $('surf-cap').innerHTML = `From the listing at ${fmtHM(p.at_ms)}` +
+    (canNet ? ` · hashprice ${Math.round(p.hashprice_msat_per_pih).toLocaleString()} msat/PiH` : ' · no live hashprice') +
+    (net ? '<br>Less what leftover rental time mines at that hashprice.' : '')
+  const val = (c) => c.kind === 'rent' ? (net ? c.net_sats_per_pih : c.sats_per_pih) : null
+  const vals = p.cells.flat().map(val).filter((v) => v != null && v > 0)
+  const lo = vals.length ? Math.log(Math.min(...vals)) : 0, hi = vals.length ? Math.log(Math.max(...vals)) : 0
+  const num = (v) => Math.abs(v) < 10 ? v.toFixed(1) : Math.round(v).toLocaleString()
+  const hrs = (h) => h < 1 ? `${Math.round(h * 60)}m` : `${h}h`
+  const when = (s) => s == null ? '' : s < 3600 ? ` · done in ${Math.round(s / 60)} min` : ` · done in ${(s / 3600).toFixed(1)} h`
+  // Each row's cheapest price (ties: the soonest finish).
+  const best = p.cells.map((row) => {
+    const shown = row.map((c) => { const v = val(c); return v == null ? null : num(v) })
+    const lo = Math.min(...row.map(val).filter((v) => v != null))
+    return Number.isFinite(lo) ? shown.indexOf(num(lo)) : -1
+  })
+  const cell = (c, pih, h, isBest) => {
+    const at = `${pih.toLocaleString()} PiH in ${hrs(h)}`
+    if (c.kind === 'too_soon') return `<td class="na" title="${at}: rentals need ${Math.round(p.connect_s / 60)} min to connect">×</td>`
+    if (c.kind === 'own') return `<td class="own" title="${at}: your rigs are enough${when(c.finish_s)}">own</td>`
+    if (c.kind === 'over') return `<td class="na" title="${at}: over your limits">–</td>`
+    const v = val(c)
+    const k = v > 0 && hi > lo ? (Math.log(v) - lo) / (hi - lo) : 0
+    const pct = Math.round(12 + k * 78)
+    const tip = `${at}: ${c.rigs} rig${c.rigs === 1 ? '' : 's'}, ${fmtThs(c.ths)} TH/s, ${c.cost_sats.toLocaleString()} sats` +
+      (c.net_sats_per_pih != null ? ` · ${Math.round(c.leftover_pih).toLocaleString()} PiH left over` : '') + when(c.finish_s)
+    return `<td class="${pct > 55 ? 'dark' : ''}${isBest ? ' best' : ''}" style="background:color-mix(in srgb, var(--brand) ${pct}%, var(--surface))" title="${esc(tip + (isBest ? ' · cheapest for this size' : ''))}">${num(v)}</td>`
+  }
+  $('surf-grid').innerHTML = `<thead><tr><th scope="col">PiH</th>${p.hours.map((h) => `<th scope="col">${hrs(h)}</th>`).join('')}</tr></thead><tbody>` +
+    p.cells.map((row, i) => `<tr><th scope="row">${p.sizes_pih[i].toLocaleString()}</th>${row.map((c, j) => cell(c, p.sizes_pih[i], p.hours[j], j === best[i])).join('')}</tr>`).join('') + '</tbody>'
+}
+$('surf-mode').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return
+  surfState.mode = b.dataset.v; renderSurface()
+})
 async function pollAutorent () {
-  try { arState.data = await api('api/autorent'); renderAutorent() } catch (e) { $('ar-card').hidden = true }
+  try { arState.data = await api('api/autorent'); renderAutorent(); renderSurface() } catch (e) { $('ar-card').hidden = true; $('surf-card').hidden = true }
 }
 async function setAutorent (body, btn) {
   if (btn) btn.disabled = true
