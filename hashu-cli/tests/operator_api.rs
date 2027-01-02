@@ -1363,6 +1363,43 @@ async fn rig_efficiency_is_stated_per_worker_and_saved() {
     // Not measured long enough for a rate: still no mine efficiency.
     assert!(v["current"]["j_per_th"].is_null());
 
+    // A rig stating its own (jth= / w=) gets a row showing it; the operator's
+    // figure wins, and it isn't saved.
+    proxy.assign_with(
+        hashu_proxy::credit::ConnectionId::next(),
+        Some(&json!(["hashu.s19", "x,jth=21.5"])),
+    );
+    let (_, v) = api.get("/api/rig-efficiency").await;
+    let row = |w: &str| {
+        v["rigs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["worker"] == w)
+            .cloned()
+    };
+    assert_eq!(row("hashu.s19").unwrap()["rig_j_per_th"], 21.5);
+    assert_eq!(row("hashu.s19").unwrap()["j_per_th"], 29.5);
+    assert!(row("hashu.bitaxe").unwrap()["rig_j_per_th"].is_null());
+    assert_eq!(api.controls.rig_efficiency.get("hashu.s19"), Some(29.5));
+    proxy.assign_with(
+        hashu_proxy::credit::ConnectionId::next(),
+        Some(&json!(["hashu.rigonly", "w=18"])),
+    );
+    let (_, v) = api.get("/api/rig-efficiency").await;
+    let row = |w: &str| {
+        v["rigs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["worker"] == w)
+            .cloned()
+    };
+    assert!(row("hashu.rigonly").unwrap()["j_per_th"].is_null());
+    // Watts with no measured rate yet: no J/TH.
+    assert_eq!(row("hashu.rigonly").unwrap()["rig_watts"], 18.0);
+    assert!(row("hashu.rigonly").unwrap()["rig_j_per_th"].is_null());
+
     // Null stops stating one; a restart reads the rest back.
     let (code, v) = api
         .post(
@@ -1371,11 +1408,19 @@ async fn rig_efficiency_is_stated_per_worker_and_saved() {
         )
         .await;
     assert_eq!(code, StatusCode::OK, "{v}");
-    assert!(!v["rigs"].to_string().contains("hashu.s19"), "{v}");
+    let s19 = v["rigs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["worker"] == "hashu.s19");
+    assert!(s19.unwrap()["j_per_th"].is_null(), "{v}");
     let restarted = MintControls::new(0);
     restarted.persist_to(path.clone()).unwrap();
     assert_eq!(restarted.rig_efficiency.get("hashu.bitaxe"), Some(17.5));
     assert_eq!(restarted.rig_efficiency.get("hashu.s19"), None);
+    assert!(restarted.rig_efficiency.reported().is_empty());
+    // With the operator's figure cleared, the rig's own is used.
+    assert_eq!(api.controls.rig_efficiency.get("hashu.s19"), Some(21.5));
 
     // Nothing stated: the key leaves the file.
     let (code, _) = api

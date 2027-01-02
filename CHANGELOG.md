@@ -7,6 +7,10 @@ into main), a workflow heads its entries with `## <version>`, the crate
 version YEAR.MMDD.N (UTC day, Nth release that day). Earlier entries are
 merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 
+- #372 Rigs state their efficiency in the password: `jth=17.5` (J/TH) or `w=3250` (watts)
+  - Stripped before the pool; a figure typed on the card wins
+  - Card shows the rig's figure greyed when none is typed
+
 ## 2027.102.1
 
 - #374 Rentals tab: rental cost by order size and finish time
