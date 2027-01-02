@@ -1240,9 +1240,10 @@ pub const SURFACE_HOURS: [f64; 12] = [
     24.0,
 ];
 
-/// Order sizes the price surface is worked out for, PiH.
-pub const SURFACE_SIZES_PIH: [f64; 9] = [
-    16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0, 2_048.0, 4_096.0,
+/// Order sizes the price surface is worked out for, PiH: the 1 PiH
+/// redemption floor, doubling to 4,096.
+pub const SURFACE_SIZES_PIH: [f64; 13] = [
+    1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0, 2_048.0, 4_096.0,
 ];
 
 /// What one cell of the price surface says.
@@ -2841,15 +2842,18 @@ mod tests {
         small.rigs = vec![own(100.0)];
         let p3 = price_surface(&s, &st, 0, &small, &m, None).unwrap();
         // 100 TH/s: ~80 PiH in 15 min, so 16..64 PiH are its own; ~5 PiH
-        // in 1 min, so none are then.
+        // in 1 min, so 1..4 PiH are then.
         let q = SURFACE_HOURS.iter().position(|h| *h == 0.25).unwrap();
-        assert_eq!(p3.cells[0][q].kind, CellKind::Own);
-        assert!(p3.cells[0][q].finish_s.unwrap() <= 900.0);
-        assert_eq!(p3.cells[2][q].kind, CellKind::Own);
-        assert_eq!(p3.cells[3][q].kind, CellKind::TooSoon);
-        assert_eq!(p3.cells[3][q].cost_sats, 0);
-        assert_eq!(p3.cells[0][0].kind, CellKind::TooSoon);
+        let row = |pih: f64| SURFACE_SIZES_PIH.iter().position(|x| *x == pih).unwrap();
+        assert_eq!(p3.cells[row(16.0)][q].kind, CellKind::Own);
+        assert!(p3.cells[row(16.0)][q].finish_s.unwrap() <= 900.0);
+        assert_eq!(p3.cells[row(64.0)][q].kind, CellKind::Own);
+        assert_eq!(p3.cells[row(128.0)][q].kind, CellKind::TooSoon);
+        assert_eq!(p3.cells[row(128.0)][q].cost_sats, 0);
+        assert_eq!(p3.cells[row(4.0)][0].kind, CellKind::Own);
+        assert_eq!(p3.cells[row(16.0)][0].kind, CellKind::TooSoon);
         assert_eq!(p3.hours[0], 1.0 / 60.0);
+        assert_eq!(p3.sizes_pih[0], 1.0);
         // 16 PiH in 24 h: the own 7 TH/s (~22 PiH an hour) are enough.
         assert_eq!(at(16.0, 24.0).kind, CellKind::Own);
         assert_eq!(at(16.0, 24.0).cost_sats, 0);
@@ -2911,7 +2915,8 @@ mod tests {
         let inp = replay_inputs(vec![late], vec![own(7.0)]);
         let now = 48 * HOUR_MS;
         let p = price_surface(&on(), &State::default(), now, &inp, &m, None).unwrap();
-        let cell = &p.cells[0][SURFACE_HOURS.len() - 1];
+        let r16 = SURFACE_SIZES_PIH.iter().position(|x| *x == 16.0).unwrap();
+        let cell = &p.cells[r16][SURFACE_HOURS.len() - 1];
         // The planned price at a 24 h target also rents for the late order.
         let s24 = Settings {
             finish_within_hours: 24.0,

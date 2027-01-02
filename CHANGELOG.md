@@ -10,6 +10,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
 - #376 Price grid: 1 min to 24 h on a log scale; own rigs fill short targets
   - 12 columns, each about twice the last
   - × only where renting would be needed
+  - Rows from the 1 PiH redemption floor
 
 ## 2027.102.1
 

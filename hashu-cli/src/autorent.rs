@@ -1142,7 +1142,7 @@ mod tests {
         let p = &a.status(now + 1_000)["price_surface"];
         assert_eq!(p["at_ms"], json!(now));
         assert_eq!(p["hashprice_msat_per_pih"], json!(650.0));
-        assert_eq!(p["cells"].as_array().unwrap().len(), 9);
+        assert_eq!(p["cells"].as_array().unwrap().len(), 13);
         assert_eq!(p["cells"][0][0]["kind"], json!("too_soon"));
         // 256 PiH in 6 h: the 100 TH/s rig.
         let six = autorent::SURFACE_HOURS.iter().position(|h| *h == 6.0);
@@ -1151,7 +1151,11 @@ mod tests {
             .iter()
             .position(|h| *h == 8.0)
             .unwrap();
-        assert_eq!(p["cells"][4][eight]["kind"], json!("rent"));
+        let r256 = autorent::SURFACE_SIZES_PIH
+            .iter()
+            .position(|x| *x == 256.0)
+            .unwrap();
+        assert_eq!(p["cells"][r256][eight]["kind"], json!("rent"));
         assert_eq!(p["hours"].as_array().unwrap().len(), 12);
         // Two passes old, or the last pass failed: none.
         assert!(a.status(now + 3 * EVERY.as_millis() as u64)["price_surface"].is_null());
