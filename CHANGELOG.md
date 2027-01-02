@@ -11,6 +11,7 @@ merge titles, versioned the same way (crates.io only has 0.1.0 of those).
   - 12 columns, each about twice the last
   - × only where renting would be needed
   - Rows from the 1 PiH redemption floor
+  - Own-rig cells priced at the live hashprice
 
 ## 2027.102.1
 
