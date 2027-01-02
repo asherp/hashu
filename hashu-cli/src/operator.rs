@@ -102,7 +102,8 @@
 //!   [`hashu_proxy::efficiency`]); a rig with none has no efficiency and
 //!   the mine assumes nothing for it. Saved with the settings below.
 //!   Each row's `rig_j_per_th` is what the rig states for itself with
-//!   `eff=` in its password (not saved); `j_per_th` wins over it.
+//!   `jth=` in its password, or `w=` (`rig_watts`) over its measured rate
+//!   (not saved); `j_per_th` wins over it.
 //!
 //! - `GET /api/miner-deliveries`: hashes each miner (supplier key)
 //!   delivered to redemptions, in total and per redemption (see
@@ -1883,10 +1884,18 @@ fn rig_efficiency_json(s: &OperatorState) -> Value {
         .into_iter()
         .map(|w| {
             let rate = rates.get(&w);
+            let own = reported.get(&w);
+            // Per connection: rentals sharing a name each state their own.
+            let per_session = rate.map(|r| r.0 / r.1.max(1) as f64);
             json!({
                 "j_per_th": stated.get(&w),
-                // What the rig states for itself (`eff=`); `j_per_th` wins.
-                "rig_j_per_th": reported.get(&w),
+                // What the rig states for itself (`jth=`, or `w=` over its
+                // measured rate); `j_per_th` wins.
+                "rig_j_per_th": own.and_then(|o| o.j_per_th(per_session)),
+                "rig_watts": own.and_then(|o| match o {
+                    hashu_proxy::efficiency::Stated::Watts(w) => Some(*w),
+                    _ => None,
+                }),
                 "hashrate_hs": rate.map(|r| r.0),
                 // Connections measured under this worker now (rentals
                 // sharing one pool profile authorize with the same name).

@@ -658,8 +658,8 @@ Bitaxe-class rig (≈ 1.1 TiH/s) 1,024 TiH is about 15 minutes of hashing. Three
   connection less than 1,048,576, tells each pool `d=1048576` and
   `mining.suggest_difficulty` so it starts there, and still credits
   shares at the pool's own difficulty.
-  A rig can state its efficiency with `eff=<J/TH>` in the same password
-  (`pw=<operator secret>,eff=17.5`). It fills in the Rig efficiency /
+  A rig can state its efficiency in the same password: `jth=<J/TH>` or
+  `w=<watts>` (`pw=<operator secret>,jth=17.5`). It fills in the Rig efficiency /
   Energy card; a figure typed there wins.
 - **By hand**, through the API only (the GUI no longer adds manual
   rentals; it lists any left over so you can remove them):

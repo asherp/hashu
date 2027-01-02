@@ -1363,11 +1363,11 @@ async fn rig_efficiency_is_stated_per_worker_and_saved() {
     // Not measured long enough for a rate: still no mine efficiency.
     assert!(v["current"]["j_per_th"].is_null());
 
-    // A rig stating its own (eff=) gets a row showing it; the operator's
+    // A rig stating its own (jth= / w=) gets a row showing it; the operator's
     // figure wins, and it isn't saved.
     proxy.assign_with(
         hashu_proxy::credit::ConnectionId::next(),
-        Some(&json!(["hashu.s19", "x,eff=21.5"])),
+        Some(&json!(["hashu.s19", "x,jth=21.5"])),
     );
     let (_, v) = api.get("/api/rig-efficiency").await;
     let row = |w: &str| {
@@ -1384,7 +1384,7 @@ async fn rig_efficiency_is_stated_per_worker_and_saved() {
     assert_eq!(api.controls.rig_efficiency.get("hashu.s19"), Some(29.5));
     proxy.assign_with(
         hashu_proxy::credit::ConnectionId::next(),
-        Some(&json!(["hashu.rigonly", "eff=18"])),
+        Some(&json!(["hashu.rigonly", "w=18"])),
     );
     let (_, v) = api.get("/api/rig-efficiency").await;
     let row = |w: &str| {
@@ -1396,7 +1396,9 @@ async fn rig_efficiency_is_stated_per_worker_and_saved() {
             .cloned()
     };
     assert!(row("hashu.rigonly").unwrap()["j_per_th"].is_null());
-    assert_eq!(row("hashu.rigonly").unwrap()["rig_j_per_th"], 18.0);
+    // Watts with no measured rate yet: no J/TH.
+    assert_eq!(row("hashu.rigonly").unwrap()["rig_watts"], 18.0);
+    assert!(row("hashu.rigonly").unwrap()["rig_j_per_th"].is_null());
 
     // Null stops stating one; a restart reads the rest back.
     let (code, v) = api

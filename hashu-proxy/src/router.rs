@@ -1365,7 +1365,7 @@ impl Router {
         }
     }
 
-    /// Record the J/TH a rig states for itself (`eff=`), taken only from
+    /// Record the efficiency a rig states for itself (`jth=` / `w=`), taken only from
     /// a rig that fills orders, so a stranger can't state one for a
     /// worker name it borrows.
     fn note_efficiency(&self, authorize: &Value, id: Option<&MinerIdentity>, fills_orders: bool) {
@@ -1665,6 +1665,7 @@ impl Router {
             return;
         };
         b.rate.observe(hashes, at);
+        let rate = b.rate.rate(at);
         let rig = b.rig.clone().unwrap_or_else(|| conn.to_string());
         let label = b.chart_label(conn);
         let supplier = bound_to.and(b.supplier.clone());
@@ -1679,7 +1680,7 @@ impl Router {
         w.last = w.last.max(at);
         drop(inner);
         if let (Some(id), Some(e)) = (bound_to, &self.efficiency) {
-            e.record(id, &rig, hashes);
+            e.record(id, &rig, hashes, rate);
         }
     }
 
@@ -5207,7 +5208,7 @@ mod tests {
     }
 
     #[test]
-    fn rigs_state_their_efficiency_with_eff() {
+    fn rigs_state_their_efficiency_in_the_password() {
         let eff = Arc::new(RigEfficiency::new());
         let router = Router::new("default:3333", Arc::new(RedemptionLedger::new()))
             .with_home_pools(HomeConfig {
@@ -5215,14 +5216,14 @@ mod tests {
                 ..HomeConfig::default()
             })
             .with_efficiency(eff.clone());
-        let a = rig(&router, "hashu.bitaxe", "pw=op,eff=17.5");
+        let a = rig(&router, "hashu.bitaxe", "pw=op,jth=17.5");
         assert_eq!(eff.get("hashu.bitaxe"), Some(17.5));
         router.observe_share(a.conn, 1.0, Some(rid(1)));
         assert_eq!(eff.delivered(&rid(1)).unwrap().j_per_th(), Some(17.5));
         // A rig that fills no orders can't state one for that name.
-        rig(&router, "hashu.other", "eff=5");
+        rig(&router, "hashu.other", "jth=5");
         assert_eq!(eff.get("hashu.other"), None);
-        // The next authorize without eff= takes it back.
+        // The next authorize without one takes it back.
         rig(&router, "hashu.bitaxe", "pw=op");
         assert_eq!(eff.get("hashu.bitaxe"), None);
     }
