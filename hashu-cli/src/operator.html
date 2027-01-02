@@ -663,7 +663,7 @@ td.num, th.num { text-align: right; }
       </div>
       <p class="note" id="surf-cap"></p>
       <div class="scroll"><table class="surface-grid" id="surf-grid"></table></div>
-      <p class="note" id="surf-note">What an order costs the mine per PiH, no markup: rent plus your rigs' hashes at hashprice. Outlined = cheapest for that size. Faded = past Finish within<span id="surf-cap-h"></span>. <span style="color:var(--good)">Green</span> = your rigs, at hashprice · – = over your limits<span id="surf-x"> · × = rentals need <span id="surf-connect">15 min</span> to connect</span>.</p>
+      <p class="note" id="surf-note">What an order costs the mine per PiH, no markup: rent plus your rigs' hashes at their price (what your running rentals cost per hash, or the best-value rental with none running; never under hashprice). Outlined = cheapest for that size. Faded = past Finish within<span id="surf-cap-h"></span>. <span style="color:var(--good)">Green</span> = your rigs, at that price · – = over your limits<span id="surf-x"> · × = rentals need <span id="surf-connect">15 min</span> to connect</span>.</p>
     </section>
 
   </div>
@@ -792,7 +792,7 @@ td.num, th.num { text-align: right; }
       <h2 id="h-psurf">Price by finish time</h2>
       <p class="note" id="psurf-cap"></p>
       <div class="scroll"><table class="surface-grid" id="psurf-grid"></table></div>
-      <p class="note" id="psurf-note">What a customer would pay per PiH for that size done within that time, markup included. Outlined = that size's price; faster cells are not sold yet. Faded = past Finish within<span id="psurf-cap-h"></span>. <span style="color:var(--good)">Green</span> = your rigs, at hashprice plus markup · – = over your limits.</p>
+      <p class="note" id="psurf-note">What a customer would pay per PiH for that size done within that time, markup included. Outlined = that size's price; faster cells are not sold yet. Faded = past Finish within<span id="psurf-cap-h"></span>. <span style="color:var(--good)">Green</span> = your rigs, at their price plus markup · – = over your limits.</p>
       <p class="note" id="psurf-today"></p>
     </section>
 
@@ -2811,6 +2811,7 @@ function surfGrid (id, customer) {
   const hpOk = !!p.hashprice_msat_per_pih
   $(`${id}-cap`).innerHTML = `From the listing at ${fmtHM(p.at_ms)}` +
     (hpOk ? ` · hashprice ${Math.round(p.hashprice_msat_per_pih).toLocaleString()} msat/PiH` : ' · no live hashprice') +
+    (p.own_msat_per_pih != null && Math.round(p.own_msat_per_pih) !== Math.round(p.hashprice_msat_per_pih || 0) ? ` · your rigs ${Math.round(p.own_msat_per_pih).toLocaleString()} msat/PiH` : '') +
     (customer ? ` · markup ${((ctl.markup_bps || 0) / 100).toLocaleString()}%` : '') +
     (net ? '<br>Less what leftover rental time mines at that hashprice.' : '')
   const val = (c) => c.kind === 'rent' ? (net ? c.net_sats_per_pih : c.sats_per_pih) * mk : null
@@ -2819,8 +2820,11 @@ function surfGrid (id, customer) {
   const num = (v) => Math.abs(v) < 10 ? v.toFixed(1) : Math.round(v).toLocaleString()
   const hrs = (h) => h < 1 ? `${Math.round(h * 60)}m` : `${h}h`
   const when = (s) => s == null ? '' : s < 3600 ? ` · done in ${Math.round(s / 60)} min` : ` · done in ${(s / 3600).toFixed(1)} h`
-  const hp = hpOk ? p.hashprice_msat_per_pih / 1000 : null
-  // Own rigs at hashprice; plus markup on the Prices tab.
+  // Rigs already here: what the running rentals cost per hash (none
+  // running: the listing's best value), never under hashprice.
+  const ownM = p.own_msat_per_pih ?? p.hashprice_msat_per_pih
+  const hp = ownM ? ownM / 1000 : null
+  // Plus markup on the Prices tab.
   const rowP = () => hp == null ? null : hp * mk
   const cap = p.finish_within_hours ?? Infinity
   $(`${id}-cap-h`).textContent = Number.isFinite(cap) ? ` (${hrs(cap)})` : ''
@@ -2839,7 +2843,7 @@ function surfGrid (id, customer) {
     if (c.kind === 'own') {
       const v = rowP(i)
       if (v == null) return `<td class="own${past}" title="${at}: your rigs are enough${when(c.finish_s)}">own</td>`
-      const how = customer ? 'hashprice plus markup' : 'at hashprice'
+      const how = customer ? 'your rigs\' price plus markup' : 'at your rigs\' price'
       return `<td class="own${past}${isBest ? ' best' : ''}" title="${esc(`${at}: your rigs are enough${when(c.finish_s)} · ${how}` + (isBest ? ' · cheapest for this size' : ''))}">${num(v)}</td>`
     }
     if (c.kind === 'over') return `<td class="na${past}" title="${at}: over your limits">–</td>`
@@ -2847,7 +2851,7 @@ function surfGrid (id, customer) {
     const k = v > 0 && hi > lo ? (Math.log(v) - lo) / (hi - lo) : 0
     const pct = Math.round(12 + k * 78)
     const tip = `${at}: ${c.rigs} rig${c.rigs === 1 ? '' : 's'}, ${fmtThs(c.ths)} TH/s, ${c.cost_sats.toLocaleString()} sats` +
-      (c.own_pih > 0 ? ` + ${Math.round(c.own_pih).toLocaleString()} PiH from your rigs at hashprice` : '') +
+      (c.own_pih > 0 ? ` + ${Math.round(c.own_pih).toLocaleString()} PiH from your rigs at their price` : '') +
       (c.net_sats_per_pih != null && c.leftover_pih > 0 ? ` · ${Math.round(c.leftover_pih).toLocaleString()} PiH left over` : '') + when(c.finish_s) +
       (customer && mk !== 1 ? ' · markup included' : '')
     return `<td class="${pct > 55 ? 'dark' : ''}${past}${isBest ? ' best' : ''}" style="background:color-mix(in srgb, var(--brand) ${pct}%, var(--surface))" title="${esc(tip + (isBest ? ' · cheapest for this size' : ''))}">${num(v)}</td>`

@@ -236,6 +236,7 @@ pub struct AutoRent {
     counts: CountsFn,
     rigs: RigsFn,
     hashprice: HashpriceFn,
+    rig_cost: HashpriceFn,
     inner: Mutex<Inner>,
 }
 
@@ -299,6 +300,7 @@ impl AutoRent {
             counts: Arc::new(|_| true),
             rigs: Arc::new(Vec::new),
             hashprice: Arc::new(|| None),
+            rig_cost: Arc::new(|| None),
             inner: Mutex::new(Inner {
                 saved,
                 ..Inner::default()
@@ -331,6 +333,13 @@ impl AutoRent {
         self
     }
 
+    /// What the running rentals cost per hash, msat per PiH: the price of
+    /// hashes from rigs already here ([`autorent::own_price`]).
+    pub fn with_rig_cost(mut self, f: HashpriceFn) -> Self {
+        self.rig_cost = f;
+        self
+    }
+
     /// Work out the price surface for the last pass's inputs and listing,
     /// off the async threads (it plans once per cell).
     /// Timed from when that listing was read.
@@ -348,8 +357,9 @@ impl AutoRent {
             return;
         };
         let hp = (self.hashprice)();
+        let rc = (self.rig_cost)();
         let surface = tokio::task::spawn_blocking(move || {
-            autorent::price_surface(&s, &st, now, &inp, &listing, hp)
+            autorent::price_surface(&s, &st, now, &inp, &listing, hp, rc)
         })
         .await
         .ok()
@@ -1163,7 +1173,7 @@ mod tests {
             .position(|x| *x == 256.0)
             .unwrap();
         assert_eq!(p["cells"][r256][eight]["kind"], json!("rent"));
-        assert_eq!(p["hours"].as_array().unwrap().len(), 12);
+        assert_eq!(p["hours"].as_array().unwrap().len(), 13);
         // The planned price is now the surface's row price, not the curve's.
         let rows = p["row_sats_per_pih"].as_array().unwrap();
         assert_eq!(rows.len(), 13);
@@ -1264,6 +1274,7 @@ mod tests {
             &inp,
             &m,
             Some(650.0),
+            None,
         )
         .unwrap();
         println!("{:?}", t.elapsed());

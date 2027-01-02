@@ -1827,7 +1827,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
                 Arc::new(move || router.connected_rigs())
             },
         )
-        .with_hashprice(grid_hashprice),
+        .with_hashprice(grid_hashprice)
+        // Hashes from rigs already here cost what the running rentals do.
+        .with_rig_cost({
+            let controls = controls.clone();
+            Arc::new(move || controls.rental_msat_per_pih())
+        }),
     );
     // Rentals send their own password; the router counts them as the
     // operator's rigs.
